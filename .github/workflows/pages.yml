@@ -1,0 +1,70 @@
+name: Deploy bareConfig to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout bareConfig
+        uses: actions/checkout@v4
+        with:
+          path: bareFOC/bareConfig
+
+      - name: Checkout barefoc-master
+        uses: actions/checkout@v4
+        with:
+          repository: bareFOC/barefoc-master
+          path: bareFOC/barefoc-master
+
+      - name: Checkout bareFOC
+        uses: actions/checkout@v4
+        with:
+          repository: bareFOC/bareFOC
+          path: bareFOC/bareFOC
+
+      - name: Checkout bareBoot
+        uses: actions/checkout@v4
+        with:
+          repository: bareFOC/bareBoot
+          path: bareBoot
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Build WASM bundle with Trunk
+        working-directory: bareFOC/bareConfig
+        run: trunk build --release
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: bareFOC/bareConfig/dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

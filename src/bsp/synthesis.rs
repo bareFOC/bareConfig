@@ -1,0 +1,82 @@
+//! Bootloader configuration synthesis from `barefoc.toml`.
+//!
+//! Automatically extracts and synthesizes matching BareBoot / Katapult profile
+//! parameters directly from the declarative BareFOC BSP specification.
+
+use bareboot_client::BarebootConfig;
+use crate::bsp::schema::{BarebootTomlConfig, BarefocBoardConfig, RawMemoryLayout};
+
+impl BarefocBoardConfig {
+    /// Synthesizes a `bareboot_client::BarebootConfig` directly from the board's `barefoc.toml`.
+    pub fn to_bareboot_config(&self) -> BarebootConfig {
+        let transport = self
+            .primary_host_port()
+            .map(|(_, p)| p.protocol.clone())
+            .unwrap_or_else(|| "uart".to_string());
+        BarebootConfig {
+            target: if !self.board.mcu.is_empty() {
+                self.board.mcu.clone()
+            } else {
+                self.board.family.clone()
+            },
+            transport,
+            boot_window_ms: self.bootloader.boot_window_ms,
+        }
+    }
+
+    /// Synthesizes a full `BarebootTomlConfig` representing the unified `bareboot.toml` structure.
+    pub fn to_bareboot_toml_config(&self) -> BarebootTomlConfig {
+        BarebootTomlConfig {
+            board: self.board.clone(),
+            memory: RawMemoryLayout {
+                flash_origin: Some(self.memory.flash_origin),
+                flash_size: Some(self.memory.flash_size),
+                ram_origin: Some(self.memory.ram_origin),
+                ram_size: Some(self.memory.ram_size),
+                bootloader_origin: self.memory.bootloader_origin,
+                bootloader_size: self.memory.bootloader_size,
+                app_origin: Some(self.memory.app_origin),
+                app_size: Some(self.memory.app_size),
+                nvm_origin: self.memory.nvm_origin,
+                nvm_size: self.memory.nvm_size,
+                page_size: self.memory.page_size,
+            },
+            communication: self.communication.clone(),
+            bootloader: self.bootloader.clone(),
+        }
+    }
+
+    /// Serializes the synthesized bootloader profile directly to a `bareboot.toml` string.
+    pub fn to_bareboot_toml_string(&self) -> Result<String, String> {
+        let config = self.to_bareboot_toml_config();
+        crate::bsp::schema::serialize_bareboot_toml(&config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bsp::discovery::EMBEDDED_MINIATA_TOML;
+    use crate::bsp::schema::parse_barefoc_toml;
+
+    #[test]
+    fn test_synthesis_miniata() {
+        let board = parse_barefoc_toml(EMBEDDED_MINIATA_TOML).expect("Valid miniata toml");
+
+        let client_cfg = board.to_bareboot_config();
+        assert_eq!(client_cfg.target, "stm32h503kbu6");
+        assert_eq!(client_cfg.transport, "uart");
+        assert_eq!(client_cfg.boot_window_ms, 250);
+
+        let toml_cfg = board.to_bareboot_toml_config();
+        assert_eq!(toml_cfg.board.family, "stm32h5");
+        assert_eq!(toml_cfg.board.mcu, "stm32h503kbu6");
+        assert_eq!(toml_cfg.memory.flash_size, Some(131072));
+        assert_eq!(toml_cfg.memory.ram_size, Some(32768));
+        assert_eq!(toml_cfg.memory.app_origin, Some(0x08002000));
+        assert_eq!(toml_cfg.communication["uart1"].bitrate, Some(250000));
+
+        let toml_str = board.to_bareboot_toml_string().expect("Synthesize toml string");
+        assert!(toml_str.contains("family = \"stm32h5\""));
+        assert!(toml_str.contains("[communication.uart1]"));
+    }
+}

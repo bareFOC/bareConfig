@@ -1,0 +1,211 @@
+//! Standalone BareBoot Configurator panel reading and editing bareboot.toml.
+
+use std::collections::BTreeMap;
+use egui::{Color32, RichText, Ui};
+use crate::bsp::schema::{
+    parse_bareboot_toml, serialize_bareboot_toml, BarebootTomlConfig, BoardInfo, BootloaderConfig,
+    CommunicationPortConfig, RawMemoryLayout,
+};
+use crate::engine::worker::{WorkerCommand, WorkerHandles};
+
+pub struct BootloaderPanelState {
+    pub config: BarebootTomlConfig,
+    pub config_path: String,
+    pub status_message: String,
+}
+
+impl Default for BootloaderPanelState {
+    fn default() -> Self {
+        Self {
+            config: BarebootTomlConfig {
+                board: BoardInfo {
+                    name: "custom-stm32h503".to_string(),
+                    description: String::new(),
+                    mcu: "stm32h503kb".to_string(),
+                    family: "stm32h503".to_string(),
+                    system_clock_hz: 250_000_000,
+                    status_leds: Vec::new(),
+                    vbus_adc_peripheral: None,
+                    vbus_adc_pin: None,
+                    vbus_divider_scale: None,
+                },
+                memory: RawMemoryLayout {
+                    flash_origin: Some(0x0800_0000),
+                    flash_size: Some(131_072),
+                    ram_origin: Some(0x2000_0000),
+                    ram_size: Some(32_768),
+                    app_origin: Some(0x0800_2000),
+                    ..Default::default()
+                },
+                communication: BTreeMap::from([(
+                    "host".to_string(),
+                    CommunicationPortConfig {
+                        protocol: "uart".to_string(),
+                        role: "target".to_string(),
+                        bootloader: true,
+                        bitrate: Some(250_000),
+                        address: Some(0x30),
+                        ..Default::default()
+                    },
+                )]),
+                bootloader: BootloaderConfig::default(),
+            },
+            config_path: "bareboot.toml".to_string(),
+            status_message: "Ready to configure custom target.".to_string(),
+        }
+    }
+}
+
+pub fn render_bootloader_panel(
+    state: &mut BootloaderPanelState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+) {
+    ui.heading("Standalone BareBoot Configurator");
+    ui.label("Configure, customize, and deploy BareBoot / Katapult bootloaders for any custom or third-party target.");
+    ui.add_space(8.0);
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Config File Path:");
+            ui.text_edit_singleline(&mut state.config_path);
+            if ui.button("Load").clicked() {
+                if let Ok(text) = std::fs::read_to_string(&state.config_path) {
+                    if let Ok(loaded) = parse_bareboot_toml(&text) {
+                        state.config = loaded;
+                        state.status_message = format!("Loaded {}", state.config_path);
+                    } else {
+                        state.status_message = "Failed to parse bareboot.toml".to_string();
+                    }
+                } else {
+                    state.status_message = format!("File not found: {}", state.config_path);
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(RichText::new("Target Microcontroller & Memory:").strong());
+
+        ui.horizontal(|ui| {
+            ui.label("Family / Target:");
+            ui.text_edit_singleline(&mut state.config.board.family);
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Exact MCU:");
+            ui.text_edit_singleline(&mut state.config.board.mcu);
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("System Clock (Hz):");
+            ui.add(egui::DragValue::new(&mut state.config.board.system_clock_hz).speed(1_000_000));
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Flash Size (Bytes):");
+            let mut flash = state.config.memory.flash_size.unwrap_or(131_072);
+            if ui.add(egui::DragValue::new(&mut flash).speed(1024)).changed() {
+                state.config.memory.flash_size = Some(flash);
+            }
+            ui.label(format!("({} KB)", flash / 1024));
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("RAM Size (Bytes):");
+            let mut ram = state.config.memory.ram_size.unwrap_or(32_768);
+            if ui.add(egui::DragValue::new(&mut ram).speed(1024)).changed() {
+                state.config.memory.ram_size = Some(ram);
+            }
+            ui.label(format!("({} KB)", ram / 1024));
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Application Origin Address:");
+            let mut base = state.config.memory.app_origin.unwrap_or(0x0800_2000);
+            if ui.add(egui::DragValue::new(&mut base).hexadecimal(8, false, true)).changed() {
+                state.config.memory.app_origin = Some(base);
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(RichText::new("Bootloader Communication & Window:").strong());
+
+        let host_port = state
+            .config
+            .communication
+            .entry("host".to_string())
+            .or_insert_with(|| CommunicationPortConfig {
+                protocol: "uart".to_string(),
+                role: "target".to_string(),
+                bootloader: true,
+                bitrate: Some(250_000),
+                ..Default::default()
+            });
+
+        ui.horizontal(|ui| {
+            ui.label("Transport Protocol:");
+            let mut transport_str = host_port.protocol.clone();
+            egui::ComboBox::from_id_salt("boot_transport_combo")
+                .selected_text(&transport_str)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut transport_str, "uart".to_string(), "UART / Serial");
+                    ui.selectable_value(&mut transport_str, "i2c".to_string(), "I2C Bus");
+                    ui.selectable_value(&mut transport_str, "i3c".to_string(), "I3C Bus");
+                    ui.selectable_value(&mut transport_str, "can".to_string(), "CAN Bus");
+                    ui.selectable_value(&mut transport_str, "usb".to_string(), "USB DFU / CDC");
+                });
+            host_port.protocol = transport_str;
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Boot Window (ms):");
+            ui.add(egui::DragValue::new(&mut state.config.bootloader.boot_window_ms).range(50..=10000));
+        });
+
+        if let Some(ref mut baud) = host_port.bitrate {
+            ui.horizontal(|ui| {
+                ui.label("Bitrate / Baud:");
+                ui.add(egui::DragValue::new(baud).range(9600..=12_500_000));
+            });
+        }
+
+        if let Some(ref mut addr) = host_port.address {
+            ui.horizontal(|ui| {
+                ui.label("Bus Target Address:");
+                ui.add(egui::DragValue::new(addr).hexadecimal(2, false, true));
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        if ui.button(RichText::new("Save bareboot.toml").strong()).clicked() {
+            if let Ok(serialized) = serialize_bareboot_toml(&state.config) {
+                if std::fs::write(&state.config_path, serialized).is_ok() {
+                    state.status_message = format!("Saved {}", state.config_path);
+                } else {
+                    state.status_message = format!("Failed to write {}", state.config_path);
+                }
+            }
+        }
+
+        if ui.button(RichText::new("Deploy Custom Target via Makeflash").color(Color32::WHITE).strong()).clicked() {
+            worker.send(WorkerCommand::MakeFlash {
+                manifest_path: "Cargo.toml".to_string(),
+                target_bin: None,
+                preserve_nvm: state.config.bootloader.preserve_nvm,
+                chip_name: state.config.board.family.clone(),
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.label(RichText::new(&state.status_message).color(Color32::from_rgb(0, 180, 255)));
+}

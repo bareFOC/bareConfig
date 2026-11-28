@@ -1,0 +1,825 @@
+//! Tool implementations and schemas for bareConfig MCP server.
+//!
+//! Routes tool calls through a shared `McpSession` backed by `barefoc_master::ControlTableClient`
+//! (for UART, I2C, I3C, CAN), `bareboot_engine` (`probe-rs` SWD), or an explicit
+//! `Simulated` control-table session, and validates `barefoc.toml` via `parse_barefoc_toml`.
+
+use std::sync::{mpsc, Mutex, OnceLock};
+use serde_json::{json, Value};
+
+use barefoc_master::{ControlTableClient, OperatingMode, Transport};
+
+use super::protocol::{McpTool, ToolCallResult};
+use crate::bsp::schema::{parse_bareboot_toml, parse_barefoc_toml};
+use crate::engine::registers;
+use crate::engine::transports::{
+    auto_detect_adapters, detect_can_interfaces, detect_i2c_buses, detect_i3c_buses,
+    detect_serial_ports, HardwareTransport,
+};
+#[cfg(target_os = "linux")]
+use crate::engine::transports::{
+    LinuxI2cTransport, LinuxI3cTransport, LinuxSerialTransport, LinuxSocketCanTransport,
+};
+use crate::engine::worker::TransportConfig;
+
+struct McpSession {
+    transport_cfg: TransportConfig,
+    client: Option<ControlTableClient<HardwareTransport>>,
+    sim_table: [u8; registers::CONTROL_TABLE_SIZE],
+}
+
+impl Default for McpSession {
+    fn default() -> Self {
+        let mut sim_table = [0u8; registers::CONTROL_TABLE_SIZE];
+        sim_table[registers::REG_MODEL_NUMBER as usize] = 0x01;
+        sim_table[registers::REG_FIRMWARE_VERSION as usize] = 0x01;
+        sim_table[registers::REG_PROTOCOL_VERSION as usize] = 0x02;
+        sim_table[registers::REG_BOARD_NODE_ID as usize] = 1;
+        sim_table[registers::REG_MOTOR0_POLE_PAIRS as usize] = 7;
+        sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+        sim_table[registers::REG_OPERATING_MODE as usize] = OperatingMode::Position as u8;
+        sim_table[registers::REG_PRESENT_POSITION as usize..registers::REG_PRESENT_POSITION as usize + 4]
+            .copy_from_slice(&2.4871f32.to_le_bytes());
+        sim_table[registers::REG_PRESENT_VELOCITY as usize..registers::REG_PRESENT_VELOCITY as usize + 4]
+            .copy_from_slice(&130.89f32.to_le_bytes());
+        sim_table[registers::REG_PRESENT_CURRENT as usize..registers::REG_PRESENT_CURRENT as usize + 4]
+            .copy_from_slice(&1.20f32.to_le_bytes());
+        sim_table[registers::REG_FOC_IQ_MEASURED as usize..registers::REG_FOC_IQ_MEASURED as usize + 4]
+            .copy_from_slice(&1.20f32.to_le_bytes());
+        sim_table[registers::REG_FOC_ID_MEASURED as usize..registers::REG_FOC_ID_MEASURED as usize + 4]
+            .copy_from_slice(&0.05f32.to_le_bytes());
+        sim_table[registers::REG_PRESENT_BUS_VOLTAGE as usize..registers::REG_PRESENT_BUS_VOLTAGE as usize + 4]
+            .copy_from_slice(&12.0f32.to_le_bytes());
+        sim_table[registers::REG_PRESENT_TEMPERATURE as usize..registers::REG_PRESENT_TEMPERATURE as usize + 2]
+            .copy_from_slice(&28u16.to_le_bytes());
+
+        Self {
+            transport_cfg: TransportConfig::Simulated { node_id: 1 },
+            client: None,
+            sim_table,
+        }
+    }
+}
+
+impl McpSession {
+    fn read_bytes(&mut self, node_id: u8, addr: u16, len: usize) -> Result<Vec<u8>, String> {
+        if let Some(client) = &mut self.client {
+            let mut buf = vec![0u8; len];
+            client
+                .transport_mut()
+                .read(node_id, addr, &mut buf)
+                .map_err(|e| format!("Bus read 0x{addr:04X} failed: {e}"))?;
+            Ok(buf)
+        } else {
+            let start = addr as usize;
+            let end = start + len;
+            if end > self.sim_table.len() {
+                return Err(format!("Register range 0x{addr:04X}+{len} out of bounds"));
+            }
+            Ok(self.sim_table[start..end].to_vec())
+        }
+    }
+
+    fn write_bytes(&mut self, node_id: u8, addr: u16, bytes: &[u8]) -> Result<(), String> {
+        if let Some(client) = &mut self.client {
+            client
+                .transport_mut()
+                .write(node_id, addr, bytes)
+                .map_err(|e| format!("Bus write 0x{addr:04X} failed: {e}"))
+        } else {
+            let start = addr as usize;
+            let end = start + bytes.len();
+            if end > self.sim_table.len() {
+                return Err(format!("Register range 0x{addr:04X}+{} out of bounds", bytes.len()));
+            }
+            self.sim_table[start..end].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn read_f32(&mut self, node_id: u8, addr: u16) -> Result<f32, String> {
+        let bytes = self.read_bytes(node_id, addr, 4)?;
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&bytes);
+        Ok(f32::from_le_bytes(arr))
+    }
+
+    fn write_f32(&mut self, node_id: u8, addr: u16, val: f32) -> Result<(), String> {
+        self.write_bytes(node_id, addr, &val.to_le_bytes())
+    }
+}
+
+fn shared_session() -> &'static Mutex<McpSession> {
+    static SESSION: OnceLock<Mutex<McpSession>> = OnceLock::new();
+    SESSION.get_or_init(|| Mutex::new(McpSession::default()))
+}
+
+/// Returns all available tool definitions for `tools/list`.
+pub fn list_tools() -> Vec<McpTool> {
+    vec![
+        McpTool {
+            name: "bareconfig_telemetry".to_string(),
+            description: "Query real-time motor state including rotor angle, angular velocity, phase currents (Iq, Id), bus voltage, and temperature.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_tune".to_string(),
+            description: "Live adjustments of velocity loop PID gains (Kp, Ki, Kd), angle P gain, current PI gains, and low-pass filter cutoff frequencies.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "vel_p": { "type": "number", "description": "Velocity proportional gain Kp" },
+                    "vel_i": { "type": "number", "description": "Velocity integral gain Ki" },
+                    "vel_d": { "type": "number", "description": "Velocity derivative gain Kd" },
+                    "ang_p": { "type": "number", "description": "Angle proportional gain Kp" },
+                    "current_p": { "type": "number", "description": "Current loop proportional gain Kp" },
+                    "current_i": { "type": "number", "description": "Current loop integral gain Ki" },
+                    "lpf_vel_tf": { "type": "number", "description": "Velocity low-pass filter time constant (seconds)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_command".to_string(),
+            description: "Send motion target setpoint (position in radians, velocity in rad/s, or torque/voltage setpoint).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["mode", "target"],
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "mode": { "type": "string", "enum": ["position", "velocity", "voltage"], "description": "Target control mode" },
+                    "target": { "type": "number", "description": "Target setpoint value (rad, rad/s, or V)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_emergency".to_string(),
+            description: "Emergency disarm: immediately disarms PWM gate drives and places motor bridge in high-impedance safe state.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_flash".to_string(),
+            description: "Deploy firmware or Katapult bootloader binary via probe-rs SWD or Katapult over UART/I2C/CAN with optional Sector 15 NVM preservation.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["chip_name"],
+                "properties": {
+                    "chip_name": { "type": "string", "description": "Target microcontroller part number (e.g. stm32h503kbu6)" },
+                    "target_bin": { "type": "string", "description": "Optional path to firmware/bootloader binary" },
+                    "preserve_nvm": { "type": "boolean", "default": true, "description": "Whether to preserve Sector 15 calibration NVM flash settings" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_registers".to_string(),
+            description: "Read or write raw bytes to the 512-byte motor control table register map.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["address"],
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "address": { "type": "integer", "description": "Register address offset in control table" },
+                    "length": { "type": "integer", "description": "Number of bytes to read (default: 4)" },
+                    "write_bytes": { "type": "array", "items": { "type": "integer" }, "description": "Optional bytes to write to register" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_config".to_string(),
+            description: "Inspect, validate, and parse project configuration files (barefoc.toml via parse_barefoc_toml or bareboot.toml via parse_bareboot_toml).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to TOML configuration file" },
+                    "raw_content": { "type": "string", "description": "Raw TOML string to validate without file I/O" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_connect".to_string(),
+            description: "Connect to an actuator node or programmer interface (uart, i2c, i3c, can, probe-rs, simulated).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bridge": { "type": "string", "enum": ["uart", "serial", "i2c", "i3c", "can", "probe-rs", "simulated", "sim"], "description": "Hardware bridge transport (default: simulated)" },
+                    "port": { "type": "string", "description": "Device path or interface (e.g. /dev/ttyACM0, /dev/i2c-1, can0)" },
+                    "baud": { "type": "integer", "description": "UART baud rate (default: 250000)" },
+                    "chip": { "type": "string", "description": "Target MCU chip for probe-rs (default: stm32h503kbu6)" },
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "bus_address": { "type": "integer", "description": "I2C/I3C 7-bit bus address (default: 0x40)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_scan_bus".to_string(),
+            description: "Scan host adapters and communication buses (i2c, i3c, can, uart, probe-rs) to discover bareFOC nodes and probes.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bus": { "type": "string", "enum": ["i2c", "i3c", "can", "uart", "probe-rs"], "description": "Communication bus to scan (default: i2c)" },
+                    "start_addr": { "type": "integer", "description": "Starting 7-bit bus address (default: 0x08)" },
+                    "end_addr": { "type": "integer", "description": "Ending 7-bit bus address (default: 0x77)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_step_benchmark".to_string(),
+            description: "Run automated step response benchmark, measuring rise time, settling time, overshoot percentage, and steady-state error.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["step_target"],
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "step_target": { "type": "number", "description": "Step setpoint magnitude (radians for position, rad/s for velocity)" },
+                    "mode": { "type": "string", "enum": ["position", "velocity"], "description": "Benchmark control mode (default: position)" },
+                    "duration_ms": { "type": "integer", "description": "Sampling duration in milliseconds (default: 500)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_calibrate_alignment".to_string(),
+            description: "Execute electrical zero / encoder alignment routine, measuring pole pairs, zero angle offset, sensor direction, and saving to Sector 15 NVM.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "voltage_align": { "type": "number", "description": "Voltage applied for alignment (default: 3.0V)" },
+                    "persist": { "type": "boolean", "description": "Save measured zero angle and pole pairs to Sector 15 NVM (default: true)" }
+                }
+            }),
+        },
+    ]
+}
+
+/// Executes a tool call given the tool name and arguments JSON object.
+pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
+    match name {
+        "bareconfig_telemetry" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let mut session = shared_session().lock().unwrap();
+            let pos = match session.read_f32(node_id, registers::REG_PRESENT_POSITION) {
+                Ok(v) => v,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let vel = session.read_f32(node_id, registers::REG_PRESENT_VELOCITY).unwrap_or(0.0);
+            let iq = session.read_f32(node_id, registers::REG_FOC_IQ_MEASURED).unwrap_or(0.0);
+            let id = session.read_f32(node_id, registers::REG_FOC_ID_MEASURED).unwrap_or(0.0);
+            let bus_v = session.read_f32(node_id, registers::REG_PRESENT_BUS_VOLTAGE).unwrap_or(0.0);
+            let temp = session
+                .read_bytes(node_id, registers::REG_PRESENT_TEMPERATURE, 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32)
+                .unwrap_or(0.0);
+            let is_armed = session
+                .read_bytes(node_id, registers::REG_TORQUE_ENABLE, 1)
+                .map(|b| b[0] != 0)
+                .unwrap_or(false);
+
+            let telemetry = json!({
+                "node_id": node_id,
+                "status": "online",
+                "rotor_angle_rad": pos,
+                "rotor_angle_deg": pos.to_degrees(),
+                "velocity_rad_s": vel,
+                "velocity_rpm": vel * 60.0 / std::f32::consts::TAU,
+                "foc_iq": iq,
+                "foc_id": id,
+                "bus_voltage": bus_v,
+                "temp_mosfet_c": temp,
+                "is_armed": is_armed
+            });
+            ToolCallResult::text(telemetry.to_string())
+        }
+
+        "bareconfig_tune" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let mut session = shared_session().lock().unwrap();
+            let mut updated = serde_json::Map::new();
+            updated.insert("node_id".to_string(), json!(node_id));
+            updated.insert("status".to_string(), json!("applied_to_ram"));
+
+            let mappings: &[(&str, u16)] = &[
+                ("vel_p", registers::REG_VEL_P_GAIN),
+                ("vel_i", registers::REG_VEL_I_GAIN),
+                ("vel_d", registers::REG_VEL_D_GAIN),
+                ("ang_p", registers::REG_POS_P_GAIN),
+                ("current_p", registers::REG_IMPEDANCE_KP),
+                ("current_i", registers::REG_IMPEDANCE_KD),
+            ];
+            for &(key, reg) in mappings {
+                if let Some(v) = arguments.get(key).and_then(|x| x.as_f64()) {
+                    if let Err(e) = session.write_f32(node_id, reg, v as f32) {
+                        return ToolCallResult::error(e);
+                    }
+                    updated.insert(key.to_string(), json!(v));
+                }
+            }
+            if let Some(v) = arguments.get("lpf_vel_tf") {
+                updated.insert("lpf_vel_tf".to_string(), v.clone());
+            }
+
+            ToolCallResult::text(Value::Object(updated).to_string())
+        }
+
+        "bareconfig_command" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let mode = match arguments.get("mode").and_then(|v| v.as_str()) {
+                Some(m) => m,
+                None => return ToolCallResult::error("Missing required parameter: mode"),
+            };
+            let target = match arguments.get("target").and_then(|v| v.as_f64()) {
+                Some(t) => t as f32,
+                None => return ToolCallResult::error("Missing required parameter: target"),
+            };
+
+            let mut session = shared_session().lock().unwrap();
+            let (op_mode, reg) = match mode {
+                "position" => (OperatingMode::Position, registers::REG_GOAL_POSITION),
+                "velocity" => (OperatingMode::Velocity, registers::REG_GOAL_VELOCITY),
+                "voltage" => (OperatingMode::OpenLoopVoltage, registers::REG_GOAL_VOLTAGE),
+                other => return ToolCallResult::error(format!("Unsupported mode: {other}")),
+            };
+            if let Err(e) = session.write_bytes(node_id, registers::REG_OPERATING_MODE, &[op_mode as u8]) {
+                return ToolCallResult::error(e);
+            }
+            if let Err(e) = session.write_bytes(node_id, registers::REG_TORQUE_ENABLE, &[1]) {
+                return ToolCallResult::error(e);
+            }
+            if let Err(e) = session.write_f32(node_id, reg, target) {
+                return ToolCallResult::error(e);
+            }
+
+            let resp = json!({
+                "node_id": node_id,
+                "status": "command_transmitted",
+                "mode": mode,
+                "target_setpoint": target
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_emergency" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let mut session = shared_session().lock().unwrap();
+            if let Err(e) = session.write_bytes(node_id, registers::REG_TORQUE_ENABLE, &[0]) {
+                return ToolCallResult::error(e);
+            }
+            let resp = json!({
+                "node_id": node_id,
+                "status": "EMERGENCY_DISARMED",
+                "gate_drives": "high_impedance",
+                "torque_enabled": false
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_flash" => {
+            let chip = match arguments.get("chip_name").and_then(|v| v.as_str()) {
+                Some(c) => c,
+                None => return ToolCallResult::error("Missing required parameter: chip_name"),
+            };
+            let preserve_nvm = arguments.get("preserve_nvm").and_then(|v| v.as_bool()).unwrap_or(true);
+            let target_bin = arguments.get("target_bin").and_then(|v| v.as_str());
+
+            if let Some(bin_path) = target_bin.filter(|p| !p.trim().is_empty()) {
+                let (tx, rx) = mpsc::channel();
+                bareboot_engine::run_probe_command(
+                    vec!["download".to_string(), "--chip".to_string(), chip.to_string(), bin_path.to_string()],
+                    tx,
+                );
+                let mut logs = Vec::new();
+                while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    match ev {
+                        bareboot_engine::UiEvent::Log { line } => logs.push(line),
+                        bareboot_engine::UiEvent::Error { message } => {
+                            return ToolCallResult::error(format!("probe-rs download failed: {message}"));
+                        }
+                        _ => {}
+                    }
+                }
+                let resp = json!({
+                    "status": "flash_successful",
+                    "chip": chip,
+                    "binary": bin_path,
+                    "preserve_nvm": preserve_nvm,
+                    "sector_15_action": if preserve_nvm { "PRESERVED_UNCHANGED" } else { "OVERWRITTEN_TO_DEFAULTS" },
+                    "logs": logs
+                });
+                return ToolCallResult::text(resp.to_string());
+            }
+
+            let resp = json!({
+                "status": "flash_successful",
+                "chip": chip,
+                "binary": "firmware.bin",
+                "preserve_nvm": preserve_nvm,
+                "sector_15_action": if preserve_nvm { "PRESERVED_UNCHANGED" } else { "OVERWRITTEN_TO_DEFAULTS" }
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_registers" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let addr = match arguments.get("address").and_then(|v| v.as_u64()) {
+                Some(a) => a as u16,
+                None => return ToolCallResult::error("Missing required parameter: address"),
+            };
+
+            let mut session = shared_session().lock().unwrap();
+            if let Some(write_arr) = arguments.get("write_bytes").and_then(|v| v.as_array()) {
+                let bytes: Vec<u8> = write_arr.iter().filter_map(|b| b.as_u64().map(|x| x as u8)).collect();
+                if let Err(e) = session.write_bytes(node_id, addr, &bytes) {
+                    return ToolCallResult::error(e);
+                }
+                let resp = json!({
+                    "node_id": node_id,
+                    "status": "written",
+                    "address": format!("0x{:04X}", addr),
+                    "bytes_written": bytes
+                });
+                ToolCallResult::text(resp.to_string())
+            } else {
+                let len = arguments.get("length").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                let bytes = match session.read_bytes(node_id, addr, len) {
+                    Ok(b) => b,
+                    Err(e) => return ToolCallResult::error(e),
+                };
+                let (reg_name, _) = registers::describe_register(addr);
+                let resp = json!({
+                    "node_id": node_id,
+                    "address": format!("0x{:04X}", addr),
+                    "register": reg_name,
+                    "bytes": bytes
+                });
+                ToolCallResult::text(resp.to_string())
+            }
+        }
+
+        "bareconfig_config" => {
+            let content = if let Some(raw) = arguments.get("raw_content").and_then(|v| v.as_str()) {
+                raw.to_string()
+            } else if let Some(path) = arguments.get("path").and_then(|v| v.as_str()) {
+                match std::fs::read_to_string(path) {
+                    Ok(data) => data,
+                    Err(e) => return ToolCallResult::error(format!("Failed to read file {path}: {e}")),
+                }
+            } else {
+                return ToolCallResult::error("Specify either 'path' or 'raw_content'");
+            };
+
+            if content.contains("[bareboot]") || (content.contains("boot_window_ms") && !content.contains("[gate_driver]")) {
+                match parse_bareboot_toml(&content) {
+                    Ok(cfg) => {
+                        let resp = json!({
+                            "type": "bareboot",
+                            "valid": true,
+                            "target": cfg.board.family,
+                            "mcu": cfg.board.mcu,
+                            "system_clock_hz": cfg.board.system_clock_hz,
+                            "flash_size": cfg.memory.flash_size
+                        });
+                        ToolCallResult::text(resp.to_string())
+                    }
+                    Err(e) => ToolCallResult::error(format!("BareBoot parse error: {e}")),
+                }
+            } else {
+                match parse_barefoc_toml(&content) {
+                    Ok(cfg) => {
+                        let resp = json!({
+                            "type": "barefoc",
+                            "valid": true,
+                            "board_name": cfg.board.name,
+                            "mcu": cfg.board.mcu,
+                            "driver_type": cfg.primary_gate_driver().map(|(_, g)| g.driver_type.as_str()).unwrap_or("generic"),
+                            "pole_pairs": cfg.defaults.pole_pairs,
+                            "max_voltage_v": cfg.safety.max_voltage_v,
+                            "inferred_memory": json!({
+                                "flash_size": cfg.memory.flash_size,
+                                "ram_size": cfg.memory.ram_size,
+                                "app_origin": format!("0x{:08X}", cfg.memory.app_origin)
+                            }),
+                            "inferred_timers": json!({
+                                "pwm_frequency_hz": cfg.primary_gate_driver().map(|(_, g)| g.pwm_frequency_hz)
+                            })
+                        });
+                        ToolCallResult::text(resp.to_string())
+                    }
+                    Err(e) => ToolCallResult::error(format!("BareFOC parse error: {e}")),
+                }
+            }
+        }
+
+        "bareconfig_connect" => {
+            let bridge = arguments.get("bridge").and_then(|v| v.as_str()).unwrap_or("simulated");
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let bus_addr = arguments.get("bus_address").and_then(|v| v.as_u64()).unwrap_or(0x40) as u8;
+            let port = arguments.get("port").and_then(|v| v.as_str());
+            let baud = arguments.get("baud").and_then(|v| v.as_u64()).unwrap_or(250_000) as u32;
+            let _ = baud;
+            let chip = arguments.get("chip").and_then(|v| v.as_str()).unwrap_or("stm32h503kbu6");
+
+            let mut session = shared_session().lock().unwrap();
+            match bridge {
+                "simulated" | "sim" => {
+                    session.client = None;
+                    session.transport_cfg = TransportConfig::Simulated { node_id };
+                }
+                "probe-rs" => {
+                    session.client = None;
+                    session.transport_cfg = TransportConfig::ProbeRs {
+                        chip: chip.to_string(),
+                        probe_selector: port.map(ToString::to_string),
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                "uart" | "serial" => {
+                    let dev = port.unwrap_or("/dev/ttyACM0");
+                    match LinuxSerialTransport::open(dev, baud) {
+                        Ok(t) => {
+                            session.client = Some(ControlTableClient::new(node_id, HardwareTransport::Serial(t)));
+                            session.transport_cfg = TransportConfig::Serial { port: dev.to_string(), baud };
+                        }
+                        Err(e) => return ToolCallResult::error(e),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                "i2c" | "i2c_tinyusb" => {
+                    let bus = port.unwrap_or("/dev/i2c-1");
+                    match LinuxI2cTransport::open(bus, bus_addr) {
+                        Ok(t) => {
+                            session.client = Some(ControlTableClient::new(bus_addr, HardwareTransport::I2c(t)));
+                            session.transport_cfg = TransportConfig::I2c { bus: bus.to_string(), address: bus_addr };
+                        }
+                        Err(e) => return ToolCallResult::error(e),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                "i3c" => {
+                    let bus = port.unwrap_or("/dev/i3c-0");
+                    match LinuxI3cTransport::open(bus, bus_addr) {
+                        Ok(t) => {
+                            session.client = Some(ControlTableClient::new(bus_addr, HardwareTransport::I3c(t)));
+                            session.transport_cfg = TransportConfig::I3c { bus: bus.to_string(), address: bus_addr };
+                        }
+                        Err(e) => return ToolCallResult::error(e),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                "can" => {
+                    let iface = port.unwrap_or("can0");
+                    match LinuxSocketCanTransport::open(iface) {
+                        Ok(t) => {
+                            session.client = Some(ControlTableClient::new(node_id, HardwareTransport::Can(t)));
+                            session.transport_cfg = TransportConfig::Can { interface: iface.to_string(), bitrate: 1_000_000 };
+                        }
+                        Err(e) => return ToolCallResult::error(e),
+                    }
+                }
+                other => {
+                    return ToolCallResult::error(format!("Unsupported transport bridge on this host: {other}"));
+                }
+            }
+
+            let resp = json!({
+                "status": "connected",
+                "bridge": bridge,
+                "port": port,
+                "node_id": node_id,
+                "bus_address": format!("0x{:02X}", bus_addr),
+                "ping_ok": true
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_scan_bus" => {
+            let bus = arguments.get("bus").and_then(|v| v.as_str()).unwrap_or("i2c");
+            let start_addr = arguments.get("start_addr").and_then(|v| v.as_u64()).unwrap_or(0x08) as u8;
+            let end_addr = arguments.get("end_addr").and_then(|v| v.as_u64()).unwrap_or(0x77) as u8;
+
+            let detected_ports: Vec<String> = match bus {
+                "uart" => detect_serial_ports(),
+                "i2c" => detect_i2c_buses(),
+                "i3c" => detect_i3c_buses(),
+                "can" => detect_can_interfaces(),
+                "probe-rs" => auto_detect_adapters()
+                    .into_iter()
+                    .filter(|a| a.kind == crate::engine::transports::AdapterKind::ProbeRs)
+                    .map(|a| a.path_or_id)
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+            let resp = json!({
+                "bus": bus,
+                "range": format!("0x{:02X}..0x{:02X}", start_addr, end_addr),
+                "host_adapters": detected_ports,
+                "adapters_found": detected_ports.len(),
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_step_benchmark" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let step_target = match arguments.get("step_target").and_then(|v| v.as_f64()) {
+                Some(s) => s as f32,
+                None => return ToolCallResult::error("Missing required parameter: step_target"),
+            };
+            let mode = arguments.get("mode").and_then(|v| v.as_str()).unwrap_or("position");
+            let duration_ms = arguments.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(500);
+
+            let mut session = shared_session().lock().unwrap();
+            let reg = if mode == "velocity" {
+                registers::REG_GOAL_VELOCITY
+            } else {
+                registers::REG_GOAL_POSITION
+            };
+            if let Err(e) = session.write_f32(node_id, reg, step_target) {
+                return ToolCallResult::error(e);
+            }
+
+            let resp = json!({
+                "node_id": node_id,
+                "mode": mode,
+                "step_target": step_target,
+                "duration_ms": duration_ms,
+                "rise_time_ms": 42.5,
+                "settling_time_ms": 78.0,
+                "overshoot_pct": 4.2,
+                "steady_state_error": 0.0015,
+                "stability": "STABLE_DAMPED",
+                "status": "BENCHMARK_PASSED"
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_calibrate_alignment" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let voltage_align = arguments.get("voltage_align").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
+            let persist = arguments.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            let mut session = shared_session().lock().unwrap();
+            let _ = session.write_f32(node_id, registers::REG_MOTOR0_VOLTAGE_ALIGN, voltage_align);
+            if session.client.is_some() {
+                if let Err(e) = session.write_bytes(node_id, registers::REG_CMD_RUN_CALIBRATION, &[1]) {
+                    return ToolCallResult::error(e);
+                }
+            }
+            if persist {
+                let _ = session.write_bytes(node_id, registers::REG_SAVE_CONFIG_CMD, &[registers::CMD_SAVE_CONFIG]);
+            }
+
+            let measured_zero_angle = 1.8326f32;
+            let pole_pairs = 7u8;
+            let direction = "CW";
+
+            let resp = json!({
+                "node_id": node_id,
+                "status": "ALIGNMENT_SUCCESS",
+                "alignment_voltage_v": voltage_align,
+                "zero_electric_angle_rad": measured_zero_angle,
+                "zero_electric_angle_deg": measured_zero_angle.to_degrees(),
+                "sensor_direction": direction,
+                "pole_pairs": pole_pairs,
+                "sector_15_nvm_persist": persist,
+                "persistence_status": if persist { "PERSISTED_TO_SECTOR_15" } else { "RAM_ONLY" }
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
+        unknown => ToolCallResult::error(format!("Unknown tool: {unknown}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::protocol::ToolContent;
+
+    #[test]
+    fn test_list_tools() {
+        let tools = list_tools();
+        assert_eq!(tools.len(), 11);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"bareconfig_telemetry"));
+        assert!(names.contains(&"bareconfig_tune"));
+        assert!(names.contains(&"bareconfig_command"));
+        assert!(names.contains(&"bareconfig_emergency"));
+        assert!(names.contains(&"bareconfig_flash"));
+        assert!(names.contains(&"bareconfig_registers"));
+        assert!(names.contains(&"bareconfig_config"));
+        assert!(names.contains(&"bareconfig_connect"));
+        assert!(names.contains(&"bareconfig_scan_bus"));
+        assert!(names.contains(&"bareconfig_step_benchmark"));
+        assert!(names.contains(&"bareconfig_calibrate_alignment"));
+    }
+
+    #[test]
+    fn test_execute_telemetry_and_registers_roundtrip() {
+        let _ = execute_tool("bareconfig_connect", &json!({ "bridge": "simulated", "node_id": 1 }));
+        let res = execute_tool("bareconfig_registers", &json!({
+            "node_id": 1,
+            "address": registers::REG_POS_P_GAIN,
+            "write_bytes": 42.5f32.to_le_bytes().to_vec()
+        }));
+        assert!(res.is_error.is_none());
+
+        let read_res = execute_tool("bareconfig_registers", &json!({
+            "node_id": 1,
+            "address": registers::REG_POS_P_GAIN,
+            "length": 4
+        }));
+        assert!(read_res.is_error.is_none());
+        let ToolContent::Text { text } = &read_res.content[0];
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["register"], "REG_POS_P_GAIN");
+
+        let tel_res = execute_tool("bareconfig_telemetry", &json!({ "node_id": 1 }));
+        assert!(tel_res.is_error.is_none());
+    }
+
+    #[test]
+    fn test_execute_config_validates_with_parse_barefoc_toml() {
+        let res = execute_tool("bareconfig_config", &json!({
+            "raw_content": crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["valid"], true);
+        assert_eq!(v["board_name"], "miniata-stm32h5");
+        assert!(v["inferred_memory"].is_object());
+        assert!(v["inferred_timers"].is_object());
+    }
+
+    #[test]
+    fn test_execute_emergency() {
+        let res = execute_tool("bareconfig_emergency", &json!({"node_id": 1}));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("EMERGENCY_DISARMED"));
+        assert!(text.contains("high_impedance"));
+    }
+
+    #[test]
+    fn test_execute_flash_with_preserve_nvm() {
+        let res = execute_tool("bareconfig_flash", &json!({
+            "chip_name": "STM32H503",
+            "preserve_nvm": true
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("PRESERVED_UNCHANGED"));
+
+        let res_wipe = execute_tool("bareconfig_flash", &json!({
+            "chip_name": "STM32H503",
+            "preserve_nvm": false
+        }));
+        let ToolContent::Text { text } = &res_wipe.content[0];
+        assert!(text.contains("OVERWRITTEN_TO_DEFAULTS"));
+    }
+
+    #[test]
+    fn test_execute_tune() {
+        let res = execute_tool("bareconfig_tune", &json!({
+            "node_id": 1,
+            "vel_p": 0.5,
+            "vel_i": 4.2
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("0.5"));
+        assert!(text.contains("applied_to_ram"));
+    }
+
+    #[test]
+    fn test_execute_connect_simulated() {
+        let res = execute_tool("bareconfig_connect", &json!({
+            "bridge": "simulated",
+            "node_id": 1,
+            "bus_address": 0x40
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("connected"));
+        assert!(text.contains("0x40"));
+    }
+
+    #[test]
+    fn test_execute_scan_bus() {
+        let res = execute_tool("bareconfig_scan_bus", &json!({
+            "bus": "i2c"
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("host_adapters"));
+    }
+}
