@@ -11,13 +11,6 @@ use crate::engine::transports::{AdapterKind, DetectedAdapter};
 use crate::icons;
 use crate::theme::ThemeMode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WorkspaceMode {
-    #[default]
-    BarefocMotor,
-    BarebootBootloader,
-}
-
 pub enum HomeAction {
     None,
     RefreshAdapters,
@@ -32,11 +25,15 @@ pub enum HomeAction {
     },
     LaunchSetup { board_id: Option<String> },
     LaunchStudio,
-    NewProject { is_bareboot: bool, name: String, chip: String },
+    NewProject {
+        is_bareboot: bool,
+        name: String,
+        chip: String,
+        starter_toml: String,
+    },
 }
 
 pub struct HomeState {
-    pub mode: WorkspaceMode,
     pub selected_port: String,
     pub selected_baud: u32,
     /// 0 = Simulation, 1 = UART Serial, 2 = I2C Bus, 3 = I3C Bus, 4 = CAN Bus, 5 = probe-rs SWD
@@ -54,7 +51,6 @@ pub struct HomeState {
 impl Default for HomeState {
     fn default() -> Self {
         Self {
-            mode: WorkspaceMode::BarefocMotor,
             selected_port: "/dev/ttyACM0".to_string(),
             selected_baud: 250000,
             selected_transport: 1,
@@ -62,15 +58,93 @@ impl Default for HomeState {
             new_project_modal_open: false,
             new_project_is_bareboot: false,
             new_project_name: "my_custom_actuator".to_string(),
-            new_project_chip: "STM32H503".to_string(),
-            new_project_driver: "DRV8311H".to_string(),
-            new_project_sensor: "MT6701 SSI".to_string(),
-            new_project_bus: "UART (250000 baud)".to_string(),
+            new_project_chip: "stm32h503kbu6".to_string(),
+            new_project_driver: "drv8311".to_string(),
+            new_project_sensor: "mt6701_ssi".to_string(),
+            new_project_bus: "uart".to_string(),
         }
     }
 }
 
 impl HomeState {
+    /// Generates a valid starter `barefoc.toml` or `bareboot.toml` from the New Project modal fields.
+    pub fn generate_starter_toml(&self) -> String {
+        let name = if self.new_project_name.trim().is_empty() {
+            "custom_board"
+        } else {
+            self.new_project_name.trim()
+        };
+        let mcu = self.new_project_chip.to_ascii_lowercase();
+        if self.new_project_is_bareboot {
+            let family = if mcu.starts_with("stm32h5") {
+                "stm32h5"
+            } else if mcu.starts_with("stm32g4") {
+                "stm32g4"
+            } else if mcu.starts_with("stm32f4") {
+                "stm32f4"
+            } else if mcu.starts_with("rp2350") {
+                "rp2350"
+            } else if mcu.starts_with("ch32") {
+                "ch32v2"
+            } else {
+                "stm32h5"
+            };
+            format!(
+                r#"[board]
+name = "{name}"
+family = "{family}"
+mcu = "{mcu}"
+system_clock_hz = 250000000
+
+[bareboot]
+boot_window_ms = 250
+transport = "{}"
+"#,
+                self.new_project_bus
+            )
+        } else {
+            format!(
+                r#"[board]
+name = "{name}"
+description = "Custom BareFOC Board ({mcu})"
+mcu = "{mcu}"
+
+[communication.uart1]
+bootloader = true
+tx_pin = "PB6"
+rx_pin = "PB7"
+bitrate = 250000
+
+[safety]
+max_voltage_v = 24.0
+max_current_a = 5.0
+max_velocity_rad_s = 200.0
+
+[defaults]
+node_id = 1
+pole_pairs = 7
+voltage_limit = 6.0
+current_limit = 2.0
+velocity_limit = 100.0
+
+[gate_driver]
+type = "{}"
+topology = "half_bridge"
+pwm_pin = ["PB5", "PA9", "PA8"]
+en_pin = ["PB1", "PB0", "PA7"]
+sleep_pin = "PB15"
+
+[sensor.motor]
+type = "{}"
+bus = "SPI2"
+clk_pin = "PA12"
+data_pin = "PA15"
+cs_pin = "!PA11"
+"#,
+                self.new_project_driver, self.new_project_sensor
+            )
+        }
+    }
     /// Renders the responsive Home Hub.
     pub fn render(
         &mut self,
@@ -146,7 +220,6 @@ impl HomeState {
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
         let accent_cyan = theme.accent_barefoc();
-        let accent_amber = theme.accent_bareboot();
         let border_subtle = theme.base_300();
 
         let mut inner = |ui: &mut Ui, action: &mut Option<HomeAction>| {
@@ -249,45 +322,7 @@ impl HomeState {
                     .stroke(Stroke::new(1.0, border_subtle))
                     .corner_radius(CornerRadius::same(6));
                     if ui.add_sized([96.0, 36.0], new_foc_btn).clicked() {
-                        self.new_project_is_bareboot = false;
                         self.new_project_modal_open = true;
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Workspace Mode").size(12.0).strong().color(text_muted));
-                ui.add_space(4.0);
-
-                let foc_active = self.mode == WorkspaceMode::BarefocMotor;
-                let boot_active = self.mode == WorkspaceMode::BarebootBootloader;
-
-                ui.horizontal_wrapped(|ui| {
-                    let foc_btn = egui::Button::new(
-                        RichText::new("BareFOC")
-                            .size(12.5)
-                            .strong()
-                            .color(if foc_active { theme.secondary_content() } else { text_main }),
-                    )
-                    .fill(if foc_active { accent_cyan } else { theme.base_100() })
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([92.0, 34.0], foc_btn).clicked() {
-                        self.mode = WorkspaceMode::BarefocMotor;
-                    }
-
-                    let boot_btn = egui::Button::new(
-                        RichText::new("BareBOOT")
-                            .size(12.5)
-                            .strong()
-                            .color(if boot_active { theme.accent_content() } else { text_main }),
-                    )
-                    .fill(if boot_active { accent_amber } else { theme.base_100() })
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([96.0, 34.0], boot_btn).clicked() {
-                        self.mode = WorkspaceMode::BarebootBootloader;
                     }
                 });
             });
@@ -466,16 +501,18 @@ impl HomeState {
         let text_muted = theme.text_muted();
         let border_subtle = theme.base_300();
 
-        egui::Window::new(if self.new_project_is_bareboot {
-            "Create New BareBOOT Target"
-        } else {
-            "Create New BareFOC Board Config"
-        })
+        egui::Window::new("Create New Project")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ui.ctx(), |ui| {
-            ui.set_width(340.0);
+            ui.set_width(360.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Project Type:").color(text_muted));
+                ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (barefoc.toml)");
+                ui.radio_value(&mut self.new_project_is_bareboot, true, "BareBOOT (bareboot.toml)");
+            });
+            ui.add_space(8.0);
             egui::Grid::new("new_project_modal_grid")
                 .num_columns(2)
                 .spacing(Vec2::new(14.0, 8.0))
@@ -488,7 +525,7 @@ impl HomeState {
                     egui::ComboBox::from_id_salt("modal_mcu_select")
                         .selected_text(&self.new_project_chip)
                         .show_ui(ui, |ui| {
-                            for chip in ["STM32H503", "STM32F405", "STM32G431", "CH32V203", "RP2350", "ESP32-S3"] {
+                            for chip in ["stm32h503kbu6", "stm32f405rg", "stm32g431cb", "ch32v203c8t6", "rp2350"] {
                                 ui.selectable_value(&mut self.new_project_chip, chip.to_string(), chip);
                             }
                         });
@@ -499,7 +536,7 @@ impl HomeState {
                         egui::ComboBox::from_id_salt("modal_boot_bus_select")
                             .selected_text(&self.new_project_bus)
                             .show_ui(ui, |ui| {
-                                for bus in ["UART (250000 baud)", "CAN Bus (1 Mbps)", "I2C (0x30 / 0x40)", "USB Katapult"] {
+                                for bus in ["uart", "can", "i2c", "usb"] {
                                     ui.selectable_value(&mut self.new_project_bus, bus.to_string(), bus);
                                 }
                             });
@@ -509,7 +546,7 @@ impl HomeState {
                         egui::ComboBox::from_id_salt("modal_gate_drv_select")
                             .selected_text(&self.new_project_driver)
                             .show_ui(ui, |ui| {
-                                for drv in ["DRV8311H", "DRV8301", "Simple 3-PWM", "Simple 6-PWM"] {
+                                for drv in ["drv8311", "drv8301", "3pwm", "6pwm"] {
                                     ui.selectable_value(&mut self.new_project_driver, drv.to_string(), drv);
                                 }
                             });
@@ -519,7 +556,7 @@ impl HomeState {
                         egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
                             .selected_text(&self.new_project_sensor)
                             .show_ui(ui, |ui| {
-                                for sens in ["MT6701 SSI", "AS5600 I2C", "AS5048A SPI", "Hall Sensors"] {
+                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall"] {
                                     ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
                                 }
                             });
@@ -547,6 +584,7 @@ impl HomeState {
                             is_bareboot: self.new_project_is_bareboot,
                             name: self.new_project_name.clone(),
                             chip: self.new_project_chip.clone(),
+                            starter_toml: self.generate_starter_toml(),
                         });
                     }
                 });
@@ -564,16 +602,19 @@ mod tests {
     #[test]
     fn test_home_default_state() {
         let state = HomeState::default();
-        assert_eq!(state.mode, WorkspaceMode::BarefocMotor);
         assert_eq!(state.selected_baud, 250000);
         assert!(!state.new_project_modal_open);
+        assert!(!state.new_project_is_bareboot);
     }
 
     #[test]
-    fn test_workspace_mode_toggle() {
+    fn test_new_project_starter_toml_generation() {
         let mut state = HomeState::default();
-        assert_eq!(state.mode, WorkspaceMode::BarefocMotor);
-        state.mode = WorkspaceMode::BarebootBootloader;
-        assert_eq!(state.mode, WorkspaceMode::BarebootBootloader);
+        let foc_toml = state.generate_starter_toml();
+        assert!(crate::bsp::schema::parse_barefoc_toml(&foc_toml).is_ok());
+
+        state.new_project_is_bareboot = true;
+        let boot_toml = state.generate_starter_toml();
+        assert!(crate::bsp::schema::parse_bareboot_toml(&boot_toml).is_ok());
     }
 }

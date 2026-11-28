@@ -9,7 +9,7 @@ pub mod studio;
 pub mod theme;
 
 pub use app::{AppMode, BareconfigApp};
-pub use home::{HomeAction, HomeState, WorkspaceMode};
+pub use home::{HomeAction, HomeState};
 pub use mcp::McpServer;
 pub use setup::{SetupPage, SetupState};
 pub use theme::ThemeMode;

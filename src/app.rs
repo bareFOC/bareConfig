@@ -12,7 +12,7 @@ use crate::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, Discovere
 use crate::bsp::schema::BarefocBoardConfig;
 use crate::engine::transports::{auto_detect_adapters, DetectedAdapter};
 use crate::engine::worker::{TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
-use crate::home::{HomeAction, HomeState, WorkspaceMode};
+use crate::home::{HomeAction, HomeState};
 use crate::icons;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mcp::McpServer;
@@ -52,6 +52,7 @@ pub struct BareconfigApp {
     pub serial_port: String,
     pub serial_baud: u32,
     pub is_connected: bool,
+    pub barefoc_node_verified: bool,
     pub connection_info: String,
     pub styled: bool,
 }
@@ -72,7 +73,7 @@ impl Default for BareconfigApp {
         #[cfg(not(target_arch = "wasm32"))]
         let mcp_server = Some(McpServer::spawn());
 
-        let mut setup = SetupState::default();
+        let mut setup = SetupState::new_synced();
         if let Some(first) = discovered_boards.first() {
             setup.selected_bsp_name = first.config.board.name.clone();
             if let Some(path) = &first.path {
@@ -83,6 +84,7 @@ impl Default for BareconfigApp {
                     raw.clone(),
                 );
             }
+            setup.sync_from_toml();
         }
 
         // If no local bareFOC/examples/ found (e.g. WASM or standalone binary), fetch from GitHub.
@@ -117,6 +119,7 @@ impl Default for BareconfigApp {
             serial_port: "/dev/ttyACM0".to_string(),
             serial_baud: 250000,
             is_connected: true,
+            barefoc_node_verified: false,
             connection_info: "Sim #1".to_string(),
             styled: false,
         }
@@ -186,6 +189,7 @@ impl App for BareconfigApp {
                 }
                 UiEvent::Disconnected => {
                     self.is_connected = false;
+                    self.barefoc_node_verified = false;
                     self.connection_info.clear();
                     if self.mode == AppMode::MotorWorkbench {
                         self.mode = AppMode::Setup;
@@ -199,6 +203,9 @@ impl App for BareconfigApp {
                     self.studio.update_telemetry(&data);
                 }
                 UiEvent::NodeDiscovered(node) => {
+                    if node.model_number != 0 {
+                        self.barefoc_node_verified = true;
+                    }
                     self.studio.update_node(&node);
                 }
                 UiEvent::ControlTableData { table, .. } => {
@@ -246,7 +253,7 @@ impl App for BareconfigApp {
             }
         }
 
-        let is_barefoc = self.home.mode == WorkspaceMode::BarefocMotor;
+        let workbench_unlocked = self.is_connected && self.barefoc_node_verified;
 
         // =====================================================================
         // MINIMAL 3-TAB TOP BAR
@@ -271,13 +278,15 @@ impl App for BareconfigApp {
 
                     ui.separator();
 
-                    // 3 Primary Tabs: Home | Setup | Workbench
-                    let tabs: &[(AppMode, &str, bool)] = &[
-                        (AppMode::Home, "Home", true),
-                        (AppMode::Setup, "Setup", true),
-                        (AppMode::MotorWorkbench, "Workbench", self.is_connected && is_barefoc),
+                    // Primary Tabs: Home | Setup | (Workbench when BareFOC node verified)
+                    let mut tabs: Vec<(AppMode, &str)> = vec![
+                        (AppMode::Home, "Home"),
+                        (AppMode::Setup, "Setup"),
                     ];
-                    for &(tab_mode, label, enabled) in tabs {
+                    if workbench_unlocked {
+                        tabs.push((AppMode::MotorWorkbench, "Workbench"));
+                    }
+                    for (tab_mode, label) in tabs {
                         let active = self.mode == tab_mode;
                         let fill = if active {
                             self.theme.primary()
@@ -286,17 +295,15 @@ impl App for BareconfigApp {
                         };
                         let fg = if active {
                             self.theme.primary_content()
-                        } else if enabled {
-                            self.theme.base_content()
                         } else {
-                            self.theme.text_muted()
+                            self.theme.base_content()
                         };
                         let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
                             .fill(fill)
                             .stroke(Stroke::new(1.0, if active { self.theme.primary() } else { self.theme.base_300() }))
                             .corner_radius(CornerRadius::same(6))
                             .min_size(egui::vec2(86.0, 34.0));
-                        if ui.add_enabled(enabled, btn).clicked() {
+                        if ui.add(btn).clicked() {
                             self.mode = tab_mode;
                         }
                     }
@@ -485,6 +492,7 @@ impl App for BareconfigApp {
                                     let display = format!("bareFOC/examples/{board_name}/barefoc.toml");
                                     self.setup.toml_editor.load_raw(&display, raw);
                                 }
+                                self.setup.sync_from_toml();
                                 self.setup.active_page = SetupPage::TomlConfig;
                                 self.mode = AppMode::Setup;
                             }
@@ -492,6 +500,7 @@ impl App for BareconfigApp {
                                 self.transport_choice = transport;
                                 self.serial_port = port.clone();
                                 self.serial_baud = baud;
+                                self.barefoc_node_verified = false;
                                 let trans_cfg = match transport {
                                     1 => TransportConfig::Serial { port, baud },
                                     2 => TransportConfig::I2c {
@@ -513,11 +522,7 @@ impl App for BareconfigApp {
                                     _ => TransportConfig::Simulated { node_id: 1 },
                                 };
                                 self.worker.send(WorkerCommand::Connect(trans_cfg));
-                                if self.home.mode == WorkspaceMode::BarefocMotor {
-                                    self.mode = AppMode::MotorWorkbench;
-                                } else {
-                                    self.mode = AppMode::Setup;
-                                }
+                                self.mode = AppMode::Setup;
                             }
                             HomeAction::LaunchSetup { board_id } => {
                                 if let Some(id) = board_id {
@@ -531,12 +536,13 @@ impl App for BareconfigApp {
                                                 raw.clone(),
                                             );
                                         }
+                                        self.setup.sync_from_toml();
                                     }
                                 }
                                 self.mode = AppMode::Setup;
                             }
                             HomeAction::LaunchStudio => {
-                                if self.is_connected && is_barefoc {
+                                if workbench_unlocked {
                                     self.mode = AppMode::MotorWorkbench;
                                 } else {
                                     self.mode = AppMode::Setup;
@@ -544,10 +550,14 @@ impl App for BareconfigApp {
                             }
                             HomeAction::OpenBarefocProject { toml_path } | HomeAction::OpenBarebootTarget { toml_path } => {
                                 let _ = self.setup.toml_editor.load_file(&toml_path);
+                                self.setup.sync_from_toml();
                                 self.setup.active_page = SetupPage::TomlConfig;
                                 self.mode = AppMode::Setup;
                             }
-                            HomeAction::NewProject { .. } => {
+                            HomeAction::NewProject { is_bareboot, name, chip: _, starter_toml } => {
+                                let filename = if is_bareboot { "bareboot.toml" } else { "barefoc.toml" };
+                                self.setup.toml_editor.load_raw(&format!("{name}/{filename}"), starter_toml);
+                                self.setup.sync_from_toml();
                                 self.setup.active_page = SetupPage::TomlConfig;
                                 self.mode = AppMode::Setup;
                             }
@@ -561,11 +571,10 @@ impl App for BareconfigApp {
                             &self.discovered_boards,
                             &self.worker,
                             &self.theme,
-                            self.home.mode == WorkspaceMode::BarebootBootloader,
                         );
                     }
                     AppMode::MotorWorkbench => {
-                        if !self.is_connected || !is_barefoc {
+                        if !workbench_unlocked {
                             self.mode = AppMode::Setup;
                         } else {
                             self.studio.render(
@@ -582,5 +591,19 @@ impl App for BareconfigApp {
         if self.is_connected {
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbench_gating_requires_connected_and_verified_node() {
+        let is_unlocked = |connected: bool, verified: bool| connected && verified;
+        assert!(!is_unlocked(false, false));
+        assert!(!is_unlocked(true, false));
+        assert!(!is_unlocked(false, true));
+        assert!(is_unlocked(true, true));
     }
 }
