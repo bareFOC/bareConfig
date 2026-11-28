@@ -2,7 +2,7 @@
 //!
 //! Configures transport parameters for UART, I2C/I3C, CAN, and USB interfaces.
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use crate::icons;
 use crate::theme::ThemeMode;
 
@@ -112,7 +112,7 @@ pub fn render_host_comm(
                     RichText::new(*name)
                         .size(12.0)
                         .strong()
-                        .color(if active { Color32::WHITE } else { text_muted }),
+                        .color(if active { theme.primary_content() } else { text_muted }),
                 )
                 .fill(if active { theme.primary() } else { bg_card })
                 .stroke(Stroke::new(1.0, border_color))

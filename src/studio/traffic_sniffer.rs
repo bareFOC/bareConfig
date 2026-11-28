@@ -1,8 +1,9 @@
 //! Multi-Protocol Bus Traffic Sniffer decoding Katapult, MultiBus, DXL2, and Commander.
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Stroke, Ui};
 use std::collections::VecDeque;
 use crate::engine::worker::{PacketDirection, SnifferPacket, SnifferProtocol};
+use crate::theme::ThemeMode;
 
 const MAX_SNIFFER_PACKETS: usize = 500;
 
@@ -43,23 +44,24 @@ impl SnifferState {
 pub fn render_traffic_sniffer(
     state: &mut SnifferState,
     ui: &mut Ui,
+    theme: &ThemeMode,
 ) {
     ui.heading("Multi-Protocol Bus Traffic Sniffer");
 
     // Filter controls
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut state.filter_katapult, "Katapult");
         ui.checkbox(&mut state.filter_multibus, "MultiBus");
         ui.checkbox(&mut state.filter_dxl2, "Dynamixel DXL2");
         ui.checkbox(&mut state.filter_commander, "Commander");
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let pause_label = if state.paused { "Resume Sniffer" } else { "Pause" };
-        if ui.button(pause_label).clicked() {
+        if ui.add_sized([110.0, 34.0], egui::Button::new(pause_label)).clicked() {
             state.paused = !state.paused;
         }
 
-        if ui.button("Clear Log").clicked() {
+        if ui.add_sized([96.0, 34.0], egui::Button::new("Clear Log")).clicked() {
             state.packets.clear();
         }
     });
@@ -67,21 +69,23 @@ pub fn render_traffic_sniffer(
     ui.add_space(6.0);
 
     // Sniffer packets table
+    let max_h = (ui.available_height() - 16.0).max(200.0);
     egui::Frame::new()
-        .fill(Color32::from_rgb(16, 18, 22))
-        .inner_margin(6.0)
+        .fill(theme.base_200())
+        .stroke(Stroke::new(1.0, theme.base_300()))
+        .corner_radius(8.0)
+        .inner_margin(8.0)
         .show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(280.0).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(max_h).stick_to_bottom(true).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Time").strong().color(Color32::from_rgb(140, 150, 170)));
-                    ui.label(RichText::new("Dir").strong().color(Color32::from_rgb(140, 150, 170)));
-                    ui.label(RichText::new("Protocol").strong().color(Color32::from_rgb(140, 150, 170)));
-                    ui.label(RichText::new("Decoded Summary & Payload").strong().color(Color32::from_rgb(140, 150, 170)));
+                    ui.label(RichText::new("Time").strong().color(theme.text_muted()));
+                    ui.label(RichText::new("Dir").strong().color(theme.text_muted()));
+                    ui.label(RichText::new("Protocol").strong().color(theme.text_muted()));
+                    ui.label(RichText::new("Decoded Summary & Payload").strong().color(theme.text_muted()));
                 });
                 ui.separator();
 
                 for pkt in &state.packets {
-                    // Apply filters
                     let allowed = match pkt.protocol {
                         SnifferProtocol::Katapult => state.filter_katapult,
                         SnifferProtocol::MultiBus => state.filter_multibus,
@@ -93,31 +97,26 @@ pub fn render_traffic_sniffer(
                         continue;
                     }
 
-                    ui.horizontal(|ui| {
-                        // Timestamp
-                        ui.label(RichText::new(format!("+{:06.3}s", pkt.timestamp_s)).monospace().size(11.0).color(Color32::from_rgb(120, 130, 145)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("+{:06.3}s", pkt.timestamp_s)).monospace().size(12.0).color(theme.text_muted()));
 
-                        // Direction
                         let (dir_str, dir_col) = match pkt.direction {
-                            PacketDirection::HostToNode => ("TX ->", Color32::from_rgb(0, 180, 255)),
-                            PacketDirection::NodeToHost => ("<- RX", Color32::from_rgb(40, 200, 120)),
+                            PacketDirection::HostToNode => ("TX ->", theme.info()),
+                            PacketDirection::NodeToHost => ("<- RX", theme.success()),
                         };
-                        ui.label(RichText::new(dir_str).monospace().size(11.0).color(dir_col).strong());
+                        ui.label(RichText::new(dir_str).monospace().size(12.0).color(dir_col).strong());
 
-                        // Protocol badge
                         let (proto_str, proto_col) = match pkt.protocol {
-                            SnifferProtocol::Katapult => ("Katapult", Color32::from_rgb(255, 120, 50)),
-                            SnifferProtocol::MultiBus => ("MultiBus", Color32::from_rgb(0, 200, 255)),
-                            SnifferProtocol::Dxl2 => ("DXL2", Color32::from_rgb(255, 200, 50)),
-                            SnifferProtocol::Commander => ("Commander", Color32::from_rgb(200, 100, 255)),
-                            SnifferProtocol::Unknown => ("Raw", Color32::from_rgb(140, 140, 140)),
+                            SnifferProtocol::Katapult => ("Katapult", theme.warning()),
+                            SnifferProtocol::MultiBus => ("MultiBus", theme.info()),
+                            SnifferProtocol::Dxl2 => ("DXL2", theme.accent()),
+                            SnifferProtocol::Commander => ("Commander", theme.secondary()),
+                            SnifferProtocol::Unknown => ("Raw", theme.text_muted()),
                         };
-                        ui.label(RichText::new(proto_str).monospace().size(11.0).color(proto_col).strong());
+                        ui.label(RichText::new(proto_str).monospace().size(12.0).color(proto_col).strong());
 
-                        // Summary
-                        ui.label(RichText::new(&pkt.summary).monospace().size(11.0).color(Color32::from_rgb(220, 225, 235)));
+                        ui.label(RichText::new(&pkt.summary).monospace().size(12.0).color(theme.base_content()));
 
-                        // Hex bytes
                         let mut hex_str = String::new();
                         for (i, b) in pkt.raw_bytes.iter().enumerate() {
                             if i > 8 {
@@ -126,7 +125,7 @@ pub fn render_traffic_sniffer(
                             }
                             hex_str.push_str(&format!("{b:02X} "));
                         }
-                        ui.label(RichText::new(format!("[{hex_str}]")).monospace().size(10.0).color(Color32::from_rgb(100, 110, 125)));
+                        ui.label(RichText::new(format!("[{hex_str}]")).monospace().size(11.0).color(theme.text_muted()));
                     });
                 }
             });

@@ -1,10 +1,11 @@
 //! High-rate 60 FPS Oscilloscope using egui_plot with automated step-response benchmark.
 
-use egui::{Color32, RichText, Stroke, Ui};
+use egui::{RichText, Stroke, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::collections::VecDeque;
 
 use crate::engine::worker::{TelemetryData, WorkerCommand, WorkerHandles};
+use crate::theme::ThemeMode;
 
 const MAX_HISTORY_POINTS: usize = 600; // ~10 seconds at 60 FPS
 
@@ -83,22 +84,23 @@ pub fn render_oscilloscope(
     state: &mut OscilloscopeState,
     ui: &mut Ui,
     worker: &WorkerHandles,
+    theme: &ThemeMode,
 ) {
     ui.heading("Real-Time 60 FPS Telemetry Oscilloscope");
 
     // Controls bar
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut state.show_position, "Position (rad)");
         ui.checkbox(&mut state.show_velocity, "Velocity (rad/s)");
         ui.checkbox(&mut state.show_current, "Current Iq (A)");
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let pause_label = if state.paused { "Resume Stream" } else { "Pause" };
-        if ui.button(pause_label).clicked() {
+        if ui.add_sized([96.0, 34.0], egui::Button::new(pause_label)).clicked() {
             state.paused = !state.paused;
         }
 
-        if ui.button("Clear Scope").clicked() {
+        if ui.add_sized([96.0, 34.0], egui::Button::new("Clear Scope")).clicked() {
             state.time_points.clear();
             state.pos_actual.clear();
             state.pos_target.clear();
@@ -107,8 +109,14 @@ pub fn render_oscilloscope(
             state.iq_actual.clear();
         }
 
-        ui.add_space(10.0);
-        if ui.button(RichText::new("Inject Step Response (+1.0 rad)").strong().color(Color32::from_rgb(0, 180, 255))).clicked() {
+        ui.add_space(8.0);
+        if ui
+            .add_sized(
+                [210.0, 34.0],
+                egui::Button::new(RichText::new("Inject Step Response (+1.0 rad)").strong().color(theme.info())),
+            )
+            .clicked()
+        {
             worker.send(WorkerCommand::RunStepBenchmark {
                 node_id: 1,
                 step_rad: 1.0,
@@ -124,8 +132,8 @@ pub fn render_oscilloscope(
     ) {
         ui.add_space(4.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Step Benchmark:").strong().color(Color32::from_rgb(40, 200, 120)));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Step Benchmark:").strong().color(theme.success()));
                 ui.label(format!("Rise Time: {rise:.1} ms"));
                 ui.separator();
                 ui.label(format!("Settling Time: {settling:.1} ms"));
@@ -138,7 +146,7 @@ pub fn render_oscilloscope(
     ui.add_space(6.0);
 
     // egui_plot Viewport
-    let height = ui.available_height().max(250.0);
+    let height = ui.available_height().max(220.0);
     Plot::new("foc_telemetry_plot")
         .legend(Legend::default())
         .height(height)
@@ -157,14 +165,14 @@ pub fn render_oscilloscope(
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
                 plot_ui.line(Line::new("Present Position", PlotPoints::new(actual_pts))
-                    .stroke(Stroke::new(2.0, Color32::from_rgb(0, 180, 255))));
+                    .stroke(Stroke::new(2.0, theme.info())));
 
                 let target_pts: Vec<[f64; 2]> = state.time_points.iter()
                     .zip(state.pos_target.iter())
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
                 plot_ui.line(Line::new("Goal Position", PlotPoints::new(target_pts))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(100, 140, 200)))
+                    .stroke(Stroke::new(1.5, theme.secondary()))
                     .style(egui_plot::LineStyle::Dashed { length: 6.0 }));
             }
 
@@ -174,7 +182,7 @@ pub fn render_oscilloscope(
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
                 plot_ui.line(Line::new("Present Velocity", PlotPoints::new(vel_pts))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(40, 200, 120))));
+                    .stroke(Stroke::new(1.5, theme.success())));
             }
 
             if state.show_current {
@@ -183,7 +191,7 @@ pub fn render_oscilloscope(
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
                 plot_ui.line(Line::new("Iq Current", PlotPoints::new(iq_pts))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(255, 180, 50))));
+                    .stroke(Stroke::new(1.5, theme.warning())));
             }
         });
 }

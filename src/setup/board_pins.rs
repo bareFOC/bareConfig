@@ -68,7 +68,7 @@ pub fn render_board_pins(
                                     .color(text_main),
                             );
                             ui.label(
-                                RichText::new("[ VALID - initial_safe_pins! OK ]")
+                                RichText::new("VALID - initial_safe_pins! OK")
                                     .size(13.0)
                                     .strong()
                                     .color(success_color),

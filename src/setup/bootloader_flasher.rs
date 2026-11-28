@@ -3,7 +3,7 @@
 //! Handles Sector 0 Katapult bootloader deployment over UART, I2C, CAN, or SWD
 //! with configurable Sector 15 NVM flash preservation.
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::icons;
 use crate::theme::ThemeMode;
@@ -127,7 +127,7 @@ pub fn render_bootloader_flasher(
                 };
 
                 let flash_btn = egui::Button::new(
-                    RichText::new(btn_text).size(12.0).strong().color(Color32::WHITE),
+                    RichText::new(btn_text).size(13.0).strong().color(theme.primary_content()),
                 )
                 .fill(accent_amber)
                 .stroke(Stroke::new(1.0, border_color))
@@ -151,14 +151,15 @@ pub fn render_bootloader_flasher(
 
         // Build & Flash Log Console
         ui.label(RichText::new("Deployment Console:").strong().color(text_main));
+        let log_h = (ui.available_height() - 16.0).max(140.0);
         Frame::new()
             .fill(theme.bg_base())
             .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(140.0)
+                    .max_height(log_h)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for line in &state.logs {

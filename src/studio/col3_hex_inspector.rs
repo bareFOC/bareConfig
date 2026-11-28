@@ -1,10 +1,11 @@
 //! 384-Byte / 512-Byte Control Table Hex Inspector with register decoding.
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use crate::engine::registers::{
     self, describe_register, is_known_register, CONTROL_TABLE_SIZE,
 };
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
+use crate::theme::ThemeMode;
 
 pub struct HexInspectorState {
     pub table_bytes: Vec<u8>,
@@ -48,11 +49,12 @@ pub fn render_hex_inspector(
     state: &mut HexInspectorState,
     ui: &mut Ui,
     worker: &WorkerHandles,
+    theme: &ThemeMode,
 ) {
     ui.heading("Control Table Hex Inspector");
 
-    ui.horizontal(|ui| {
-        if ui.button("Read Full 512B Table").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_sized([155.0, 34.0], egui::Button::new("Read Full 512B Table")).clicked() {
             worker.send(WorkerCommand::ReadControlTable { node_id: 1 });
         }
         ui.label("Search:");
@@ -74,8 +76,8 @@ pub fn render_hex_inspector(
         };
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Address 0x{addr:04X}:")).strong().color(Color32::from_rgb(0, 180, 255)));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Address 0x{addr:04X}:")).strong().color(theme.info()));
                 ui.label(RichText::new(format!("{reg_name} ({reg_desc})")).strong());
                 ui.label(format!("Hex: 0x{val_u8:02X} | Dec: {val_u8} | f32: {val_f32:.4}"));
             });
@@ -84,9 +86,10 @@ pub fn render_hex_inspector(
     }
 
     let query = state.search_query.trim().to_ascii_lowercase();
+    let scroll_h = (ui.available_height() - 16.0).max(200.0);
 
     // Hex rows table
-    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(scroll_h).show(ui, |ui| {
         let total_rows = (state.table_bytes.len() + 15) / 16;
         for row in 0..total_rows {
             let row_addr = (row * 16) as u16;
@@ -96,7 +99,7 @@ pub fn render_hex_inspector(
 
             ui.horizontal(|ui| {
                 // Address offset
-                ui.label(RichText::new(format!("0x{row_addr:04X}")).monospace().color(Color32::from_rgb(120, 140, 170)));
+                ui.label(RichText::new(format!("0x{row_addr:04X}")).monospace().color(theme.text_muted()));
 
                 // 16 Hex bytes
                 for col in 0..16 {
@@ -106,13 +109,13 @@ pub fn render_hex_inspector(
                         let is_named = is_known_register(addr);
 
                         let color = if is_selected {
-                            Color32::from_rgb(255, 220, 80)
+                            theme.warning()
                         } else if is_named {
-                            Color32::from_rgb(0, 180, 255)
+                            theme.info()
                         } else if byte != 0 {
-                            Color32::from_rgb(220, 220, 220)
+                            theme.base_content()
                         } else {
-                            Color32::from_rgb(80, 85, 95)
+                            theme.text_muted()
                         };
 
                         let text = RichText::new(format!("{byte:02X}")).monospace().color(color);
@@ -134,7 +137,7 @@ pub fn render_hex_inspector(
                         }
                     }
                 }
-                ui.label(RichText::new(ascii).monospace().color(Color32::from_rgb(140, 150, 160)));
+                ui.label(RichText::new(ascii).monospace().color(theme.text_muted()));
             });
         }
     });

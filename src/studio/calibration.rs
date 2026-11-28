@@ -6,7 +6,7 @@
 //! 3. Safe closed-loop jog testing (CW / CCW / Stop)
 //! 4. Non-volatile calibration persistence (Sector 15 Flash commit)
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::icons;
 use crate::theme::ThemeMode;
@@ -163,7 +163,7 @@ pub fn render_calibration(
 
                     let can_run = state.safety_gate_confirmed && !state.align_in_progress;
                     let run_btn = egui::Button::new(
-                        RichText::new(btn_text).size(12.0).strong().color(Color32::WHITE),
+                        RichText::new(btn_text).size(13.0).strong().color(theme.primary_content()),
                     )
                     .fill(if can_run { theme.primary() } else { bg_card })
                     .stroke(Stroke::new(1.0, border_color))
@@ -239,7 +239,7 @@ pub fn render_calibration(
                         worker.send(WorkerCommand::SetGoalVelocity { node_id: 1, velocity: -state.jog_velocity });
                     }
 
-                    let stop_btn = egui::Button::new(RichText::new("STOP / Coast").strong().color(Color32::WHITE))
+                    let stop_btn = egui::Button::new(RichText::new("STOP / Coast").strong().color(theme.error_content()))
                         .fill(theme.error())
                         .stroke(Stroke::new(1.0, border_color))
                         .corner_radius(CornerRadius::same(6));
@@ -297,7 +297,7 @@ pub fn render_calibration(
                 ui.add_space(8.0);
 
                 let save_btn = egui::Button::new(
-                    RichText::new("Save Calibration to Sector 15 Flash").size(12.0).strong().color(Color32::WHITE),
+                    RichText::new("Save Calibration to Sector 15 Flash").size(13.0).strong().color(theme.primary_content()),
                 )
                 .fill(theme.primary())
                 .stroke(Stroke::new(1.0, border_color))

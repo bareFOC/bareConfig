@@ -294,14 +294,15 @@ pub fn render_toml_editor(
         ui.add_space(8.0);
 
         // Raw Text Editor
+        let editor_h = (ui.available_height() - 16.0).max(200.0);
         Frame::new()
             .fill(theme.bg_base())
             .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(400.0)
+                    .max_height(editor_h)
                     .show(ui, |ui| {
                         let edit = egui::TextEdit::multiline(&mut state.content)
                             .font(egui::TextStyle::Monospace)

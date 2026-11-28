@@ -1,7 +1,8 @@
 //! Multi-Axis Bus Cockpit for managing multiple actuator nodes.
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use crate::engine::worker::{DiscoveredNode, WorkerCommand, WorkerHandles};
+use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone)]
 pub struct CockpitNode {
@@ -67,18 +68,19 @@ pub fn render_cockpit(
     state: &mut CockpitState,
     ui: &mut Ui,
     worker: &WorkerHandles,
+    theme: &ThemeMode,
 ) {
     ui.heading("Multi-Axis Bus Cockpit");
     ui.label("Status and multi-node synchronization over the shared bus.");
     ui.add_space(6.0);
 
     // Global bus buttons
-    ui.horizontal(|ui| {
-        if ui.button(RichText::new("Scan Bus").strong()).clicked() {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_sized([96.0, 34.0], egui::Button::new(RichText::new("Scan Bus").strong())).clicked() {
             worker.send(WorkerCommand::ScanNodes);
         }
 
-        if ui.button(RichText::new("EMERGENCY STOP (ALL)").color(Color32::from_rgb(255, 80, 80)).strong()).clicked() {
+        if ui.add_sized([175.0, 34.0], egui::Button::new(RichText::new("EMERGENCY STOP (ALL)").color(theme.error()).strong())).clicked() {
             for node in &mut state.nodes {
                 node.is_armed = false;
                 worker.send(WorkerCommand::SetTorqueEnable { node_id: node.node_id, enable: false });
@@ -86,7 +88,7 @@ pub fn render_cockpit(
             }
         }
 
-        if ui.button(RichText::new("Sync Target 0.0").strong()).clicked() {
+        if ui.add_sized([130.0, 34.0], egui::Button::new(RichText::new("Sync Target 0.0").strong())).clicked() {
             for node in &mut state.nodes {
                 node.target_pos = 0.0;
                 worker.send(WorkerCommand::SetGoalPosition { node_id: node.node_id, position: 0.0 });
@@ -99,7 +101,7 @@ pub fn render_cockpit(
     // Node Cards Table
     for node in &mut state.nodes {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Node #{}", node.node_id)).strong().size(15.0));
                 ui.label(format!("Model 0x{:04X}", node.model_number));
                 ui.label(format!("Mode: {}", node.mode_name));
@@ -109,11 +111,11 @@ pub fn render_cockpit(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let arm_btn_text = if node.is_armed { "DISARM" } else { "ARM" };
                     let arm_color = if node.is_armed {
-                        Color32::from_rgb(255, 120, 120)
+                        theme.error()
                     } else {
-                        Color32::from_rgb(40, 200, 120)
+                        theme.success()
                     };
-                    if ui.button(RichText::new(arm_btn_text).color(arm_color).strong()).clicked() {
+                    if ui.add_sized([84.0, 34.0], egui::Button::new(RichText::new(arm_btn_text).color(arm_color).strong())).clicked() {
                         node.is_armed = !node.is_armed;
                         worker.send(WorkerCommand::SetTorqueEnable {
                             node_id: node.node_id,

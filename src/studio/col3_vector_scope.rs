@@ -1,7 +1,8 @@
 //! FOC Vector Scope (Clarke/Park transforms) and SVPWM 6-Sector Hexagon visualizer.
 
-use egui::{Color32, Pos2, RichText, Stroke, Ui, Vec2};
+use egui::{Pos2, RichText, Stroke, Ui, Vec2};
 use crate::engine::worker::TelemetryData;
+use crate::theme::ThemeMode;
 
 pub struct VectorScopeState {
     pub id: f32,
@@ -47,6 +48,7 @@ impl VectorScopeState {
 pub fn render_vector_scopes(
     state: &mut VectorScopeState,
     ui: &mut Ui,
+    theme: &ThemeMode,
 ) {
     ui.heading("FOC Vector & Modulation Scopes");
 
@@ -64,13 +66,13 @@ pub fn render_vector_scopes(
             let radius = rect.height() * 0.42;
 
             // Background & Grid
-            painter.circle_filled(center, radius, Color32::from_rgb(22, 26, 32));
-            painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_rgb(50, 58, 70)));
-            painter.circle_stroke(center, radius * 0.5, Stroke::new(1.0, Color32::from_rgb(38, 44, 54)));
+            painter.circle_filled(center, radius, theme.base_200());
+            painter.circle_stroke(center, radius, Stroke::new(1.0, theme.base_300()));
+            painter.circle_stroke(center, radius * 0.5, Stroke::new(1.0, theme.base_300()));
 
             // Crosshair Axes (Id horizontal, Iq vertical)
-            painter.line_segment([Pos2::new(center.x - radius, center.y), Pos2::new(center.x + radius, center.y)], Stroke::new(1.0, Color32::from_rgb(60, 70, 85)));
-            painter.line_segment([Pos2::new(center.x, center.y - radius), Pos2::new(center.x, center.y + radius)], Stroke::new(1.0, Color32::from_rgb(60, 70, 85)));
+            painter.line_segment([Pos2::new(center.x - radius, center.y), Pos2::new(center.x + radius, center.y)], Stroke::new(1.0, theme.text_muted()));
+            painter.line_segment([Pos2::new(center.x, center.y - radius), Pos2::new(center.x, center.y + radius)], Stroke::new(1.0, theme.text_muted()));
 
             // Draw Current Vector (Id, Iq)
             let scale = radius / state.max_current.max(0.1);
@@ -78,13 +80,13 @@ pub fn render_vector_scopes(
             let tip_y = center.y - state.iq * scale;
             let vec_tip = Pos2::new(tip_x, tip_y);
 
-            painter.line_segment([center, vec_tip], Stroke::new(3.0, Color32::from_rgb(255, 180, 50)));
-            painter.circle_filled(vec_tip, 4.0, Color32::from_rgb(255, 220, 100));
+            painter.line_segment([center, vec_tip], Stroke::new(3.0, theme.warning()));
+            painter.circle_filled(vec_tip, 4.0, theme.warning());
 
             // Clarke locus (Ialpha, Ibeta)
             let clarke_tip = Pos2::new(center.x + state.i_alpha * scale, center.y - state.i_beta * scale);
-            painter.line_segment([center, clarke_tip], Stroke::new(1.5, Color32::from_rgb(0, 180, 255)));
-            painter.circle_filled(clarke_tip, 3.0, Color32::from_rgb(0, 220, 255));
+            painter.line_segment([center, clarke_tip], Stroke::new(1.5, theme.info()));
+            painter.circle_filled(clarke_tip, 3.0, theme.info());
         });
 
         ui.add_space(8.0);
@@ -117,14 +119,13 @@ pub fn render_vector_scopes(
             // Draw hexagon boundary
             for i in 0..6 {
                 let next = (i + 1) % 6;
-                painter.line_segment([vertices[i], vertices[next]], Stroke::new(1.5, Color32::from_rgb(60, 80, 110)));
-                // Radial lines from center to vertices
-                painter.line_segment([center, vertices[i]], Stroke::new(1.0, Color32::from_rgb(40, 50, 70)));
+                painter.line_segment([vertices[i], vertices[next]], Stroke::new(1.5, theme.secondary()));
+                painter.line_segment([center, vertices[i]], Stroke::new(1.0, theme.base_300()));
             }
 
             // Inscribed linear circle
             let inscribed_radius = hex_radius * 0.866025; // sqrt(3)/2
-            painter.circle_stroke(center, inscribed_radius, Stroke::new(1.0, Color32::from_rgb(70, 75, 90)));
+            painter.circle_stroke(center, inscribed_radius, Stroke::new(1.0, theme.text_muted()));
 
             // Draw rotating Voltage Vector Vs
             let _v_mag = (state.v_alpha * state.v_alpha + state.v_beta * state.v_beta).sqrt();
@@ -133,8 +134,8 @@ pub fn render_vector_scopes(
             let tip_y = center.y - state.v_beta * v_scale;
             let v_tip = Pos2::new(tip_x, tip_y);
 
-            painter.line_segment([center, v_tip], Stroke::new(3.0, Color32::from_rgb(40, 200, 120)));
-            painter.circle_filled(v_tip, 4.0, Color32::from_rgb(100, 255, 160));
+            painter.line_segment([center, v_tip], Stroke::new(3.0, theme.success()));
+            painter.circle_filled(v_tip, 4.0, theme.success());
         });
     });
 }
