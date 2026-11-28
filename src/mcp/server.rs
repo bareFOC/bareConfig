@@ -19,46 +19,59 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Spawns a background HTTP listener on `127.0.0.1:port`.
+    /// Spawns a background HTTP listener on `127.0.0.1:port` (native targets only).
     pub fn spawn_on_port(port: u16) -> Self {
-        let running = Arc::new(AtomicBool::new(true));
-        let client_count = Arc::new(AtomicUsize::new(0));
-
-        let running_clone = running.clone();
-        let client_count_clone = client_count.clone();
-
-        let handle = thread::spawn(move || {
-            let addr = format!("127.0.0.1:{port}");
-            let listener = match TcpListener::bind(&addr) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("Failed to bind MCP server to {addr}: {e}");
-                    return;
-                }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Self {
+                running: Arc::new(AtomicBool::new(false)),
+                client_count: Arc::new(AtomicUsize::new(0)),
+                port,
+                handle: None,
             };
-            let _ = listener.set_nonblocking(true);
+        }
 
-            while running_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        client_count_clone.fetch_add(1, Ordering::Relaxed);
-                        let _ = handle_connection(stream);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let running = Arc::new(AtomicBool::new(true));
+            let client_count = Arc::new(AtomicUsize::new(0));
+
+            let running_clone = running.clone();
+            let client_count_clone = client_count.clone();
+
+            let handle = thread::spawn(move || {
+                let addr = format!("127.0.0.1:{port}");
+                let listener = match TcpListener::bind(&addr) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("Failed to bind MCP server to {addr}: {e}");
+                        return;
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    Err(_) => {
-                        thread::sleep(std::time::Duration::from_millis(50));
+                };
+                let _ = listener.set_nonblocking(true);
+
+                while running_clone.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            client_count_clone.fetch_add(1, Ordering::Relaxed);
+                            let _ = handle_connection(stream);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(_) => {
+                            thread::sleep(std::time::Duration::from_millis(50));
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        Self {
-            running,
-            client_count,
-            port,
-            handle: Some(handle),
+            Self {
+                running,
+                client_count,
+                port,
+                handle: Some(handle),
+            }
         }
     }
 

@@ -66,8 +66,11 @@ impl Default for BareconfigApp {
         // Connect by default to simulation for immediate interactivity
         worker.send(WorkerCommand::Connect(TransportConfig::Simulated { node_id: 1 }));
 
-        // Spawn background local MCP server on 127.0.0.1:8765
+        // Spawn background local MCP server on 127.0.0.1:8765 (native only)
+        #[cfg(not(target_arch = "wasm32"))]
         let mcp_server = Some(McpServer::spawn());
+        #[cfg(target_arch = "wasm32")]
+        let mcp_server = None;
 
         let mut setup = SetupState::default();
         if let Some(first) = discovered_boards.first() {
