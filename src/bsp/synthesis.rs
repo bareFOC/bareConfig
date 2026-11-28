@@ -55,12 +55,14 @@ impl BarefocBoardConfig {
 
 #[cfg(test)]
 mod tests {
-    use crate::bsp::discovery::EMBEDDED_MINIATA_TOML;
     use crate::bsp::schema::parse_barefoc_toml;
+
+    const MINIATA_EXAMPLE_TOML: &str =
+        include_str!("../../../bareFOC/examples/miniata/barefoc.toml");
 
     #[test]
     fn test_synthesis_miniata() {
-        let board = parse_barefoc_toml(EMBEDDED_MINIATA_TOML).expect("Valid miniata toml");
+        let board = parse_barefoc_toml(MINIATA_EXAMPLE_TOML).expect("Valid miniata toml");
 
         let client_cfg = board.to_bareboot_config();
         assert_eq!(client_cfg.target, "stm32h503kbu6");

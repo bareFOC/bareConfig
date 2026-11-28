@@ -4,6 +4,7 @@
 //! with Sector 15 NVM calibration preservation and live build logs streaming.
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use crate::bsp::discovery::DiscoveredBoard;
 use crate::bsp::schema::BarefocBoardConfig;
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::icons;
@@ -37,6 +38,7 @@ pub fn render_app_flasher(
     state: &mut AppFlasherState,
     ui: &mut Ui,
     available_boards: &[BarefocBoardConfig],
+    discovered_boards: &[DiscoveredBoard],
     worker: &WorkerHandles,
     theme: &ThemeMode,
 ) {
@@ -155,13 +157,33 @@ pub fn render_app_flasher(
                     .corner_radius(CornerRadius::same(6));
 
                     if ui.add(export_btn).clicked() {
-                        let toml_path = format!("boards/{}/barefoc.toml", state.selected_board_name);
-                        state.logs.push(format!("[export] Exporting live settings to {toml_path}"));
-                        worker.send(WorkerCommand::ExportLiveSettingsToToml {
-                            node_id: 1,
-                            bsp_name: state.selected_board_name.clone(),
-                            toml_path,
-                        });
+                        let matched = discovered_boards
+                            .iter()
+                            .find(|b| b.config.board.name == state.selected_board_name);
+                        let toml_path = matched
+                            .and_then(|b| b.path.as_ref())
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("bareFOC/examples/{}/barefoc.toml", state.selected_board_name));
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let content = matched
+                                .and_then(|b| b.raw_toml.as_deref())
+                                .unwrap_or(crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE);
+                            if let Err(err) = crate::bsp::discovery::trigger_browser_download("barefoc.toml", content) {
+                                state.logs.push(format!("[export] Download failed: {err}"));
+                            } else {
+                                state.logs.push("[export] Triggered browser download of barefoc.toml".to_string());
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            state.logs.push(format!("[export] Exporting live settings to {toml_path}"));
+                            worker.send(WorkerCommand::ExportLiveSettingsToToml {
+                                node_id: 1,
+                                bsp_name: state.selected_board_name.clone(),
+                                toml_path,
+                            });
+                        }
                     }
                 });
             });

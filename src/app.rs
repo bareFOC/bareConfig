@@ -4,10 +4,11 @@
 //! conditionally-gated "Motor Workbench"), universal hero telemetry header,
 //! MCP server integration with 1-click config copying, and theme management with zero emojis.
 
+use std::sync::mpsc::{self, Receiver};
 use eframe::App;
 use egui::{CentralPanel, Color32, CornerRadius, Frame, Margin, Panel, RichText, Stroke, Ui};
 
-use crate::bsp::discovery::{BspDiscovery, DiscoveredBoard};
+use crate::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
 use crate::bsp::schema::BarefocBoardConfig;
 use crate::engine::transports::{auto_detect_adapters, DetectedAdapter};
 use crate::engine::worker::{TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
@@ -40,6 +41,8 @@ pub struct BareconfigApp {
     pub discovered_boards: Vec<DiscoveredBoard>,
     pub available_boards: Vec<BarefocBoardConfig>,
     pub detected_adapters: Vec<DetectedAdapter>,
+    pub github_fetch_rx: Option<Receiver<Result<Vec<DiscoveredBoard>, String>>>,
+    pub github_syncing: bool,
 
     // Connection bar state
     pub transport_choice: usize, // 0 = Simulation, 1 = Serial, 2 = I2C, 3 = I3C, 4 = CAN, 5 = probe-rs
@@ -71,8 +74,22 @@ impl Default for BareconfigApp {
             setup.selected_bsp_name = first.config.board.name.clone();
             if let Some(path) = &first.path {
                 let _ = setup.toml_editor.load_file(&path.to_string_lossy());
+            } else if let Some(raw) = &first.raw_toml {
+                setup.toml_editor.load_raw(
+                    &format!("bareFOC/examples/{}/barefoc.toml", first.config.board.name),
+                    raw.clone(),
+                );
             }
         }
+
+        // If no local bareFOC/examples/ found (e.g. WASM or standalone binary), fetch from GitHub.
+        let (github_fetch_rx, github_syncing, status_message) = if discovered_boards.is_empty() {
+            let (tx, rx) = mpsc::channel();
+            spawn_github_examples_fetch(tx);
+            (Some(rx), true, "Fetching boards from GitHub bareFOC/examples...".to_string())
+        } else {
+            (None, false, "Ready".to_string())
+        };
 
         Self {
             worker,
@@ -88,13 +105,15 @@ impl Default for BareconfigApp {
             discovered_boards,
             available_boards,
             detected_adapters,
+            github_fetch_rx,
+            github_syncing,
 
             transport_choice: 0,
             serial_port: "/dev/ttyACM0".to_string(),
             serial_baud: 250000,
             is_connected: true,
             connection_info: "Simulation: Virtual Actuator #1".to_string(),
-            status_message: "Ready".to_string(),
+            status_message,
             styled: false,
         }
     }
@@ -108,6 +127,43 @@ impl App for BareconfigApp {
         if !self.styled {
             ctx.set_visuals(self.theme.visuals());
             self.styled = true;
+        }
+
+        // Poll pending GitHub examples fetch
+        if let Some(rx) = &self.github_fetch_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.github_syncing = false;
+                self.github_fetch_rx = None;
+                match result {
+                    Ok(remote_boards) => {
+                        let count = remote_boards.len();
+                        for entry in remote_boards {
+                            if let Some(pos) = self.discovered_boards.iter().position(|b| b.config.board.name == entry.config.board.name) {
+                                self.discovered_boards[pos] = entry;
+                            } else {
+                                self.discovered_boards.push(entry);
+                            }
+                        }
+                        self.discovered_boards.sort_by(|a, b| a.config.board.name.cmp(&b.config.board.name));
+                        self.available_boards = self.discovered_boards.iter().map(|d| d.config.clone()).collect();
+                        if self.setup.selected_bsp_name.is_empty() {
+                            if let Some(first) = self.discovered_boards.first() {
+                                self.setup.selected_bsp_name = first.config.board.name.clone();
+                                if let Some(raw) = &first.raw_toml {
+                                    self.setup.toml_editor.load_raw(
+                                        &format!("bareFOC/examples/{}/barefoc.toml", first.config.board.name),
+                                        raw.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        self.status_message = format!("Synced {count} board(s) from GitHub bareFOC/examples");
+                    }
+                    Err(err) => {
+                        self.status_message = format!("GitHub sync failed: {err}");
+                    }
+                }
+            }
         }
 
         // Drain incoming asynchronous worker events
@@ -379,11 +435,39 @@ impl App for BareconfigApp {
                             self.experience,
                             &self.discovered_boards,
                             &self.detected_adapters,
+                            self.github_syncing,
                         );
                         match action {
                             HomeAction::RefreshAdapters => {
                                 self.detected_adapters = auto_detect_adapters();
                                 self.status_message = format!("Detected {} adapter(s)/probe(s)", self.detected_adapters.len());
+                            }
+                            HomeAction::SyncFromGithub => {
+                                let (tx, rx) = mpsc::channel();
+                                spawn_github_examples_fetch(tx);
+                                self.github_fetch_rx = Some(rx);
+                                self.github_syncing = true;
+                                self.status_message = "Syncing boards from GitHub bareFOC/examples...".to_string();
+                            }
+                            HomeAction::OpenBoardToml { toml_path, raw_toml, board_name } => {
+                                if let Some(path) = toml_path {
+                                    if let Err(err) = self.setup.toml_editor.load_file(&path) {
+                                        if let Some(raw) = raw_toml {
+                                            self.setup.toml_editor.load_raw(&path, raw);
+                                            self.status_message = format!("Loaded {board_name} from cache");
+                                        } else {
+                                            self.status_message = err;
+                                        }
+                                    } else {
+                                        self.status_message = format!("Loaded {path}");
+                                    }
+                                } else if let Some(raw) = raw_toml {
+                                    let display = format!("bareFOC/examples/{board_name}/barefoc.toml");
+                                    self.setup.toml_editor.load_raw(&display, raw);
+                                    self.status_message = format!("Loaded {board_name} from GitHub");
+                                }
+                                self.setup.active_page = SetupPage::TomlConfig;
+                                self.mode = AppMode::Setup;
                             }
                             HomeAction::Connect { transport, port, baud } => {
                                 self.transport_choice = transport;
@@ -422,6 +506,11 @@ impl App for BareconfigApp {
                                         self.setup.selected_bsp_name = entry.config.board.name.clone();
                                         if let Some(path) = &entry.path {
                                             let _ = self.setup.toml_editor.load_file(&path.to_string_lossy());
+                                        } else if let Some(raw) = &entry.raw_toml {
+                                            self.setup.toml_editor.load_raw(
+                                                &format!("bareFOC/examples/{}/barefoc.toml", entry.config.board.name),
+                                                raw.clone(),
+                                            );
                                         }
                                     }
                                 }

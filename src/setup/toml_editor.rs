@@ -57,23 +57,49 @@ impl TomlEditorState {
         Ok(())
     }
 
-    /// Save the current editor buffer to `self.file_path`.
+    /// Load a TOML buffer directly (e.g. from GitHub runtime fetch or WASM).
+    pub fn load_raw(&mut self, display_path: &str, content: String) {
+        self.file_path = display_path.to_string();
+        self.save_as_path = display_path.to_string();
+        self.content = content;
+        self.is_bareboot = display_path.contains("bareboot")
+            || (!self.content.contains("[gate_driver]") && self.content.contains("boot_window_ms"));
+        self.dirty = false;
+        self.validate();
+    }
+
+    /// Save the current editor buffer to `self.file_path` (or trigger browser download on WASM).
     pub fn save_file(&mut self) -> Result<(), String> {
         let path = self.file_path.trim().to_string();
         if path.is_empty() {
             return Err("File path cannot be empty".to_string());
         }
-        if let Some(parent) = Path::new(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let filename = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("barefoc.toml");
+            crate::bsp::discovery::trigger_browser_download(filename, &self.content)?;
+            self.dirty = false;
+            self.validate();
+            self.validation_status = format!("Downloaded {filename}");
+            return Ok(());
         }
-        std::fs::write(&path, &self.content)
-            .map_err(|e| format!("Save failed ({path}): {e}"))?;
-        self.dirty = false;
-        self.validate();
-        self.validation_status = format!("Saved to {path}");
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(parent) = Path::new(&path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(&path, &self.content)
+                .map_err(|e| format!("Save failed ({path}): {e}"))?;
+            self.dirty = false;
+            self.validate();
+            self.validation_status = format!("Saved to {path}");
+            Ok(())
+        }
     }
 
     /// Save the current editor buffer to a new path and make it the active file.
@@ -219,6 +245,11 @@ pub fn render_toml_editor(
                                     if let Some(path) = &entry.path {
                                         let p = path.to_string_lossy().to_string();
                                         let _ = state.load_file(&p);
+                                    } else if let Some(raw) = &entry.raw_toml {
+                                        state.load_raw(
+                                            &format!("bareFOC/examples/{}/barefoc.toml", entry.config.board.name),
+                                            raw.clone(),
+                                        );
                                     } else {
                                         state.content = DEFAULT_MINIATA_SAMPLE.to_string();
                                         state.is_bareboot = false;

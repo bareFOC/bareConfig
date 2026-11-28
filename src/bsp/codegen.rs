@@ -977,12 +977,14 @@ pub fn process_board_build(toml_path: &Path, out_dir: &Path) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bsp::discovery::EMBEDDED_MINIATA_TOML;
     use crate::bsp::schema::parse_barefoc_toml;
+
+    const MINIATA_EXAMPLE_TOML: &str =
+        include_str!("../../../bareFOC/examples/miniata/barefoc.toml");
 
     #[test]
     fn test_memory_x_generation() {
-        let board = parse_barefoc_toml(EMBEDDED_MINIATA_TOML).unwrap();
+        let board = parse_barefoc_toml(MINIATA_EXAMPLE_TOML).unwrap();
         let memory_x = generate_memory_x(&board);
         assert!(memory_x.contains("FLASH : ORIGIN = 0x08002000, LENGTH = 112K"));
         assert!(memory_x.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 32K"));
@@ -990,7 +992,7 @@ mod tests {
 
     #[test]
     fn test_bsp_rust_code_generation() {
-        let board = parse_barefoc_toml(EMBEDDED_MINIATA_TOML).unwrap();
+        let board = parse_barefoc_toml(MINIATA_EXAMPLE_TOML).unwrap();
         let code = generate_bsp_rust_code(&board);
         assert!(code.contains("pub const BOARD_NAME: &str = \"miniata-stm32h5\";"));
         assert!(code.contains("pub const POLE_PAIRS: u8 = 7;"));

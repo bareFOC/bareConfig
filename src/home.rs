@@ -27,9 +27,15 @@ pub enum WorkspaceMode {
 pub enum HomeAction {
     None,
     RefreshAdapters,
+    SyncFromGithub,
     Connect { transport: usize, port: String, baud: u32 },
     OpenBarefocProject { toml_path: String },
     OpenBarebootTarget { toml_path: String },
+    OpenBoardToml {
+        toml_path: Option<String>,
+        raw_toml: Option<String>,
+        board_name: String,
+    },
     LaunchSetup { board_id: Option<String>, step: Option<usize> },
     LaunchStudio,
     NewProject { is_bareboot: bool, name: String, chip: String },
@@ -79,6 +85,7 @@ impl HomeState {
         experience: ExperienceMode,
         discovered_boards: &[DiscoveredBoard],
         detected_adapters: &[DetectedAdapter],
+        github_syncing: bool,
     ) -> HomeAction {
         let mut action = HomeAction::None;
 
@@ -386,6 +393,22 @@ impl HomeState {
                                 .strong()
                                 .color(text_main),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let sync_label = if github_syncing {
+                                    "Syncing..."
+                                } else {
+                                    "Sync from GitHub"
+                                };
+                                let sync_btn = egui::Button::new(
+                                    RichText::new(sync_label).size(11.0).color(text_main),
+                                )
+                                .fill(bg_card)
+                                .stroke(Stroke::new(1.0, border_subtle))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_enabled(!github_syncing, sync_btn).clicked() {
+                                    action = HomeAction::SyncFromGithub;
+                                }
+                            });
                         });
                         ui.label(
                             RichText::new("Board presets are discovered dynamically from bareFOC/examples/*/barefoc.toml.")
@@ -468,7 +491,7 @@ impl HomeState {
                                                 };
                                             }
 
-                                            if !path_str.is_empty() {
+                                            if entry.path.is_some() || entry.raw_toml.is_some() {
                                                 let edit_btn = egui::Button::new(
                                                     RichText::new("Edit TOML").size(11.0).color(text_main),
                                                 )
@@ -477,8 +500,10 @@ impl HomeState {
                                                 .corner_radius(CornerRadius::same(6));
 
                                                 if ui.add(edit_btn).clicked() {
-                                                    action = HomeAction::OpenBarefocProject {
-                                                        toml_path: path_str.clone(),
+                                                    action = HomeAction::OpenBoardToml {
+                                                        toml_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
+                                                        raw_toml: entry.raw_toml.clone(),
+                                                        board_name: cfg.board.name.clone(),
                                                     };
                                                 }
                                             }

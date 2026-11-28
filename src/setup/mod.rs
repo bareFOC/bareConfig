@@ -187,6 +187,7 @@ impl SetupState {
                                 &mut self.app_flasher,
                                 ui,
                                 available_boards,
+                                discovered_boards,
                                 worker,
                                 theme,
                             );

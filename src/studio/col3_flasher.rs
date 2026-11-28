@@ -98,7 +98,15 @@ pub fn render_flasher(
 
             // Export Live Settings to barefoc.toml action
             if ui.button(RichText::new("Export Live Settings to barefoc.toml").strong()).clicked() {
-                let toml_path = format!("boards/{}/barefoc.toml", state.selected_board_name);
+                let toml_path = format!("bareFOC/examples/{}/barefoc.toml", state.selected_board_name);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = crate::bsp::discovery::trigger_browser_download(
+                        "barefoc.toml",
+                        crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE,
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 worker.send(WorkerCommand::ExportLiveSettingsToToml {
                     node_id: 1,
                     bsp_name: state.selected_board_name.clone(),

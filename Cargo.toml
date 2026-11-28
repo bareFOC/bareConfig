@@ -32,6 +32,8 @@ web-sys = { version = "0.3", features = [
     "Window",
     "Document",
     "Element",
+    "HtmlElement",
+    "HtmlAnchorElement",
     "HtmlCanvasElement",
     "Navigator",
     "Serial",
@@ -40,6 +42,14 @@ web-sys = { version = "0.3", features = [
     "WritableStream",
     "ReadableStreamDefaultReader",
     "WritableStreamDefaultWriter",
+    "Headers",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
 ] }
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
