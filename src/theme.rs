@@ -6,6 +6,59 @@
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
+/// User theme preference: follows OS/browser system theme by default, or forces dark/light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemePreference {
+    /// Cycle through `System -> Dark -> Light -> System`.
+    pub fn cycle(&mut self) {
+        *self = match self {
+            Self::System => Self::Dark,
+            Self::Dark => Self::Light,
+            Self::Light => Self::System,
+        };
+    }
+
+    /// Resolve to a concrete `ThemeMode` given whether the host OS/browser prefers dark mode.
+    pub fn resolve(&self, system_is_dark: bool) -> ThemeMode {
+        match self {
+            Self::System => {
+                if system_is_dark {
+                    ThemeMode::ForestDark
+                } else {
+                    ThemeMode::FantasyLight
+                }
+            }
+            Self::Dark => ThemeMode::ForestDark,
+            Self::Light => ThemeMode::FantasyLight,
+        }
+    }
+
+    /// Icon name for the current preference.
+    pub fn icon_name(&self) -> &'static str {
+        match self {
+            Self::System => "monitor",
+            Self::Dark => "moon",
+            Self::Light => "sun",
+        }
+    }
+
+    /// Tooltip label for the current preference.
+    pub fn tooltip(&self) -> &'static str {
+        match self {
+            Self::System => "Theme: System (click to switch to Dark)",
+            Self::Dark => "Theme: Dark Forest (click to switch to Light)",
+            Self::Light => "Theme: Light Fantasy (click to switch to System)",
+        }
+    }
+}
+
 /// Theme modes supported by bareConfig Workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -370,5 +423,27 @@ mod tests {
         let forest = ThemeMode::ForestDark.visuals();
         assert_eq!(forest.panel_fill, Color32::from_rgb(23, 18, 18));
         assert_eq!(forest.override_text_color, Some(Color32::from_rgb(203, 201, 201)));
+    }
+
+    #[test]
+    fn test_theme_preference_cycle_and_resolve() {
+        let mut pref = ThemePreference::default();
+        assert_eq!(pref, ThemePreference::System);
+        assert_eq!(pref.resolve(true), ThemeMode::ForestDark);
+        assert_eq!(pref.resolve(false), ThemeMode::FantasyLight);
+        assert_eq!(pref.icon_name(), "monitor");
+
+        pref.cycle();
+        assert_eq!(pref, ThemePreference::Dark);
+        assert_eq!(pref.resolve(false), ThemeMode::ForestDark);
+        assert_eq!(pref.icon_name(), "moon");
+
+        pref.cycle();
+        assert_eq!(pref, ThemePreference::Light);
+        assert_eq!(pref.resolve(true), ThemeMode::FantasyLight);
+        assert_eq!(pref.icon_name(), "sun");
+
+        pref.cycle();
+        assert_eq!(pref, ThemePreference::System);
     }
 }

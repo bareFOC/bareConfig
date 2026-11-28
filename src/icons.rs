@@ -30,6 +30,8 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ("settings", include_bytes!("assets/icons/settings.svg")),
     ("sun", include_bytes!("assets/icons/sun.svg")),
     ("moon", include_bytes!("assets/icons/moon.svg")),
+    ("github", include_bytes!("assets/icons/github.svg")),
+    ("monitor", include_bytes!("assets/icons/monitor.svg")),
 ];
 
 static ICON_SET: OnceLock<SvgIconSet> = OnceLock::new();

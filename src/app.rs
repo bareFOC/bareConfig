@@ -18,7 +18,7 @@ use crate::icons;
 use crate::mcp::McpServer;
 use crate::setup::{SetupPage, SetupState};
 use crate::studio::StudioState;
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, ThemePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppMode {
@@ -31,6 +31,7 @@ pub enum AppMode {
 pub struct BareconfigApp {
     pub worker: WorkerHandles,
     pub mode: AppMode,
+    pub theme_pref: ThemePreference,
     pub theme: ThemeMode,
     pub home: HomeState,
     pub setup: SetupState,
@@ -96,6 +97,7 @@ impl Default for BareconfigApp {
         Self {
             worker,
             mode: AppMode::Home,
+            theme_pref: ThemePreference::System,
             theme: ThemeMode::ForestDark,
             home: HomeState::default(),
             setup,
@@ -125,7 +127,10 @@ impl App for BareconfigApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        if !self.styled {
+        let system_is_dark = ctx.system_theme() != Some(egui::Theme::Light);
+        let resolved_theme = self.theme_pref.resolve(system_is_dark);
+        if resolved_theme != self.theme || !self.styled {
+            self.theme = resolved_theme;
             ctx.set_visuals(self.theme.visuals());
             self.styled = true;
         }
@@ -296,26 +301,44 @@ impl App for BareconfigApp {
                         }
                     }
 
-                    // Right-aligned utilities: Connection Pill, Desktop MCP Popover, Theme Toggle
+                    // Right-aligned utilities: Theme icon button, GitHub icon button, Desktop MCP Popover, Connection Pill
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Theme toggle
-                        let (theme_icon, theme_label) = match self.theme {
-                            ThemeMode::FantasyLight => ("moon", "Forest"),
-                            ThemeMode::ForestDark => ("sun", "Fantasy"),
-                        };
-                        let theme_btn = egui::Button::new(
-                            RichText::new(theme_label).size(12.5).strong().color(self.theme.base_content()),
-                        )
-                        .fill(self.theme.base_100())
-                        .stroke(Stroke::new(1.0, self.theme.base_300()))
-                        .corner_radius(CornerRadius::same(6));
-                        ui.horizontal(|ui| {
-                            if ui.add_sized([82.0, 34.0], theme_btn).clicked() {
-                                self.theme.toggle();
-                                ctx.set_visuals(self.theme.visuals());
-                            }
-                            icons::render_icon(ui, theme_icon, 16.0, self.theme.base_content());
-                        });
+                        // Theme icon-only button (System -> Dark -> Light)
+                        let theme_img = egui::Image::new(icons::icon(self.theme_pref.icon_name()))
+                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                            .tint(self.theme.base_content());
+                        let theme_btn = egui::Button::image(theme_img)
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(1.0, self.theme.base_300()))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(34.0, 34.0));
+                        if ui
+                            .add(theme_btn)
+                            .on_hover_text(self.theme_pref.tooltip())
+                            .clicked()
+                        {
+                            self.theme_pref.cycle();
+                            let sys_dark = ctx.system_theme() != Some(egui::Theme::Light);
+                            self.theme = self.theme_pref.resolve(sys_dark);
+                            ctx.set_visuals(self.theme.visuals());
+                        }
+
+                        // GitHub icon button (just left of Theme icon button)
+                        let gh_img = egui::Image::new(icons::icon("github"))
+                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                            .tint(self.theme.base_content());
+                        let gh_btn = egui::Button::image(gh_img)
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(1.0, self.theme.base_300()))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(34.0, 34.0));
+                        if ui
+                            .add(gh_btn)
+                            .on_hover_text("Open bareFOC/bareConfig on GitHub")
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab("https://github.com/bareFOC/bareConfig"));
+                        }
 
                         // Desktop-only Settings / MCP popover trigger
                         #[cfg(not(target_arch = "wasm32"))]
