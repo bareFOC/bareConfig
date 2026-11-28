@@ -1,17 +1,20 @@
 //! Background worker engine managing asynchronous communication with actuators and bootloaders.
 
 use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
+#[cfg(not(target_arch = "wasm32"))]
 use barefoc_master::{ControlTableClient, OperatingMode, Transport};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::bsp::discovery::BspDiscovery;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::registers;
-use crate::engine::transports::{
-    HardwareTransport,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::transports::HardwareTransport;
 #[cfg(target_os = "linux")]
 use crate::engine::transports::{
     LinuxI2cTransport, LinuxI3cTransport, LinuxSerialTransport, LinuxSocketCanTransport,
