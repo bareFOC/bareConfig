@@ -267,6 +267,8 @@ impl StudioState {
                 ui.add_space(8.0);
                 self.render_active_workspace(ui, worker, theme);
             } else {
+                let full_h = ui.available_height();
+                let sidebar_inner_h = (full_h - 26.0).max(200.0);
                 ui.horizontal(|ui| {
                     // Left Workbench Sidebar (Width: 200px)
                     Frame::new()
@@ -276,6 +278,7 @@ impl StudioState {
                         .inner_margin(Margin::symmetric(8, 12))
                         .show(ui, |ui| {
                             ui.set_width(200.0);
+                            ui.set_min_height(sidebar_inner_h);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     icons::render_icon(ui, "cpu", 18.0, accent_cyan);
@@ -321,10 +324,14 @@ impl StudioState {
     }
 
     fn render_active_workspace(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
         Frame::new()
             .fill(theme.base_100())
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
+                ui.set_min_width((avail_w - 8.0).max(200.0));
+                ui.set_min_height((avail_h - 8.0).max(200.0));
                 match self.active_workspace {
                     MotorWorkspace::Calibration => {
                         calibration::render_calibration(&mut self.calibration, ui, worker, theme);

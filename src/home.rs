@@ -98,6 +98,8 @@ impl HomeState {
                     });
                 });
         } else {
+            let full_h = ui.available_height();
+            let sidebar_inner_h = (full_h - 26.0).max(200.0);
             ui.horizontal(|ui| {
                 Frame::new()
                     .fill(theme.base_200())
@@ -106,6 +108,7 @@ impl HomeState {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(220.0);
+                        ui.set_min_height(sidebar_inner_h);
                         if let Some(a) = self.render_connection_panel(ui, theme, detected_adapters, false) {
                             action = a;
                         }
@@ -115,7 +118,9 @@ impl HomeState {
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height(full_h)
                     .show(ui, |ui| {
+                        ui.set_min_height(full_h);
                         if let Some(a) = self.render_boards_grid(ui, theme, discovered_boards, github_syncing) {
                             action = a;
                         }

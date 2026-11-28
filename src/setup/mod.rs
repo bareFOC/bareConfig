@@ -108,6 +108,8 @@ impl SetupState {
                 self.render_active_page(ui, available_boards, discovered_boards, worker, theme);
             });
         } else {
+            let full_h = ui.available_height();
+            let sidebar_inner_h = (full_h - 26.0).max(200.0);
             ui.horizontal(|ui| {
                 Frame::new()
                     .fill(bg_card)
@@ -116,6 +118,7 @@ impl SetupState {
                     .inner_margin(Margin::symmetric(8, 12))
                     .show(ui, |ui| {
                         ui.set_width(200.0);
+                        ui.set_min_height(sidebar_inner_h);
                         ui.vertical(|ui| {
                             let header_title = if is_bareboot_mode { "BareBOOT Setup" } else { "BareFOC Setup" };
                             let header_color = if is_bareboot_mode { accent_amber } else { accent_cyan };
@@ -175,10 +178,14 @@ impl SetupState {
             b.board.name == self.selected_bsp_name || b.board.name.contains(&self.selected_bsp_name)
         });
 
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
         Frame::new()
             .fill(theme.base_100())
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
+                ui.set_min_width((avail_w - 8.0).max(200.0));
+                ui.set_min_height((avail_h - 8.0).max(200.0));
                 match self.active_page {
                     SetupPage::BoardPins => {
                         board_pins::render_board_pins(ui, selected_board, theme);
