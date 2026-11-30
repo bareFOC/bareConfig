@@ -2,7 +2,7 @@
 
 pub mod discovery;
 
-pub use barefoc_bsp::{
+pub use bare_bsp::{
     codegen, schema, synthesis, timer_solver,
     generate_bsp_rust_code, generate_memory_x, process_board_build, BUILD_RS_TEMPLATE,
     parse_bareboot_cfg, parse_barefoc_cfg, serialize_bareboot_cfg, serialize_barefoc_cfg,
@@ -10,7 +10,7 @@ pub use barefoc_bsp::{
 };
 pub use discovery::BspDiscovery;
 
-/// Extension trait bridging `barefoc_bsp::BarefocBoardConfig` to `bareboot_client::BarebootConfig`.
+/// Extension trait bridging `bare_bsp::BarefocBoardConfig` to `bareboot_client::BarebootConfig`.
 pub trait BarefocBoardConfigExt {
     fn to_bareboot_config(&self) -> bareboot_client::BarebootConfig;
 }

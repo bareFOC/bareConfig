@@ -35,16 +35,21 @@ jobs:
           repository: bareFOC/bareFOC
           path: bareFOC/bareFOC
 
-      - name: Checkout barefoc-bsp
+      - name: Checkout bare-bsp & barefoc-registers
         uses: actions/checkout@v4
         with:
           repository: bareFOC/barefoc-project
           ref: master
-          sparse-checkout: barefoc-bsp
-          path: bareFOC/_umbrella_bsp
+          sparse-checkout: |
+            bare-bsp
+            barefoc-registers
+          path: bareFOC/_umbrella_crates
 
-      - name: Place barefoc-bsp at workspace root
-        run: mv bareFOC/_umbrella_bsp/barefoc-bsp bareFOC/barefoc-bsp && rm -rf bareFOC/_umbrella_bsp
+      - name: Place bare-bsp and barefoc-registers at workspace root
+        run: |
+          mv bareFOC/_umbrella_crates/bare-bsp bareFOC/bare-bsp
+          mv bareFOC/_umbrella_crates/barefoc-registers bareFOC/barefoc-registers
+          rm -rf bareFOC/_umbrella_crates
 
       - name: Checkout bareBoot
         uses: actions/checkout@v4

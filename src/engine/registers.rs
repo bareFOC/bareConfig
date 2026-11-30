@@ -1,116 +1,17 @@
 //! Canonical BareFOC control-table register map for `bareConfig`.
 //!
-//! Re-exports `barefoc_master::registers::*` and defines the full 512-byte
-//! `barefoc-core/src/control_table.rs` + `barefoc-multibus` register offsets
-//! so `worker.rs`, `col1_diagram.rs`, and `col3_hex_inspector.rs` share a single
-//! source of truth without address collisions.
+//! Re-exports `barefoc_registers` so `barefoc-core`, `barefoc-master`, and
+//! `bareConfig` share a single source of truth without address drift.
 
-pub use barefoc_master::registers::{
-    error_flags, OperatingMode, SensorStatus, TopologyPreset, BROADCAST_ID,
+pub use barefoc_registers::bus::*;
+pub use barefoc_registers::{
+    error_flags, CommandBlock, OperatingMode, SensorStatus, TopologyPreset, BROADCAST_ID,
     CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS,
     CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING, CAP_TEMPERATURE, CAP_WATCHDOG, CMD_SAVE_CONFIG,
-    CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
+    COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
     ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED,
     INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS,
-    REG_ACCELERATION_LIMIT, REG_ACCUMULATED_ENERGY, REG_BRAKE_CHOPPER_DUTY,
-    REG_CPU_LOAD_PCT, REG_CURRENT_LIMIT, REG_FAULT_HISTORY, REG_FAULT_HISTORY_END,
-    REG_FIRMWARE_VERSION, REG_FOC_ID_MEASURED, REG_FOC_IQ_MEASURED, REG_GEAR_DEFLECTION,
-    REG_GOAL_CURRENT, REG_GOAL_POSITION, REG_GOAL_TORQUE_FF, REG_GOAL_VELOCITY,
-    REG_GOAL_VOLTAGE, REG_HARDWARE_CAPABILITIES, REG_HARDWARE_ERROR_STATUS,
-    REG_HARDWARE_ERROR_STATUS_EXT, REG_HARDWARE_UID, REG_IMPEDANCE_KD, REG_IMPEDANCE_KP,
-    REG_IN_POSITION_BAND, REG_JOINT_TARGET_BASE, REG_LOOP_TIME_US, REG_MAG_FIELD_MAGNITUDE,
-    REG_MAG_STATUS_FLAGS, REG_MAX_BUS_VOLTAGE, REG_MAX_LOOP_JITTER_US, REG_MAX_POSITION_LIMIT,
-    REG_MIN_BUS_VOLTAGE, REG_MIN_POSITION_LIMIT, REG_MODEL_NUMBER, REG_MODULATION_INDEX,
-    REG_OPERATING_MODE, REG_POSITION_DEADBAND, REG_PRESENT_ACCELERATION, REG_PRESENT_BUS_CURRENT,
-    REG_PRESENT_BUS_POWER, REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION,
-    REG_PRESENT_TEMPERATURE, REG_PRESENT_TORQUE, REG_PRESENT_VELOCITY, REG_PRESENT_VOLTAGE,
-    REG_SENSOR_CRC_ERRORS, REG_TEMPERATURE_LIMIT, REG_TOPOLOGY_PRESET, REG_TORQUE_ENABLE,
-    REG_TOTAL_OPERATING_HOURS, REG_TOTAL_REVOLUTIONS, REG_TRACKING_ERROR, REG_TRAJECTORY_STATUS,
-    REG_VELOCITY_LIMIT, REG_VOLTAGE_LIMIT, REG_WATCHDOG_TIME_LEFT_MS, REG_WATCHDOG_TIMEOUT_MS,
 };
-
-// ---------------------------------------------------------------------------
-// System & Identity (`0x00..0x5F`)
-// ---------------------------------------------------------------------------
-pub const REG_PROTOCOL_VERSION: u16 = 0x03;
-pub const REG_NODE_ID: u16 = 0x06;
-pub const REG_CMD_REBOOT_BOOTLOADER: u16 = 0x0B;
-pub const REG_CMD_RUN_CALIBRATION: u16 = 0x0C;
-pub const REG_BOARD_NODE_ID: u16 = 0x10;
-pub const REG_BOARD_NAME: u16 = 0x11;
-pub const REG_CALIBRATION_VOLTAGE: u16 = 0x24;
-pub const REG_CALIBRATION_VALID: u16 = 0x25;
-pub const REG_KP_VELOCITY: u16 = 0x48;
-
-// Runtime sensor & PWM configuration (`0x54..0x5F`)
-pub const REG_SENSOR_BUS_FREQ_HZ: u16 = 0x54;
-pub const REG_SENSOR_RANGE: u16 = 0x58;
-pub const REG_SENSOR_AVERAGING: u16 = 0x59;
-pub const REG_SENSOR_CRC_ENABLE: u16 = 0x5A;
-pub const REG_PWM_FREQUENCY_HZ: u16 = 0x5C;
-
-// ---------------------------------------------------------------------------
-// Motor Bank 0..3 (`0x60..0xDF`, 32-byte stride)
-// ---------------------------------------------------------------------------
-pub const REG_MOTOR0_BASE: u16 = 0x60;
-pub const REG_MOTOR1_BASE: u16 = 0x80;
-pub const REG_MOTOR2_BASE: u16 = 0xA0;
-pub const REG_MOTOR3_BASE: u16 = 0xC0;
-
-pub const REG_MOTOR0_POLE_PAIRS: u16 = REG_MOTOR0_BASE; // 0x60 (u16)
-pub const REG_MOTOR0_PHASE_RESISTANCE: u16 = REG_MOTOR0_BASE + 0x02; // 0x62 (f32)
-pub const REG_MOTOR0_PHASE_INDUCTANCE: u16 = REG_MOTOR0_BASE + 0x06; // 0x66 (f32)
-pub const REG_MOTOR0_KV_RATING: u16 = REG_MOTOR0_BASE + 0x0A; // 0x6A (f32)
-pub const REG_MOTOR0_ZERO_ELECTRIC_ANGLE: u16 = REG_MOTOR0_BASE + 0x0E; // 0x6E (f32)
-pub const REG_MOTOR0_SENSOR_DIRECTION: u16 = REG_MOTOR0_BASE + 0x12; // 0x72 (i8/u8)
-pub const REG_MOTOR0_SENSOR_TYPE: u16 = REG_MOTOR0_BASE + 0x13; // 0x73 (u8)
-pub const REG_MOTOR0_VOLTAGE_ALIGN: u16 = REG_MOTOR0_BASE + 0x14; // 0x74 (f32)
-pub const REG_MOTOR0_HOMING_OFFSET: u16 = REG_MOTOR0_BASE + 0x18; // 0x78 (f32)
-pub const REG_MOTOR0_CURRENT_OFFSET_A: u16 = REG_MOTOR0_BASE + 0x1C; // 0x7C (f32)
-
-// ---------------------------------------------------------------------------
-// Kinematics, PID Gains & Flash Commands (`0xE0..0x12F`)
-// Canonical offsets from `barefoc-core/src/control_table.rs`
-// ---------------------------------------------------------------------------
-pub const REG_SECONDARY_ID: u16 = 0xE1;
-pub const REG_COUPLING_MASK: u16 = 0xE3;
-pub const REG_HOMING_OFFSET: u16 = 0xE4;
-
-pub const REG_POS_P_GAIN: u16 = 0x10C;
-pub const REG_POS_I_GAIN: u16 = 0x110;
-pub const REG_POS_D_GAIN: u16 = 0x114;
-pub const REG_VEL_P_GAIN: u16 = 0x118;
-pub const REG_VEL_I_GAIN: u16 = 0x11C;
-pub const REG_VEL_D_GAIN: u16 = 0x11C; // Aliased in barefoc-core control_table.rs
-
-pub const REG_LED: u16 = 0x120;
-pub const REG_STATUS_RETURN_LEVEL: u16 = 0x121;
-pub const REG_REBOOT_CMD: u16 = 0x122;
-pub const REG_SAVE_CONFIG_CMD: u16 = 0x123;
-pub const REG_PROFILE_VELOCITY: u16 = 0x124;
-pub const REG_PROFILE_ACCELERATION: u16 = 0x128;
-
-// ---------------------------------------------------------------------------
-// Live Telemetry & Thermal Channels (`0x158..0x17F`)
-// ---------------------------------------------------------------------------
-pub const REG_FILTERED_CURRENT: u16 = 0x158;
-pub const REG_TRAJECTORY_POSITION: u16 = 0x15C;
-pub const REG_MOVING: u16 = 0x160;
-pub const REG_MULTI_TURN_REVOLUTIONS: u16 = 0x162;
-pub const REG_MULTI_TURN_ANGLE: u16 = 0x166;
-
-pub const REG_PRESENT_TEMP_MOSFET: u16 = REG_PRESENT_TEMPERATURE; // 0x142
-pub const REG_PRESENT_TEMP_MCU: u16 = 0x16A;
-pub const REG_PRESENT_TEMP_MOTOR: u16 = 0x16E;
-pub const REG_TEMP_LIMIT_MOSFET: u16 = REG_TEMPERATURE_LIMIT; // 0x100
-pub const REG_TEMP_LIMIT_MCU: u16 = 0x172;
-pub const REG_TEMP_LIMIT_MOTOR: u16 = 0x176;
-
-// ---------------------------------------------------------------------------
-// MultiBus Extended Registers (`barefoc-multibus/src/profile.rs`)
-// ---------------------------------------------------------------------------
-pub const REG_SENSOR_MAP: u16 = 0x238;
-pub const REG_SUPPORTED_SENSORS: u16 = 0x23C;
 
 /// Returns `(register_name, description)` for any byte address in the canonical
 /// 512-byte control table (plus MultiBus extended offsets).
