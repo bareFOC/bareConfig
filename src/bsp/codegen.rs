@@ -193,6 +193,27 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     code.push_str(&format!("pub const DEFAULT_VELOCITY_LIMIT: f32 = {:.3};\n", board.defaults.velocity_limit));
     code.push_str(&format!("pub const DEFAULT_NODE_ID: u8 = {};\n\n", board.defaults.node_id));
 
+    // Resolved initial safe pins (auto-derived from [gate_driver] + [board] initial_pins overrides)
+    let resolved_pins = board.resolved_initial_pins();
+    code.push_str("pub const INITIAL_PINS: &[&str] = &[\n");
+    for rp in &resolved_pins {
+        code.push_str(&format!("    \"{}\",\n", rp.spec.to_klipper_string()));
+    }
+    code.push_str("];\n\n");
+    code.push_str("pub const INITIAL_PIN_METAS: &[PinMeta] = &[\n");
+    for rp in &resolved_pins {
+        let pull_variant = match rp.spec.pull {
+            PinPull::None => "PinPull::None",
+            PinPull::Up => "PinPull::Up",
+            PinPull::Down => "PinPull::Down",
+        };
+        code.push_str(&format!(
+            "    PinMeta {{ name: \"{}\", inverted: {}, pull: {} }},\n",
+            rp.spec.pin, rp.spec.inverted, pull_variant
+        ));
+    }
+    code.push_str("];\n\n");
+
     code.push_str("pub const SAFETY_CONFIG: SafetyConfig = SafetyConfig {\n");
     code.push_str(&format!("    max_voltage_v: {:.3},\n", board.safety.max_voltage_v));
     code.push_str(&format!("    min_bus_voltage_v: {},\n", option_f32(board.safety.min_bus_voltage_v)));
@@ -898,6 +919,37 @@ fn emit_embassy_stm32_bindings(
         }
     }
 
+    // Early safe startup pin macro
+    code.push_str("    /// Applies resolved `INITIAL_PINS` safe states immediately after `embassy_stm32::init`.\n");
+    code.push_str("    macro_rules! apply_initial_pins {\n");
+    code.push_str("        ($p:expr) => {\n");
+    code.push_str("            {\n");
+    for rp in &board.resolved_initial_pins() {
+        let pin = sanitize_ident(&rp.spec.pin);
+        match rp.spec.pull {
+            PinPull::Up => {
+                code.push_str(&format!(
+                    "                core::mem::forget(embassy_stm32::gpio::Input::new($p.{pin}.reborrow(), embassy_stm32::gpio::Pull::Up));\n"
+                ));
+            }
+            PinPull::Down => {
+                code.push_str(&format!(
+                    "                core::mem::forget(embassy_stm32::gpio::Input::new($p.{pin}.reborrow(), embassy_stm32::gpio::Pull::Down));\n"
+                ));
+            }
+            PinPull::None => {
+                let level = if rp.spec.inverted { "Low" } else { "High" };
+                code.push_str(&format!(
+                    "                core::mem::forget(embassy_stm32::gpio::Output::new($p.{pin}.reborrow(), embassy_stm32::gpio::Level::{level}, embassy_stm32::gpio::Speed::Low));\n"
+                ));
+            }
+        }
+    }
+    code.push_str("            }\n");
+    code.push_str("        };\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use apply_initial_pins;\n\n");
+
     // Shared SPI multi-CS inactive-high initialization helper
     if !shared_spi_cs.is_empty() {
         code.push_str("    /// Initializes all shared SPI chip-select pins inactive-high before any bus transfers.\n");
@@ -997,6 +1049,9 @@ mod tests {
         assert!(code.contains("pub const BOARD_NAME: &str = \"miniata-stm32h5\";"));
         assert!(code.contains("pub const POLE_PAIRS: u8 = 7;"));
         assert!(code.contains("pub const PWM_FREQUENCY_HZ: u32 = 24000;"));
+        assert!(code.contains("pub const INITIAL_PINS: &[&str]"));
+        assert!(code.contains("\"!PB15\""));
+        assert!(code.contains("macro_rules! apply_initial_pins"));
         assert!(code.contains("pub const SUPPORTED_SENSORS_MASK: u16 = 0x0008;"));
         assert!(code.contains("pub const SAFETY_CONFIG: SafetyConfig"));
         assert!(code.contains("pub const RUNTIME_DEFAULTS: RuntimeDefaults"));

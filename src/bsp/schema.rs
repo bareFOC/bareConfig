@@ -169,6 +169,103 @@ impl BarefocBoardConfig {
         }
         mask
     }
+
+    /// Resolves safe boot pin states by auto-deriving from `[gate_driver]` (and
+    /// `can_enable_pin` if present) and merging/overriding with explicit `[board] initial_pins`.
+    pub fn resolved_initial_pins(&self) -> Vec<ResolvedSafePin> {
+        let mut resolved: Vec<ResolvedSafePin> = Vec::new();
+        let mut push_derived = |pin: &PinSpec, inverted: bool, pull: PinPull, source: &'static str| {
+            let name = pin.as_pin_name().trim();
+            if name.is_empty() {
+                return;
+            }
+            let key = name.to_ascii_uppercase();
+            if resolved.iter().any(|r| r.spec.as_pin_name().to_ascii_uppercase() == key) {
+                return;
+            }
+            resolved.push(ResolvedSafePin {
+                spec: PinSpec {
+                    pin: name.to_string(),
+                    inverted,
+                    pull,
+                },
+                source: SafePinSource::Derived(source),
+            });
+        };
+
+        for gd in self.gate_driver.values() {
+            if let Some(sleep) = &gd.sleep_pin {
+                push_derived(sleep, true, PinPull::None, "gate_driver.sleep_pin");
+            }
+            for en in &gd.en_pin {
+                push_derived(en, true, PinPull::None, "gate_driver.en_pin");
+            }
+            for pwm in &gd.pwm_pin {
+                push_derived(pwm, true, PinPull::None, "gate_driver.pwm_pin");
+            }
+            for hp in &gd.high_pwm_pin {
+                push_derived(hp, true, PinPull::None, "gate_driver.high_pwm_pin");
+            }
+            for lp in &gd.low_pwm_pin {
+                push_derived(lp, true, PinPull::None, "gate_driver.low_pwm_pin");
+            }
+            if let Some(cs) = &gd.cs_pin {
+                // Active-low CS (`!PC4`) idles high (`PC4`); active-high CS idles low (`!pin`).
+                push_derived(cs, !cs.inverted, PinPull::None, "gate_driver.cs_pin");
+            }
+        }
+
+        for port in self.communication.values() {
+            if let Some(can_en) = &port.can_enable_pin {
+                // Active-high CAN enable idles low (`!pin`); active-low standby idles high (`pin`).
+                push_derived(can_en, !can_en.inverted, PinPull::None, "communication.can_enable_pin");
+            }
+        }
+
+        for explicit in &self.board.initial_pins {
+            let key = explicit.as_pin_name().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(existing) = resolved
+                .iter_mut()
+                .find(|r| r.spec.as_pin_name().to_ascii_uppercase() == key)
+            {
+                existing.spec = explicit.clone();
+                existing.source = SafePinSource::Explicit;
+            } else {
+                resolved.push(ResolvedSafePin {
+                    spec: explicit.clone(),
+                    source: SafePinSource::Explicit,
+                });
+            }
+        }
+
+        resolved
+    }
+}
+
+/// Origin of a resolved safe startup pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafePinSource {
+    Derived(&'static str),
+    Explicit,
+}
+
+impl SafePinSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Derived(src) => src,
+            Self::Explicit => "board.initial_pins",
+        }
+    }
+}
+
+/// A resolved safe startup pin with its boot polarity/pull and origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSafePin {
+    pub spec: PinSpec,
+    pub source: SafePinSource,
 }
 
 /// Raw deserialization helper allowing `[memory]` and its fields to be omitted
@@ -224,6 +321,8 @@ pub struct BoardInfo {
     pub system_clock_hz: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub status_leds: Vec<PinSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_pins: Vec<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vbus_adc_peripheral: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,8 +659,6 @@ pub struct BootloaderConfig {
     pub boot_window_ms: u32,
     #[serde(default = "default_true")]
     pub preserve_nvm: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub initial_safe_pins: Vec<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_led: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,7 +674,6 @@ impl Default for BootloaderConfig {
             bootloader_type: default_bootloader_type(),
             boot_window_ms: default_boot_window(),
             preserve_nvm: true,
-            initial_safe_pins: Vec::new(),
             status_led: None,
             mailbox_address: Some(0x2000_7FF8),
             mailbox_magic: Some(0x5984_E3FA_6CA1_589B),
@@ -1278,7 +1374,7 @@ fn is_cfg_list_key(key: &str) -> bool {
     matches!(
         key,
         "status_leds"
-            | "initial_safe_pins"
+            | "initial_pins"
             | "high_pwm_pin"
             | "low_pwm_pin"
             | "pwm_pin"
@@ -2059,6 +2155,7 @@ cs_pin: !PA4"#,
         let cfg_str = r#"
 [board]
 mcu: stm32h503kbu6
+initial_pins: !PA9, ^PB12
 
 [memory]
 flash_origin: 0x08000000
@@ -2075,20 +2172,44 @@ enabled: true
 type: bareboot
 boot_window_ms: 250
 preserve_nvm: true
-initial_safe_pins: !PA9, ^PB12
 status_led: !PA1
 "#;
         let cfg = parse_bareboot_cfg(cfg_str).expect("Unified bareboot.cfg");
         assert_eq!(cfg.board.mcu, "stm32h503kbu6");
         assert_eq!(cfg.memory.app_origin, Some(0x08004000));
         assert_eq!(cfg.communication["i3c2"].address, Some(0x40));
-        assert_eq!(cfg.bootloader.initial_safe_pins.len(), 2);
-        assert!(cfg.bootloader.initial_safe_pins[0].inverted);
+        assert_eq!(cfg.board.initial_pins.len(), 2);
+        assert!(cfg.board.initial_pins[0].inverted);
         assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
 
         let serialized = serialize_bareboot_cfg(&cfg).expect("Serialize bareboot.cfg");
         assert!(serialized.contains("[communication i3c2]"));
         let reloaded = parse_bareboot_cfg(&serialized).expect("Reload bareboot.cfg");
         assert_eq!(cfg, reloaded);
+    }
+
+    #[test]
+    fn resolved_initial_pins_auto_derives_and_merges_overrides() {
+        let cfg = parse_barefoc_cfg(SAMPLE_MINIATA_CFG).expect("Valid miniata cfg");
+        let resolved = cfg.resolved_initial_pins();
+        let klipper: Vec<String> = resolved.iter().map(|r| r.spec.to_klipper_string()).collect();
+        assert_eq!(
+            klipper,
+            vec!["!PB15", "!PB1", "!PB0", "!PA7", "!PB5", "!PA9", "!PA8"]
+        );
+        assert!(resolved
+            .iter()
+            .all(|r| matches!(r.source, SafePinSource::Derived(_))));
+
+        let overridden_cfg = SAMPLE_MINIATA_CFG.replace(
+            "mcu: stm32h503kbu6",
+            "mcu: stm32h503kbu6\ninitial_pins: PB15, ^!PC13",
+        );
+        let cfg2 = parse_barefoc_cfg(&overridden_cfg).expect("Overridden cfg");
+        let resolved2 = cfg2.resolved_initial_pins();
+        assert_eq!(resolved2[0].spec.to_klipper_string(), "PB15");
+        assert_eq!(resolved2[0].source, SafePinSource::Explicit);
+        assert_eq!(resolved2.last().unwrap().spec.to_klipper_string(), "^!PC13");
+        assert_eq!(resolved2.last().unwrap().source, SafePinSource::Explicit);
     }
 }

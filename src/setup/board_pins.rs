@@ -1,10 +1,10 @@
 //! Board & Pin Mapping View.
 //!
 //! Renders MCU pinout table for PWM phases, gate driver controls, current sense ADC,
-//! encoder SPI/SSI bus, and host communication pins with `initial_safe_pins!` arbiter verification.
+//! encoder SPI/SSI bus, and host communication pins with resolved `[board] initial_pins`.
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
-use crate::bsp::schema::BarefocBoardConfig;
+use crate::bsp::schema::{BarefocBoardConfig, PinPull, SafePinSource};
 use crate::icons;
 use crate::theme::ThemeMode;
 
@@ -41,15 +41,16 @@ pub fn render_board_pins(
             );
         });
         ui.label(
-            RichText::new("MCU alternate function routing and initial_safe_pins! arbiter verification.")
+            RichText::new("MCU alternate function routing and resolved [board] initial_pins safe boot states.")
                 .size(12.0)
                 .color(text_muted),
         );
         ui.add_space(10.0);
 
         // =====================================================================
-        // Pin Arbiter Verification Status Banner
+        // Resolved [board] initial_pins Safe Boot States
         // =====================================================================
+        let resolved_pins = board.map(|b| b.resolved_initial_pins()).unwrap_or_default();
         Frame::new()
             .fill(bg_card)
             .stroke(Stroke::new(1.0, border_color))
@@ -57,33 +58,53 @@ pub fn render_board_pins(
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icons::render_icon(ui, "shield-check", 22.0, success_color);
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Pin Arbiter Contract: ")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(text_main),
-                            );
-                            ui.label(
-                                RichText::new("VALID - initial_safe_pins! OK")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(success_color),
-                            );
-                        });
-                        ui.label(
-                            RichText::new(
-                                "All high-side/low-side PWM gates and sleep pins are verified safe on boot. \
-                                 Gate drivers held low/sleep until pin ownership acquired by FOC runtime.",
-                            )
-                            .size(11.0)
-                            .color(text_muted),
-                        );
-                    });
+                    icons::render_icon(ui, "shield-check", 20.0, success_color);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Resolved initial_pins ({})", resolved_pins.len()))
+                            .size(13.5)
+                            .strong()
+                            .color(text_main),
+                    );
                 });
+                ui.add_space(6.0);
+                if resolved_pins.is_empty() {
+                    ui.label(
+                        RichText::new("No initial_pins resolved for this board.")
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                } else {
+                    egui::Grid::new("resolved_initial_pins_grid")
+                        .num_columns(4)
+                        .spacing(Vec2::new(16.0, 4.0))
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Spec").size(11.5).strong().color(text_muted));
+                            ui.label(RichText::new("Pin").size(11.5).strong().color(text_muted));
+                            ui.label(RichText::new("Boot State").size(11.5).strong().color(text_muted));
+                            ui.label(RichText::new("Source").size(11.5).strong().color(text_muted));
+                            ui.end_row();
+
+                            for rp in &resolved_pins {
+                                let boot_state = match rp.spec.pull {
+                                    PinPull::Up => "Input Pull-Up",
+                                    PinPull::Down => "Input Pull-Down",
+                                    PinPull::None if rp.spec.inverted => "Output Low",
+                                    PinPull::None => "Output High",
+                                };
+                                let (src_text, src_color) = match rp.source {
+                                    SafePinSource::Explicit => ("explicit (board.initial_pins)", accent_cyan),
+                                    SafePinSource::Derived(s) => (s, success_color),
+                                };
+                                ui.label(RichText::new(rp.spec.to_klipper_string()).monospace().size(11.5).color(text_main));
+                                ui.label(RichText::new(rp.spec.as_pin_name()).monospace().size(11.5).color(text_main));
+                                ui.label(RichText::new(boot_state).size(11.5).color(text_muted));
+                                ui.label(RichText::new(src_text).size(11.5).color(src_color));
+                                ui.end_row();
+                            }
+                        });
+                }
             });
 
         ui.add_space(12.0);

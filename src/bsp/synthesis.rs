@@ -26,8 +26,14 @@ impl BarefocBoardConfig {
 
     /// Synthesizes a full `BarebootCfgConfig` representing the unified `bareboot.cfg` structure.
     pub fn to_bareboot_cfg_config(&self) -> BarebootCfgConfig {
+        let mut board = self.board.clone();
+        board.initial_pins = self
+            .resolved_initial_pins()
+            .into_iter()
+            .map(|r| r.spec)
+            .collect();
         BarebootCfgConfig {
-            board: self.board.clone(),
+            board,
             memory: RawMemoryLayout {
                 flash_origin: Some(self.memory.flash_origin),
                 flash_size: Some(self.memory.flash_size),
@@ -76,9 +82,15 @@ mod tests {
         assert_eq!(boot_cfg.memory.ram_size, Some(32768));
         assert_eq!(boot_cfg.memory.app_origin, Some(0x08002000));
         assert_eq!(boot_cfg.communication["uart1"].bitrate, Some(250000));
+        assert!(boot_cfg
+            .board
+            .initial_pins
+            .iter()
+            .any(|p| p.to_klipper_string() == "!PB15"));
 
         let cfg_str = board.to_bareboot_cfg_string().expect("Synthesize cfg string");
         assert!(cfg_str.contains("family: stm32h5"));
         assert!(cfg_str.contains("[communication uart1]"));
+        assert!(cfg_str.contains("initial_pins:"));
     }
 }
