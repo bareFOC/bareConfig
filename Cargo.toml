@@ -16,9 +16,9 @@ eframe = { version = "0.36.2", default-features = false, features = ["default", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
-bareboot-protocol = { path = "../../bareBoot/crates/bareboot-protocol" }
-bareboot-client = { path = "../../bareBoot/host/bareboot-client" }
-bareboot-engine = { path = "../../bareBoot/crates/bareboot-engine" }
+bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
+bareboot-client = { path = "../bareBoot/host/bareboot-client" }
+bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
 barefoc-master = { path = "../barefoc-master" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
