@@ -1,13 +1,13 @@
-//! Bootloader configuration synthesis from `barefoc.toml`.
+//! Bootloader configuration synthesis from `barefoc.cfg`.
 //!
 //! Automatically extracts and synthesizes matching BareBoot / Katapult profile
 //! parameters directly from the declarative BareFOC BSP specification.
 
 use bareboot_client::BarebootConfig;
-use crate::bsp::schema::{BarebootTomlConfig, BarefocBoardConfig, RawMemoryLayout};
+use crate::bsp::schema::{BarebootCfgConfig, BarefocBoardConfig, RawMemoryLayout};
 
 impl BarefocBoardConfig {
-    /// Synthesizes a `bareboot_client::BarebootConfig` directly from the board's `barefoc.toml`.
+    /// Synthesizes a `bareboot_client::BarebootConfig` directly from the board's `barefoc.cfg`.
     pub fn to_bareboot_config(&self) -> BarebootConfig {
         let transport = self
             .primary_host_port()
@@ -24,9 +24,9 @@ impl BarefocBoardConfig {
         }
     }
 
-    /// Synthesizes a full `BarebootTomlConfig` representing the unified `bareboot.toml` structure.
-    pub fn to_bareboot_toml_config(&self) -> BarebootTomlConfig {
-        BarebootTomlConfig {
+    /// Synthesizes a full `BarebootCfgConfig` representing the unified `bareboot.cfg` structure.
+    pub fn to_bareboot_cfg_config(&self) -> BarebootCfgConfig {
+        BarebootCfgConfig {
             board: self.board.clone(),
             memory: RawMemoryLayout {
                 flash_origin: Some(self.memory.flash_origin),
@@ -46,39 +46,39 @@ impl BarefocBoardConfig {
         }
     }
 
-    /// Serializes the synthesized bootloader profile directly to a `bareboot.toml` string.
-    pub fn to_bareboot_toml_string(&self) -> Result<String, String> {
-        let config = self.to_bareboot_toml_config();
-        crate::bsp::schema::serialize_bareboot_toml(&config)
+    /// Serializes the synthesized bootloader profile directly to a `bareboot.cfg` string.
+    pub fn to_bareboot_cfg_string(&self) -> Result<String, String> {
+        let config = self.to_bareboot_cfg_config();
+        crate::bsp::schema::serialize_bareboot_cfg(&config)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::bsp::schema::parse_barefoc_toml;
+    use crate::bsp::schema::parse_barefoc_cfg;
 
-    const MINIATA_EXAMPLE_TOML: &str =
-        include_str!("../../../bareFOC/examples/miniata/barefoc.toml");
+    const MINIATA_EXAMPLE_CFG: &str =
+        include_str!("../../../bareFOC/examples/miniata/barefoc.cfg");
 
     #[test]
     fn test_synthesis_miniata() {
-        let board = parse_barefoc_toml(MINIATA_EXAMPLE_TOML).expect("Valid miniata toml");
+        let board = parse_barefoc_cfg(MINIATA_EXAMPLE_CFG).expect("Valid miniata cfg");
 
         let client_cfg = board.to_bareboot_config();
         assert_eq!(client_cfg.target, "stm32h503kbu6");
         assert_eq!(client_cfg.transport, "uart");
         assert_eq!(client_cfg.boot_window_ms, 250);
 
-        let toml_cfg = board.to_bareboot_toml_config();
-        assert_eq!(toml_cfg.board.family, "stm32h5");
-        assert_eq!(toml_cfg.board.mcu, "stm32h503kbu6");
-        assert_eq!(toml_cfg.memory.flash_size, Some(131072));
-        assert_eq!(toml_cfg.memory.ram_size, Some(32768));
-        assert_eq!(toml_cfg.memory.app_origin, Some(0x08002000));
-        assert_eq!(toml_cfg.communication["uart1"].bitrate, Some(250000));
+        let boot_cfg = board.to_bareboot_cfg_config();
+        assert_eq!(boot_cfg.board.family, "stm32h5");
+        assert_eq!(boot_cfg.board.mcu, "stm32h503kbu6");
+        assert_eq!(boot_cfg.memory.flash_size, Some(131072));
+        assert_eq!(boot_cfg.memory.ram_size, Some(32768));
+        assert_eq!(boot_cfg.memory.app_origin, Some(0x08002000));
+        assert_eq!(boot_cfg.communication["uart1"].bitrate, Some(250000));
 
-        let toml_str = board.to_bareboot_toml_string().expect("Synthesize toml string");
-        assert!(toml_str.contains("family = \"stm32h5\""));
-        assert!(toml_str.contains("[communication.uart1]"));
+        let cfg_str = board.to_bareboot_cfg_string().expect("Synthesize cfg string");
+        assert!(cfg_str.contains("family: stm32h5"));
+        assert!(cfg_str.contains("[communication uart1]"));
     }
 }

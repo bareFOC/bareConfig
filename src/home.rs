@@ -1,6 +1,6 @@
 //! Responsive Home Hub for bareConfig Workbench.
 //!
-//! Dynamically populates board presets from `bareFOC/examples/*/barefoc.toml`
+//! Dynamically populates board presets from `bareFOC/examples/*/barefoc.cfg`
 //! (local or fetched live from GitHub) and auto-detected adapters/probes,
 //! adapting between a 220px sidebar (>= 900px) and stacked layout (< 900px)
 //! with fluid 1-3 column board preset cards.
@@ -16,11 +16,11 @@ pub enum HomeAction {
     RefreshAdapters,
     SyncFromGithub,
     Connect { transport: usize, port: String, baud: u32 },
-    OpenBarefocProject { toml_path: String },
-    OpenBarebootTarget { toml_path: String },
-    OpenBoardToml {
-        toml_path: Option<String>,
-        raw_toml: Option<String>,
+    OpenBarefocProject { cfg_path: String },
+    OpenBarebootTarget { cfg_path: String },
+    OpenBoardCfg {
+        cfg_path: Option<String>,
+        raw_cfg: Option<String>,
         board_name: String,
     },
     LaunchSetup { board_id: Option<String> },
@@ -29,7 +29,7 @@ pub enum HomeAction {
         is_bareboot: bool,
         name: String,
         chip: String,
-        starter_toml: String,
+        starter_cfg: String,
     },
 }
 
@@ -67,8 +67,8 @@ impl Default for HomeState {
 }
 
 impl HomeState {
-    /// Generates a valid starter `barefoc.toml` or `bareboot.toml` from the New Project modal fields.
-    pub fn generate_starter_toml(&self) -> String {
+    /// Generates a valid starter `barefoc.cfg` or `bareboot.cfg` from the New Project modal fields.
+    pub fn generate_starter_cfg(&self) -> String {
         let name = if self.new_project_name.trim().is_empty() {
             "custom_board"
         } else {
@@ -91,55 +91,55 @@ impl HomeState {
             };
             format!(
                 r#"[board]
-name = "{name}"
-family = "{family}"
-mcu = "{mcu}"
-system_clock_hz = 250000000
+name: {name}
+family: {family}
+mcu: {mcu}
+system_clock_hz: 250000000
 
 [bareboot]
-boot_window_ms = 250
-transport = "{}"
+boot_window_ms: 250
+transport: {}
 "#,
                 self.new_project_bus
             )
         } else {
             format!(
                 r#"[board]
-name = "{name}"
-description = "Custom BareFOC Board ({mcu})"
-mcu = "{mcu}"
+name: {name}
+description: Custom BareFOC Board ({mcu})
+mcu: {mcu}
 
-[communication.uart1]
-bootloader = true
-tx_pin = "PB6"
-rx_pin = "PB7"
-bitrate = 250000
+[communication uart1]
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
 
 [safety]
-max_voltage_v = 24.0
-max_current_a = 5.0
-max_velocity_rad_s = 200.0
+max_voltage_v: 24.0
+max_current_a: 5.0
+max_velocity_rad_s: 200.0
 
 [defaults]
-node_id = 1
-pole_pairs = 7
-voltage_limit = 6.0
-current_limit = 2.0
-velocity_limit = 100.0
+node_id: 1
+pole_pairs: 7
+voltage_limit: 6.0
+current_limit: 2.0
+velocity_limit: 100.0
 
 [gate_driver]
-type = "{}"
-topology = "half_bridge"
-pwm_pin = ["PB5", "PA9", "PA8"]
-en_pin = ["PB1", "PB0", "PA7"]
-sleep_pin = "PB15"
+type: {}
+topology: half_bridge
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+sleep_pin: PB15
 
-[sensor.motor]
-type = "{}"
-bus = "SPI2"
-clk_pin = "PA12"
-data_pin = "PA15"
-cs_pin = "!PA11"
+[sensor motor]
+type: {}
+bus: SPI2
+clk_pin: PA12
+data_pin: PA15
+cs_pin: !PA11
 "#,
                 self.new_project_driver, self.new_project_sensor
             )
@@ -388,7 +388,7 @@ cs_pin = "!PA11"
             });
 
             ui.label(
-                RichText::new("Discovered from bareFOC/examples/*/barefoc.toml.")
+                RichText::new("Discovered from bareFOC/examples/*/barefoc.cfg.")
                     .size(12.5)
                     .color(text_muted),
             );
@@ -466,17 +466,17 @@ cs_pin = "!PA11"
                                             });
                                         }
 
-                                        if entry.path.is_some() || entry.raw_toml.is_some() {
+                                        if entry.path.is_some() || entry.raw_cfg.is_some() {
                                             let edit_btn = egui::Button::new(
-                                                RichText::new("Edit TOML").size(12.5).color(text_main),
+                                                RichText::new("Edit Config").size(12.5).color(text_main),
                                             )
                                             .fill(theme.base_100())
                                             .stroke(Stroke::new(1.0, border_subtle))
                                             .corner_radius(CornerRadius::same(6));
-                                            if ui.add_sized([92.0, 34.0], edit_btn).clicked() {
-                                                action = Some(HomeAction::OpenBoardToml {
-                                                    toml_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
-                                                    raw_toml: entry.raw_toml.clone(),
+                                            if ui.add_sized([96.0, 34.0], edit_btn).clicked() {
+                                                action = Some(HomeAction::OpenBoardCfg {
+                                                    cfg_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
+                                                    raw_cfg: entry.raw_cfg.clone(),
                                                     board_name: cfg.board.name.clone(),
                                                 });
                                             }
@@ -509,8 +509,8 @@ cs_pin = "!PA11"
             ui.set_width(360.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Project Type:").color(text_muted));
-                ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (barefoc.toml)");
-                ui.radio_value(&mut self.new_project_is_bareboot, true, "BareBOOT (bareboot.toml)");
+                ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (barefoc.cfg)");
+                ui.radio_value(&mut self.new_project_is_bareboot, true, "BareBOOT (bareboot.cfg)");
             });
             ui.add_space(8.0);
             egui::Grid::new("new_project_modal_grid")
@@ -584,7 +584,7 @@ cs_pin = "!PA11"
                             is_bareboot: self.new_project_is_bareboot,
                             name: self.new_project_name.clone(),
                             chip: self.new_project_chip.clone(),
-                            starter_toml: self.generate_starter_toml(),
+                            starter_cfg: self.generate_starter_cfg(),
                         });
                     }
                 });
@@ -608,13 +608,13 @@ mod tests {
     }
 
     #[test]
-    fn test_new_project_starter_toml_generation() {
+    fn test_new_project_starter_cfg_generation() {
         let mut state = HomeState::default();
-        let foc_toml = state.generate_starter_toml();
-        assert!(crate::bsp::schema::parse_barefoc_toml(&foc_toml).is_ok());
+        let foc_cfg = state.generate_starter_cfg();
+        assert!(crate::bsp::schema::parse_barefoc_cfg(&foc_cfg).is_ok());
 
         state.new_project_is_bareboot = true;
-        let boot_toml = state.generate_starter_toml();
-        assert!(crate::bsp::schema::parse_bareboot_toml(&boot_toml).is_ok());
+        let boot_cfg = state.generate_starter_cfg();
+        assert!(crate::bsp::schema::parse_bareboot_cfg(&boot_cfg).is_ok());
     }
 }

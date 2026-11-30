@@ -74,7 +74,7 @@ pub fn render_flasher(
         let nvm_hint = if state.preserve_nvm {
             "SAFE: OTA updates only application sectors; motor electrical zero, direction, and PID gains remain preserved."
         } else {
-            "WARNING: Factory Reset enabled. Sector 15 NVM will be cleared; firmware will load declared defaults from barefoc.toml."
+            "WARNING: Factory Reset enabled. Sector 15 NVM will be cleared; firmware will load declared defaults from barefoc.cfg."
         };
         let hint_color = if state.preserve_nvm {
             Color32::from_rgb(40, 200, 120)
@@ -96,21 +96,21 @@ pub fn render_flasher(
                 });
             }
 
-            // Export Live Settings to barefoc.toml action
-            if ui.button(RichText::new("Export Live Settings to barefoc.toml").strong()).clicked() {
-                let toml_path = format!("bareFOC/examples/{}/barefoc.toml", state.selected_board_name);
+            // Export Live Settings to barefoc.cfg action
+            if ui.button(RichText::new("Export Live Settings to barefoc.cfg").strong()).clicked() {
+                let cfg_path = format!("bareFOC/examples/{}/barefoc.cfg", state.selected_board_name);
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = crate::bsp::discovery::trigger_browser_download(
-                        "barefoc.toml",
-                        crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE,
+                        "barefoc.cfg",
+                        crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE,
                     );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                worker.send(WorkerCommand::ExportLiveSettingsToToml {
+                worker.send(WorkerCommand::ExportLiveSettingsToCfg {
                     node_id: 1,
                     bsp_name: state.selected_board_name.clone(),
-                    toml_path,
+                    cfg_path,
                 });
             }
         });

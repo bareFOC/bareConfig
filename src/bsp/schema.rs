@@ -1,4 +1,4 @@
-//! Declarative BSP schema definitions for BareFOC (`barefoc.toml`) and BareBoot (`bareboot.toml`).
+//! Declarative BSP schema definitions for BareFOC (`barefoc.cfg`) and BareBoot (`bareboot.cfg`).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -962,28 +962,25 @@ fn deserialize_gate_driver_map<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let val = toml::Value::deserialize(deserializer)?;
+    let val = serde_json::Value::deserialize(deserializer)?;
     let table = val
-        .as_table()
-        .ok_or_else(|| serde::de::Error::custom("[gate_driver] must be a TOML table"))?;
+        .as_object()
+        .ok_or_else(|| serde::de::Error::custom("[gate_driver] must be a section table"))?;
     if table.is_empty() {
         return Err(serde::de::Error::custom("[gate_driver] cannot be empty"));
     }
 
-    let all_tables = table.values().all(|v| v.is_table());
+    let all_tables = table.values().all(|v| v.is_object());
     if all_tables {
         let mut map = BTreeMap::new();
         for (k, v) in table {
-            let gd: GateDriverConfig = v
-                .clone()
-                .try_into()
+            let gd: GateDriverConfig = serde_json::from_value(v.clone())
                 .map_err(|e| serde::de::Error::custom(format!("[gate_driver.{k}]: {e}")))?;
             map.insert(k.clone(), gd);
         }
         Ok(map)
     } else {
-        let gd: GateDriverConfig = val
-            .try_into()
+        let gd: GateDriverConfig = serde_json::from_value(val)
             .map_err(|e| serde::de::Error::custom(format!("[gate_driver]: {e}")))?;
         let mut map = BTreeMap::new();
         map.insert("default".to_string(), gd);
@@ -1236,10 +1233,10 @@ pub struct BundledAssets {
     pub firmware_bin: Option<String>,
 }
 
-/// Unified standalone `bareboot.toml` schema using the exact same `[board]`, `[memory]`,
-/// `[communication.<name>]`, and `[bootloader]` sections as `barefoc.toml`.
+/// Unified standalone `bareboot.cfg` schema using the exact same `[board]`, `[memory]`,
+/// `[communication <name>]`, and `[bootloader]` sections as `barefoc.cfg`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BarebootTomlConfig {
+pub struct BarebootCfgConfig {
     pub board: BoardInfo,
     #[serde(default)]
     pub memory: RawMemoryLayout,
@@ -1249,9 +1246,363 @@ pub struct BarebootTomlConfig {
     pub bootloader: BootloaderConfig,
 }
 
-pub fn parse_barefoc_toml(toml_str: &str) -> Result<BarefocBoardConfig, String> {
-    let mut raw: RawBarefocBoardConfig =
-        toml::from_str(toml_str).map_err(|e| format!("Failed to parse barefoc.toml: {e}"))?;
+fn strip_cfg_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' | ';' if !in_single && !in_double && prev_ws => {
+                return line[..idx].trim_end();
+            }
+            c if c.is_whitespace() => {
+                prev_ws = true;
+            }
+            _ => {
+                prev_ws = false;
+            }
+        }
+    }
+    line.trim_end()
+}
+
+fn is_cfg_list_key(key: &str) -> bool {
+    matches!(
+        key,
+        "status_leds"
+            | "initial_safe_pins"
+            | "high_pwm_pin"
+            | "low_pwm_pin"
+            | "pwm_pin"
+            | "en_pin"
+            | "dir_pin"
+            | "current_adc_pin"
+            | "supported"
+            | "addresses"
+            | "pins"
+            | "sensor_map"
+    )
+}
+
+fn unquote_cfg_token(raw: &str) -> (&str, bool) {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        (&s[1..s.len() - 1], true)
+    } else {
+        (s, false)
+    }
+}
+
+fn parse_cfg_scalar(raw: &str) -> serde_json::Value {
+    let (s, was_quoted) = unquote_cfg_token(raw);
+    if was_quoted {
+        return serde_json::Value::String(s.to_string());
+    }
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") {
+        return serde_json::Value::Bool(true);
+    }
+    if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+        return serde_json::Value::Bool(false);
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if !hex.is_empty() {
+            if let Ok(v) = u64::from_str_radix(hex, 16) {
+                return serde_json::Value::Number(v.into());
+            }
+        }
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return serde_json::Value::Number(v.into());
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return serde_json::Value::Number(v.into());
+    }
+    if (s.contains('.') || s.contains('e') || s.contains('E')) && !s.is_empty() {
+        if let Ok(f) = s.parse::<f64>() {
+            if let Some(num) = serde_json::Number::from_f64(f) {
+                return serde_json::Value::Number(num);
+            }
+        }
+    }
+    serde_json::Value::String(s.to_string())
+}
+
+fn parse_cfg_value(key: &str, raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if is_cfg_list_key(key) {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed)
+            .trim();
+        if inner.is_empty() {
+            return serde_json::Value::Array(Vec::new());
+        }
+        let items = inner
+            .split(',')
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .map(parse_cfg_scalar)
+            .collect();
+        serde_json::Value::Array(items)
+    } else {
+        parse_cfg_scalar(trimmed)
+    }
+}
+
+fn parse_section_header(header: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return Err("Empty section header `[]`".to_string());
+    }
+    // Support Klipper `[section name]` and `[section.name]`
+    if let Some((sec, name)) = trimmed.split_once(char::is_whitespace) {
+        let sec = sec.trim();
+        let name = name.trim();
+        if sec.is_empty() || name.is_empty() {
+            return Err(format!("Invalid section header `[{trimmed}]`"));
+        }
+        Ok((sec.to_string(), Some(name.to_string())))
+    } else if let Some((sec, name)) = trimmed.split_once('.') {
+        let sec = sec.trim();
+        let name = name.trim();
+        if sec.is_empty() || name.is_empty() {
+            return Err(format!("Invalid section header `[{trimmed}]`"));
+        }
+        Ok((sec.to_string(), Some(name.to_string())))
+    } else {
+        Ok((trimmed.to_string(), None))
+    }
+}
+
+/// Parses a Klipper-style INI `.cfg` string into a nested JSON object.
+pub fn parse_klipper_cfg_to_json(cfg_str: &str) -> Result<serde_json::Value, String> {
+    let mut sections: Vec<(String, Option<String>, Vec<(String, String)>)> = Vec::new();
+
+    for (line_idx, raw_line) in cfg_str.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let stripped = strip_cfg_comment(raw_line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') {
+                return Err(format!("Line {line_no}: unclosed section header `{trimmed}`"));
+            }
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let (sec, name) = parse_section_header(inner)
+                .map_err(|e| format!("Line {line_no}: {e}"))?;
+            sections.push((sec, name, Vec::new()));
+            continue;
+        }
+
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if is_indented && !trimmed.contains(':') {
+            let Some((_, _, entries)) = sections.last_mut() else {
+                return Err(format!(
+                    "Line {line_no}: indented continuation outside of any [section]"
+                ));
+            };
+            let Some((_, prev_val)) = entries.last_mut() else {
+                return Err(format!(
+                    "Line {line_no}: indented continuation without a preceding `key: value`"
+                ));
+            };
+            if prev_val.is_empty() {
+                prev_val.push_str(trimmed);
+            } else {
+                prev_val.push(' ');
+                prev_val.push_str(trimmed);
+            }
+            continue;
+        }
+
+        let Some((_, _, entries)) = sections.last_mut() else {
+            return Err(format!(
+                "Line {line_no}: key-value pair `{trimmed}` appears outside of any [section]"
+            ));
+        };
+
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "Line {line_no}: expected `key: value` syntax, found `{trimmed}`"
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("Line {line_no}: empty key name"));
+        }
+        entries.push((key.to_string(), v.trim().to_string()));
+    }
+
+    let mut root = serde_json::Map::new();
+    for (sec, name, entries) in sections {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in entries {
+            obj.insert(k.clone(), parse_cfg_value(&k, &v));
+        }
+        if let Some(sub_name) = name {
+            let parent = root
+                .entry(sec)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let parent_obj = parent.as_object_mut().ok_or_else(|| {
+                format!("Section cannot be both unnamed and named (`{sub_name}`)")
+            })?;
+            parent_obj.insert(sub_name, serde_json::Value::Object(obj));
+        } else {
+            root.insert(sec, serde_json::Value::Object(obj));
+        }
+    }
+
+    Ok(serde_json::Value::Object(root))
+}
+
+fn format_cfg_scalar(key: &str, val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if matches!(
+                    key,
+                    "mailbox_address"
+                        | "flash_origin"
+                        | "ram_origin"
+                        | "bootloader_origin"
+                        | "app_origin"
+                        | "nvm_origin"
+                        | "address"
+                        | "mux_address"
+                ) {
+                    return Some(format!("0x{u:X}"));
+                }
+            }
+            Some(n.to_string())
+        }
+        serde_json::Value::String(s) => {
+            let needs_quotes = s.is_empty()
+                || s.starts_with(' ')
+                || s.ends_with(' ')
+                || s.contains(" #")
+                || s.contains(" ;")
+                || s.starts_with('#')
+                || s.starts_with(';');
+            if needs_quotes {
+                Some(format!("\"{}\"", s.replace('"', "\\\"")))
+            } else {
+                Some(s.clone())
+            }
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+    }
+}
+
+fn format_cfg_entry(key: &str, val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let rendered: Vec<String> = items
+                .iter()
+                .filter_map(|item| format_cfg_scalar(key, item))
+                .collect();
+            if rendered.is_empty() {
+                None
+            } else {
+                Some(format!("{key}: {}", rendered.join(", ")))
+            }
+        }
+        _ => format_cfg_scalar(key, val).map(|s| format!("{key}: {s}")),
+    }
+}
+
+fn write_cfg_section(
+    out: &mut String,
+    header: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) {
+    let mut lines = Vec::new();
+    for (k, v) in obj {
+        if let Some(line) = format_cfg_entry(k, v) {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!("[{header}]\n"));
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+fn serialize_json_to_klipper_cfg(root: &serde_json::Value) -> Result<String, String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "Top-level config must be an object".to_string())?;
+    let mut out = String::new();
+
+    let ordered_sections = [
+        "board",
+        "memory",
+        "communication",
+        "bootloader",
+        "safety",
+        "defaults",
+        "kinematics",
+        "gate_driver",
+        "sensor",
+        "assets",
+    ];
+
+    for sec_name in ordered_sections {
+        let Some(sec_val) = obj.get(sec_name) else {
+            continue;
+        };
+        let Some(sec_obj) = sec_val.as_object() else {
+            continue;
+        };
+        if sec_obj.is_empty() {
+            continue;
+        }
+        let is_named_map = matches!(sec_name, "communication" | "sensor")
+            || (sec_name == "gate_driver" && sec_obj.values().all(|v| v.is_object()));
+        if is_named_map {
+            for (sub_name, sub_val) in sec_obj {
+                if let Some(sub_obj) = sub_val.as_object() {
+                    write_cfg_section(&mut out, &format!("{sec_name} {sub_name}"), sub_obj);
+                }
+            }
+        } else {
+            write_cfg_section(&mut out, sec_name, sec_obj);
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
+    let json_val = parse_klipper_cfg_to_json(cfg_str)
+        .map_err(|e| format!("Failed to parse barefoc.cfg: {e}"))?;
+    let mut raw: RawBarefocBoardConfig = serde_json::from_value(json_val)
+        .map_err(|e| format!("Failed to decode barefoc.cfg: {e}"))?;
 
     raw.board.apply_mcu_defaults();
 
@@ -1295,13 +1646,17 @@ pub fn parse_barefoc_toml(toml_str: &str) -> Result<BarefocBoardConfig, String> 
     })
 }
 
-pub fn serialize_barefoc_toml(config: &BarefocBoardConfig) -> Result<String, String> {
-    toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize barefoc.toml: {e}"))
+pub fn serialize_barefoc_cfg(config: &BarefocBoardConfig) -> Result<String, String> {
+    let val = serde_json::to_value(config)
+        .map_err(|e| format!("Failed to serialize barefoc.cfg: {e}"))?;
+    serialize_json_to_klipper_cfg(&val)
 }
 
-pub fn parse_bareboot_toml(toml_str: &str) -> Result<BarebootTomlConfig, String> {
-    let mut cfg: BarebootTomlConfig =
-        toml::from_str(toml_str).map_err(|e| format!("Failed to parse bareboot.toml: {e}"))?;
+pub fn parse_bareboot_cfg(cfg_str: &str) -> Result<BarebootCfgConfig, String> {
+    let json_val = parse_klipper_cfg_to_json(cfg_str)
+        .map_err(|e| format!("Failed to parse bareboot.cfg: {e}"))?;
+    let mut cfg: BarebootCfgConfig = serde_json::from_value(json_val)
+        .map_err(|e| format!("Failed to decode bareboot.cfg: {e}"))?;
     cfg.board.apply_mcu_defaults();
     for (name, port) in cfg.communication.iter_mut() {
         port.infer_from_key(name);
@@ -1310,67 +1665,70 @@ pub fn parse_bareboot_toml(toml_str: &str) -> Result<BarebootTomlConfig, String>
     Ok(cfg)
 }
 
-pub fn serialize_bareboot_toml(config: &BarebootTomlConfig) -> Result<String, String> {
-    toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize bareboot.toml: {e}"))
+pub fn serialize_bareboot_cfg(config: &BarebootCfgConfig) -> Result<String, String> {
+    let val = serde_json::to_value(config)
+        .map_err(|e| format!("Failed to serialize bareboot.cfg: {e}"))?;
+    serialize_json_to_klipper_cfg(&val)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE_MINIATA_TOML: &str = r#"
+    const SAMPLE_MINIATA_CFG: &str = r#"
+# Sample Miniata configuration
 [board]
-name = "miniata-stm32h5"
-description = "Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)"
-mcu = "stm32h503kbu6"
+name: miniata-stm32h5
+description: Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)
+mcu: stm32h503kbu6
 
-[communication.uart1]
-bootloader = true
-tx_pin = "PB6"
-rx_pin = "PB7"
-bitrate = 250000
+[communication uart1]
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
 
 [bootloader]
-type = "katapult"
-mailbox_address = 0x20007FF8
+type: katapult
+mailbox_address: 0x20007FF8
 
 [safety]
-max_voltage_v = 12.6
-max_current_a = 5.0
-max_velocity_rad_s = 200.0
-temp_limit_mosfet_c = 85.0
+max_voltage_v: 12.6
+max_current_a: 5.0
+max_velocity_rad_s: 200.0
+temp_limit_mosfet_c: 85.0
 
 [defaults]
-node_id = 1
-pole_pairs = 7
-voltage_limit = 6.0
-current_limit = 2.0
-velocity_limit = 100.0
-pid_velocity_p = 0.25
-pid_velocity_i = 3.5
-pid_velocity_d = 0.001
-pid_velocity_output_ramp = 100.0
-pid_angle_p = 25.0
-pid_angle_i = 0.0
-pid_angle_d = 0.05
-lpf_velocity_tf = 0.015
-lpf_angle_tf = 0.0
+node_id: 1
+pole_pairs: 7
+voltage_limit: 6.0
+current_limit: 2.0
+velocity_limit: 100.0
+pid_velocity_p: 0.25
+pid_velocity_i: 3.5
+pid_velocity_d: 0.001
+pid_velocity_output_ramp: 100.0
+pid_angle_p: 25.0
+pid_angle_i: 0.0
+pid_angle_d: 0.05
+lpf_velocity_tf: 0.015
+lpf_angle_tf: 0.0
 
 [gate_driver]
-type = "drv8311"
-topology = "half_bridge"
-pwm_pin = ["PB5", "PA9", "PA8"]
-en_pin = ["PB1", "PB0", "PA7"]
-sleep_pin = "PB15"
-fault_pin = "^!PB12"
+type: drv8311
+topology: half_bridge
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+sleep_pin: PB15
+fault_pin: ^!PB12
 
-[sensor.motor]
-type = "mt6701_ssi"
-bus = "SPI2"
+[sensor motor]
+type: mt6701_ssi
+bus: SPI2
 
 [assets]
-bootloader_bin = "katapult_uart.bin"
-firmware_bin = "firmware_miniata.bin"
+bootloader_bin: katapult_uart.bin
+firmware_bin: firmware_miniata.bin
 "#;
 
     #[test]
@@ -1399,7 +1757,7 @@ firmware_bin = "firmware_miniata.bin"
 
     #[test]
     fn parse_sample_miniata() {
-        let config = parse_barefoc_toml(SAMPLE_MINIATA_TOML).expect("Valid miniata toml");
+        let config = parse_barefoc_cfg(SAMPLE_MINIATA_CFG).expect("Valid miniata cfg");
         assert_eq!(config.board.name, "miniata-stm32h5");
         assert_eq!(config.board.mcu, "stm32h503kbu6");
         assert_eq!(config.board.family, "stm32h5");
@@ -1426,71 +1784,117 @@ firmware_bin = "firmware_miniata.bin"
         assert_eq!(motor_sensor.active_type(), "mt6701_ssi");
         assert_eq!(motor_sensor.effective_cpr(), 16384);
 
-        let serialized = serialize_barefoc_toml(&config).expect("Serialize toml");
-        let reloaded = parse_barefoc_toml(&serialized).expect("Reload toml");
+        let serialized = serialize_barefoc_cfg(&config).expect("Serialize cfg");
+        assert!(serialized.contains("[communication uart1]"));
+        assert!(serialized.contains("pwm_pin: PB5, PA9, PA8"));
+        let reloaded = parse_barefoc_cfg(&serialized).expect("Reload cfg");
         assert_eq!(config, reloaded);
     }
 
     #[test]
-    fn parse_four_channel_h_bridge_and_named_gate_drivers() {
-        let fish_toml = r#"
+    fn parse_klipper_comments_multiline_and_yes_no() {
+        let cfg_str = r#"
+; Semicolon header comment
 [board]
-name = "fishyservo-stm32h5"
-description = "FishyServo"
-mcu = "stm32h503kbu6"
+name: test-board # inline comment
+description: Motor Driver, Rev 2 ; comma in description
+mcu: stm32g431cbu6
+status_leds: PC6
 
-[communication.i3c2]
-bootloader = true
-scl_pin = "PB3"
-sda_pin = "PB4"
-bitrate = 1000000
-address = 0x40
-
-[communication.i2c1]
-role = "master"
-scl_pin = "PB6"
-sda_pin = "PB7"
-mux = "tca9548a"
-mux_address = 0x70
+[communication fdcan1]
+bootloader: yes
+tx_pin: PB9
+rx_pin: PB8
+bitrate: 1000000
 
 [bootloader]
-type = "bareboot"
-mailbox_address = 0x20007FE0
-
-[safety]
-max_voltage_v = 6.0
-max_current_a = 2.0
-max_velocity_rad_s = 50.0
-
-[defaults]
-voltage_limit = 5.0
-current_limit = 1.0
-velocity_limit = 50.0
-
-[kinematics]
-topology = "four_1dof"
-sensor_map = [0, 1, 2, 3]
+enabled: no
 
 [gate_driver]
-type = "drv8411a"
-topology = "h_bridge"
-high_pwm_pin = ["PA9", "PA8", "PA6", "PA15"]
-low_pwm_pin = ["PB0", "PB15", "PA7", "PB5"]
-current_sense = "lowside"
-current_adc_pin = ["PA5", "PA3", "PA4", "PA2"]
-ripropi_ohms = 1000.0
+type: drv8316
+topology: half_bridge
+high_pwm_pin:
+    PA10,
+    PA9,
+    PA8
+low_pwm_pin: PB15, PB14, PB13
 
-[sensor.s0]
-type = "tmag5273"
-bus = "i2c1"
-mux_channel = 0
-
-[sensor.s1]
-type = "tmag5273"
-bus = "i2c1"
-mux_channel = 1
+[sensor motor]
+type: mt6701
+bus: SPI1
+cs_pin: !PA4
 "#;
-        let cfg = parse_barefoc_toml(fish_toml).expect("Array H-bridge board");
+        let cfg = parse_barefoc_cfg(cfg_str).expect("Klipper features should parse");
+        assert_eq!(cfg.board.name, "test-board");
+        assert_eq!(cfg.board.description, "Motor Driver, Rev 2");
+        assert_eq!(cfg.board.status_leds.len(), 1);
+        assert_eq!(cfg.board.status_leds[0].pin, "PC6");
+        assert!(cfg.communication["fdcan1"].bootloader);
+        assert!(!cfg.bootloader.enabled);
+        let (_, gd) = cfg.primary_gate_driver().unwrap();
+        assert_eq!(gd.high_pwm_pin.len(), 3);
+    }
+
+    #[test]
+    fn parse_four_channel_h_bridge_and_named_gate_drivers() {
+        let fish_cfg = r#"
+[board]
+name: fishyservo-stm32h5
+description: FishyServo
+mcu: stm32h503kbu6
+
+[communication i3c2]
+bootloader: true
+scl_pin: PB3
+sda_pin: PB4
+bitrate: 1000000
+address: 0x40
+
+[communication i2c1]
+role: master
+scl_pin: PB6
+sda_pin: PB7
+mux: tca9548a
+mux_address: 0x70
+
+[bootloader]
+type: bareboot
+mailbox_address: 0x20007FE0
+
+[safety]
+max_voltage_v: 6.0
+max_current_a: 2.0
+max_velocity_rad_s: 50.0
+
+[defaults]
+voltage_limit: 5.0
+current_limit: 1.0
+velocity_limit: 50.0
+
+[kinematics]
+topology: four_1dof
+sensor_map: 0, 1, 2, 3
+
+[gate_driver]
+type: drv8411a
+topology: h_bridge
+high_pwm_pin: PA9, PA8, PA6, PA15
+low_pwm_pin: PB0, PB15, PA7, PB5
+current_sense: lowside
+current_adc_pin: PA5, PA3, PA4, PA2
+ripropi_ohms: 1000.0
+
+[sensor s0]
+type: tmag5273
+bus: i2c1
+mux_channel: 0
+
+[sensor s1]
+type: tmag5273
+bus: i2c1
+mux_channel: 1
+"#;
+        let cfg = parse_barefoc_cfg(fish_cfg).expect("Array H-bridge board");
         let (_, gd) = cfg.primary_gate_driver().unwrap();
         assert_eq!(gd.topology, "h_bridge");
         assert_eq!(gd.high_pwm_pin.len(), 4);
@@ -1503,26 +1907,26 @@ mux_channel = 1
         assert_eq!(cfg.sensor["s0"].addresses, vec![0x35, 0x22, 0x78, 0x44]);
         assert_eq!(cfg.kinematics.topology, "four_1dof");
 
-        // Also test named multi-driver [gate_driver.<name>] with generic default
-        let multi_toml = r#"
+        // Also test named multi-driver [gate_driver <name>] with generic default
+        let multi_cfg = r#"
 [board]
-name = "dual-generic"
-mcu = "stm32h503kbu6"
+name: dual-generic
+mcu: stm32h503kbu6
 
-[gate_driver.drv_a]
-topology = "h_bridge"
-high_pwm_pin = ["PA9"]
-low_pwm_pin = ["PB0"]
+[gate_driver drv_a]
+topology: h_bridge
+high_pwm_pin: PA9
+low_pwm_pin: PB0
 
-[gate_driver.drv_b]
-topology = "h_bridge"
-high_pwm_pin = ["PA8"]
-low_pwm_pin = ["PB15"]
+[gate_driver drv_b]
+topology: h_bridge
+high_pwm_pin: PA8
+low_pwm_pin: PB15
 
-[sensor.s0]
-type = "virtual"
+[sensor s0]
+type: virtual
 "#;
-        let multi = parse_barefoc_toml(multi_toml).expect("Named multi-driver board");
+        let multi = parse_barefoc_cfg(multi_cfg).expect("Named multi-driver board");
         assert_eq!(multi.gate_driver.len(), 2);
         assert_eq!(multi.gate_driver["drv_a"].driver_type, "generic");
         assert_eq!(multi.gate_driver["drv_b"].driver_type, "generic");
@@ -1530,156 +1934,161 @@ type = "virtual"
 
     #[test]
     fn reject_shared_pin_dual_bootloader_transports() {
-        let toml_str = r#"
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
+mcu: stm32h503kbu6
 
-[communication.uart1]
-bootloader = true
-tx_pin = "PB6"
-rx_pin = "PB7"
-bitrate = 250000
+[communication uart1]
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
 
-[communication.i2c1]
-bootloader = true
-scl_pin = "PB6"
-sda_pin = "PB7"
-address = 0x30
+[communication i2c1]
+bootloader: true
+scl_pin: PB6
+sda_pin: PB7
+address: 0x30
 "#;
-        let err = parse_bareboot_toml(toml_str).unwrap_err();
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
         assert!(err.contains("Pin conflict"), "Expected pin conflict error, got: {err}");
     }
 
     #[test]
     fn allow_distinct_pin_multi_bootloader_transports() {
-        let toml_str = r#"
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
+mcu: stm32h503kbu6
 
-[communication.fdcan1]
-bootloader = true
-tx_pin = "PB9"
-rx_pin = "PB8"
-bitrate = 1000000
+[communication fdcan1]
+bootloader: true
+tx_pin: PB9
+rx_pin: PB8
+bitrate: 1000000
 
-[communication.uart1]
-bootloader = true
-tx_pin = "PA2"
-rx_pin = "PA3"
-bitrate = 250000
+[communication uart1]
+bootloader: true
+tx_pin: PA2
+rx_pin: PA3
+bitrate: 250000
 "#;
-        let cfg = parse_bareboot_toml(toml_str).expect("Distinct-pin bootloader ports should succeed");
+        let cfg = parse_bareboot_cfg(cfg_str).expect("Distinct-pin bootloader ports should succeed");
         assert_eq!(cfg.communication.len(), 2);
     }
 
     #[test]
     fn reject_bootloader_on_master_role() {
-        let toml_str = r#"
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
+mcu: stm32h503kbu6
 
-[communication.spi1]
-role = "master"
-bootloader = true
-sck_pin = "PB13"
+[communication spi1]
+role: master
+bootloader: true
+sck_pin: PB13
 "#;
-        let err = parse_bareboot_toml(toml_str).unwrap_err();
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
         assert!(err.contains("bootloader = true"), "got: {err}");
     }
 
     #[test]
     fn reject_async_without_bitrate() {
-        let toml_str = r#"
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
+mcu: stm32h503kbu6
 
-[communication.uart1]
-tx_pin = "PA2"
-rx_pin = "PA3"
+[communication uart1]
+tx_pin: PA2
+rx_pin: PA3
 "#;
-        let err = parse_bareboot_toml(toml_str).unwrap_err();
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
         assert!(err.contains("bitrate is required"), "got: {err}");
     }
 
     #[test]
     fn shared_spi_bus_distinct_and_duplicate_cs() {
-        let valid = SAMPLE_MINIATA_TOML.replace(
-            "[sensor.motor]\ntype = \"mt6701_ssi\"\nbus = \"SPI2\"",
-            r#"[communication.spi2]
-role = "master"
-sck_pin = "PB13"
-miso_pin = "PB14"
+        let valid = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            r#"[communication spi2]
+role: master
+sck_pin: PB13
+miso_pin: PB14
 
-[sensor.motor]
-type = "mt6701_ssi"
-bus = "spi2"
-cs_pin = "!PB12"
+[sensor motor]
+type: mt6701_ssi
+bus: spi2
+cs_pin: !PB12
 
-[sensor.joint]
-type = "as5047p"
-bus = "spi2"
-cs_pin = "!PA15""#,
+[sensor joint]
+type: as5047p
+bus: spi2
+cs_pin: !PA15"#,
         );
-        let cfg = parse_barefoc_toml(&valid).expect("Distinct CS pins should pass");
+        let cfg = parse_barefoc_cfg(&valid).expect("Distinct CS pins should pass");
         assert_eq!(cfg.sensor.len(), 2);
 
-        let dup = valid.replace("cs_pin = \"!PA15\"", "cs_pin = \"!PB12\"");
-        let err = parse_barefoc_toml(&dup).unwrap_err();
+        let dup = valid.replace("cs_pin: !PA15", "cs_pin: !PB12");
+        let err = parse_barefoc_cfg(&dup).unwrap_err();
         assert!(err.contains("duplicate cs_pin"), "got: {err}");
     }
 
     #[test]
     fn runtime_selectable_external_sensor_mask() {
-        let ext = SAMPLE_MINIATA_TOML.replace(
-            "[sensor.motor]\ntype = \"mt6701_ssi\"\nbus = \"SPI2\"",
-            r#"[sensor.ext0]
-default = "mt6701"
-supported = ["mt6701", "as5047p", "virtual"]
-bus = "SPI2"
-cs_pin = "!PA4""#,
+        let ext = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            r#"[sensor ext0]
+default: mt6701
+supported: mt6701, as5047p, virtual
+bus: SPI2
+cs_pin: !PA4"#,
         );
-        let cfg = parse_barefoc_toml(&ext).expect("Runtime-selectable ext0 should pass");
+        let cfg = parse_barefoc_cfg(&ext).expect("Runtime-selectable ext0 should pass");
         let expected = (1u16 << 3) | (1u16 << 4) | (1u16 << 7);
         assert_eq!(cfg.supported_sensors_mask(), expected);
     }
 
     #[test]
     fn reject_defaults_exceeding_safety() {
-        let bad = SAMPLE_MINIATA_TOML.replace("current_limit = 2.0", "current_limit = 6.0");
-        let err = parse_barefoc_toml(&bad).unwrap_err();
+        let bad = SAMPLE_MINIATA_CFG.replace("current_limit: 2.0", "current_limit: 6.0");
+        let err = parse_barefoc_cfg(&bad).unwrap_err();
         assert!(err.contains("exceeds [safety].max_current_a"), "got: {err}");
     }
 
     #[test]
-    fn parse_unified_bareboot_toml() {
-        let toml_str = r#"
+    fn parse_unified_bareboot_cfg() {
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
+mcu: stm32h503kbu6
 
 [memory]
-flash_origin = 0x08000000
-flash_size = 131072
-app_origin = 0x08004000
+flash_origin: 0x08000000
+flash_size: 131072
+app_origin: 0x08004000
 
-[communication.i3c2]
-bootloader = true
-address = 0x40
-bitrate = 1000000
+[communication i3c2]
+bootloader: true
+address: 0x40
+bitrate: 1000000
 
 [bootloader]
-enabled = true
-type = "bareboot"
-boot_window_ms = 250
-preserve_nvm = true
-initial_safe_pins = ["!PA9", "^PB12"]
-status_led = "!PA1"
+enabled: true
+type: bareboot
+boot_window_ms: 250
+preserve_nvm: true
+initial_safe_pins: !PA9, ^PB12
+status_led: !PA1
 "#;
-        let cfg = parse_bareboot_toml(toml_str).expect("Unified bareboot.toml");
+        let cfg = parse_bareboot_cfg(cfg_str).expect("Unified bareboot.cfg");
         assert_eq!(cfg.board.mcu, "stm32h503kbu6");
         assert_eq!(cfg.memory.app_origin, Some(0x08004000));
         assert_eq!(cfg.communication["i3c2"].address, Some(0x40));
         assert_eq!(cfg.bootloader.initial_safe_pins.len(), 2);
         assert!(cfg.bootloader.initial_safe_pins[0].inverted);
         assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+
+        let serialized = serialize_bareboot_cfg(&cfg).expect("Serialize bareboot.cfg");
+        assert!(serialized.contains("[communication i3c2]"));
+        let reloaded = parse_bareboot_cfg(&serialized).expect("Reload bareboot.cfg");
+        assert_eq!(cfg, reloaded);
     }
 }

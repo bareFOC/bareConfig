@@ -114,7 +114,7 @@ pub fn render_app_flasher(
                 let hint = if state.preserve_nvm {
                     "SAFE: Application updates only code sectors. Zero electrical angle, direction, and PID gains remain untouched."
                 } else {
-                    "WARNING: Sector 15 will be overwritten with defaults declared in barefoc.toml."
+                    "WARNING: Sector 15 will be overwritten with defaults declared in barefoc.cfg."
                 };
                 let hint_col = if state.preserve_nvm { success_color } else { warning_color };
                 ui.label(RichText::new(hint).size(11.0).color(hint_col));
@@ -160,28 +160,28 @@ pub fn render_app_flasher(
                         let matched = discovered_boards
                             .iter()
                             .find(|b| b.config.board.name == state.selected_board_name);
-                        let toml_path = matched
+                        let cfg_path = matched
                             .and_then(|b| b.path.as_ref())
                             .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|| format!("bareFOC/examples/{}/barefoc.toml", state.selected_board_name));
+                            .unwrap_or_else(|| format!("bareFOC/examples/{}/barefoc.cfg", state.selected_board_name));
                         #[cfg(target_arch = "wasm32")]
                         {
                             let content = matched
-                                .and_then(|b| b.raw_toml.as_deref())
-                                .unwrap_or(crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE);
-                            if let Err(err) = crate::bsp::discovery::trigger_browser_download("barefoc.toml", content) {
+                                .and_then(|b| b.raw_cfg.as_deref())
+                                .unwrap_or(crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE);
+                            if let Err(err) = crate::bsp::discovery::trigger_browser_download("barefoc.cfg", content) {
                                 state.logs.push(format!("[export] Download failed: {err}"));
                             } else {
-                                state.logs.push("[export] Triggered browser download of barefoc.toml".to_string());
+                                state.logs.push("[export] Triggered browser download of barefoc.cfg".to_string());
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            state.logs.push(format!("[export] Exporting live settings to {toml_path}"));
-                            worker.send(WorkerCommand::ExportLiveSettingsToToml {
+                            state.logs.push(format!("[export] Exporting live settings to {cfg_path}"));
+                            worker.send(WorkerCommand::ExportLiveSettingsToCfg {
                                 node_id: 1,
                                 bsp_name: state.selected_board_name.clone(),
-                                toml_path,
+                                cfg_path,
                             });
                         }
                     }

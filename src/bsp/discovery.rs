@@ -1,16 +1,16 @@
 //! Dynamic BSP discovery loader for `bareFOC/examples/` and GitHub runtime sync.
 //!
-//! Tier 1: Workspace Examples (`bareFOC/examples/*/barefoc.toml` when present on disk)
+//! Tier 1: Workspace Examples (`bareFOC/examples/*/barefoc.cfg` when present on disk)
 //! Tier 2: Custom search directories & User OS Config Directory (`~/.config/bareconfig/boards/`)
 //! Runtime Remote: Live fetch from `https://api.github.com/repos/bareFOC/bareFOC/contents/examples`
-//! and `https://raw.githubusercontent.com/bareFOC/bareFOC/main/examples/<name>/barefoc.toml`
+//! and `https://raw.githubusercontent.com/bareFOC/bareFOC/main/examples/<name>/barefoc.cfg`
 //! (used automatically on WASM or standalone native installs without a local checkout).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-use crate::bsp::schema::{parse_barefoc_toml, BarefocBoardConfig};
+use crate::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
 
 pub const GITHUB_EXAMPLES_API: &str =
     "https://api.github.com/repos/bareFOC/bareFOC/contents/examples";
@@ -21,7 +21,7 @@ pub const GITHUB_EXAMPLES_RAW_BASE: &str =
 pub struct DiscoveredBoard {
     pub config: BarefocBoardConfig,
     pub path: Option<PathBuf>,
-    pub raw_toml: Option<String>,
+    pub raw_cfg: Option<String>,
 }
 
 pub struct BspDiscovery {
@@ -46,7 +46,7 @@ impl BspDiscovery {
         self
     }
 
-    /// Load boards from `bareFOC/examples/*/barefoc.toml` with their on-disk paths.
+    /// Load boards from `bareFOC/examples/*/barefoc.cfg` with their on-disk paths.
     pub fn load_examples(&self) -> Vec<DiscoveredBoard> {
         let mut boards = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -135,25 +135,25 @@ impl BspDiscovery {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.file_name().and_then(|s| s.to_str()) == Some("barefoc.toml") {
+            if path.is_file() && path.file_name().and_then(|s| s.to_str()) == Some("barefoc.cfg") {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    if let Ok(board) = parse_barefoc_toml(&text) {
+                    if let Ok(board) = parse_barefoc_cfg(&text) {
                         out.push(DiscoveredBoard {
                             config: board,
                             path: Some(path),
-                            raw_toml: Some(text),
+                            raw_cfg: Some(text),
                         });
                     }
                 }
             } else if path.is_dir() {
-                let candidate = path.join("barefoc.toml");
+                let candidate = path.join("barefoc.cfg");
                 if candidate.is_file() {
                     if let Ok(text) = std::fs::read_to_string(&candidate) {
-                        if let Ok(board) = parse_barefoc_toml(&text) {
+                        if let Ok(board) = parse_barefoc_cfg(&text) {
                             out.push(DiscoveredBoard {
                                 config: board,
                                 path: Some(candidate),
-                                raw_toml: Some(text),
+                                raw_cfg: Some(text),
                             });
                         }
                     }
@@ -178,7 +178,7 @@ pub fn parse_github_examples_dir_listing(json_str: &str) -> Result<Vec<String>, 
     Ok(dirs)
 }
 
-/// Spawns an asynchronous background fetch of `bareFOC/bareFOC/examples/*/barefoc.toml`
+/// Spawns an asynchronous background fetch of `bareFOC/bareFOC/examples/*/barefoc.cfg`
 /// from GitHub and sends the discovered boards over `tx`.
 pub fn spawn_github_examples_fetch(tx: Sender<Result<Vec<DiscoveredBoard>, String>>) {
     #[cfg(target_arch = "wasm32")]
@@ -217,13 +217,13 @@ fn fetch_github_examples_native() -> Result<Vec<DiscoveredBoard>, String> {
     let dirs = parse_github_examples_dir_listing(&listing_json)?;
     let mut boards = Vec::new();
     for dir_name in dirs {
-        let raw_url = format!("{GITHUB_EXAMPLES_RAW_BASE}/{dir_name}/barefoc.toml");
-        if let Ok(toml_text) = fetch_url_native(&raw_url) {
-            if let Ok(config) = parse_barefoc_toml(&toml_text) {
+        let raw_url = format!("{GITHUB_EXAMPLES_RAW_BASE}/{dir_name}/barefoc.cfg");
+        if let Ok(cfg_text) = fetch_url_native(&raw_url) {
+            if let Ok(config) = parse_barefoc_cfg(&cfg_text) {
                 boards.push(DiscoveredBoard {
                     config,
-                    path: Some(PathBuf::from(format!("bareFOC/examples/{dir_name}/barefoc.toml"))),
-                    raw_toml: Some(toml_text),
+                    path: Some(PathBuf::from(format!("bareFOC/examples/{dir_name}/barefoc.cfg"))),
+                    raw_cfg: Some(cfg_text),
                 });
             }
         }
@@ -273,13 +273,13 @@ async fn fetch_github_examples_wasm() -> Result<Vec<DiscoveredBoard>, String> {
     let dirs = parse_github_examples_dir_listing(&listing_json)?;
     let mut boards = Vec::new();
     for dir_name in dirs {
-        let raw_url = format!("{GITHUB_EXAMPLES_RAW_BASE}/{dir_name}/barefoc.toml");
-        if let Ok(toml_text) = fetch_url_wasm(&raw_url).await {
-            if let Ok(config) = parse_barefoc_toml(&toml_text) {
+        let raw_url = format!("{GITHUB_EXAMPLES_RAW_BASE}/{dir_name}/barefoc.cfg");
+        if let Ok(cfg_text) = fetch_url_wasm(&raw_url).await {
+            if let Ok(config) = parse_barefoc_cfg(&cfg_text) {
                 boards.push(DiscoveredBoard {
                     config,
                     path: None,
-                    raw_toml: Some(toml_text),
+                    raw_cfg: Some(cfg_text),
                 });
             }
         }
@@ -329,44 +329,44 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const TEST_MINIATA_TOML: &str = r#"
+    const TEST_MINIATA_CFG: &str = r#"
 [board]
-name = "miniata-stm32h5"
-description = "Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)"
-mcu = "stm32h503kbu6"
+name: miniata-stm32h5
+description: Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)
+mcu: stm32h503kbu6
 
-[communication.uart1]
-bootloader = true
-tx_pin = "PB6"
-rx_pin = "PB7"
-bitrate = 250000
+[communication uart1]
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
 
 [safety]
-max_voltage_v = 12.6
-max_current_a = 5.0
-max_velocity_rad_s = 200.0
+max_voltage_v: 12.6
+max_current_a: 5.0
+max_velocity_rad_s: 200.0
 
 [defaults]
-node_id = 1
-pole_pairs = 7
-voltage_limit = 6.0
-current_limit = 2.0
-velocity_limit = 100.0
+node_id: 1
+pole_pairs: 7
+voltage_limit: 6.0
+current_limit: 2.0
+velocity_limit: 100.0
 
 [gate_driver]
-type = "drv8311"
-topology = "half_bridge"
-pwm_pin = ["PB5", "PA9", "PA8"]
-en_pin = ["PB1", "PB0", "PA7"]
-sleep_pin = "PB15"
-fault_pin = "^!PB12"
+type: drv8311
+topology: half_bridge
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+sleep_pin: PB15
+fault_pin: ^!PB12
 
-[sensor.motor]
-type = "mt6701_ssi"
-bus = "SPI2"
-clk_pin = "PA12"
-data_pin = "PA15"
-cs_pin = "!PA11"
+[sensor motor]
+type: mt6701_ssi
+bus: SPI2
+clk_pin: PA12
+data_pin: PA15
+cs_pin: !PA11
 "#;
 
     #[test]
@@ -376,11 +376,11 @@ cs_pin = "!PA11"
         let board_dir = temp_dir.join("miniata-stm32h5");
         fs::create_dir_all(&board_dir).unwrap();
 
-        let overridden_toml = TEST_MINIATA_TOML.replace(
+        let overridden_cfg = TEST_MINIATA_CFG.replace(
             "Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)",
             "Overridden Local Board Description",
         );
-        fs::write(board_dir.join("barefoc.toml"), overridden_toml).unwrap();
+        fs::write(board_dir.join("barefoc.cfg"), overridden_cfg).unwrap();
 
         let discovery = BspDiscovery::new().with_custom_dir(temp_dir.clone());
         let discovered = discovery.discover_all();
@@ -402,10 +402,10 @@ cs_pin = "!PA11"
         for entry in &examples {
             assert!(
                 entry.path.as_ref().is_some_and(|p| p.is_file()),
-                "Example board {} should have a valid on-disk barefoc.toml path",
+                "Example board {} should have a valid on-disk barefoc.cfg path",
                 entry.config.board.name
             );
-            assert!(entry.raw_toml.is_some());
+            assert!(entry.raw_cfg.is_some());
         }
         let with_paths = discovery.discover_with_paths();
         assert!(with_paths.iter().any(|b| b.config.board.name.contains("miniata")));

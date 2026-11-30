@@ -2,7 +2,7 @@
 //!
 //! Resolves PWM timer peripherals and channels from bare pin names (e.g. `"PA8"`, `"PB5"`)
 //! using per-MCU alternate-function tables, eliminating manual `pwm_timer` and `timer`
-//! fields from `barefoc.toml`.
+//! fields from `barefoc.cfg`.
 
 use crate::bsp::schema::PinSpec;
 use std::collections::BTreeSet;

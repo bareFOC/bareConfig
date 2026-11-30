@@ -53,7 +53,7 @@ pub enum WorkerCommand {
     },
     BringupBoard { bsp_name: String },
     SendRawFrame { frame: Vec<u8> },
-    ExportLiveSettingsToToml { node_id: u8, bsp_name: String, toml_path: String },
+    ExportLiveSettingsToCfg { node_id: u8, bsp_name: String, cfg_path: String },
     Shutdown,
 }
 
@@ -637,8 +637,8 @@ impl WorkerState {
                 }
                 self.record_sniffer(PacketDirection::HostToNode, SnifferProtocol::Katapult, &frame, "RAW_SEND");
             }
-            WorkerCommand::ExportLiveSettingsToToml { node_id, bsp_name: _, toml_path } => {
-                self.export_live_settings_to_toml(node_id, &toml_path);
+            WorkerCommand::ExportLiveSettingsToCfg { node_id, bsp_name: _, cfg_path } => {
+                self.export_live_settings_to_cfg(node_id, &cfg_path);
             }
             WorkerCommand::Shutdown => {}
         }
@@ -758,7 +758,7 @@ impl WorkerState {
         }
     }
 
-    fn export_live_settings_to_toml(&mut self, node_id: u8, toml_path: &str) {
+    fn export_live_settings_to_cfg(&mut self, node_id: u8, cfg_path: &str) {
         let read_f32 = |client: &mut Option<ControlTableClient<HardwareTransport>>, sim: &[u8], addr: u16| -> f32 {
             if let Some(c) = client {
                 let mut buf = [0u8; 4];
@@ -785,22 +785,17 @@ impl WorkerState {
         let i_lim = read_f32(&mut self.client, &self.sim_table, registers::REG_CURRENT_LIMIT);
         let vel_lim = read_f32(&mut self.client, &self.sim_table, registers::REG_VELOCITY_LIMIT);
 
-        let updated = if let Ok(raw) = std::fs::read_to_string(toml_path) {
-            if let Ok(mut doc) = toml::from_str::<toml::Table>(&raw) {
-                let defaults = doc
-                    .entry("defaults")
-                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-                if let Some(tbl) = defaults.as_table_mut() {
-                    tbl.insert("pid_angle_p".into(), toml::Value::Float(pos_p as f64));
-                    tbl.insert("pid_angle_i".into(), toml::Value::Float(pos_i as f64));
-                    tbl.insert("pid_angle_d".into(), toml::Value::Float(pos_d as f64));
-                    tbl.insert("pid_velocity_p".into(), toml::Value::Float(vel_p as f64));
-                    tbl.insert("pid_velocity_i".into(), toml::Value::Float(vel_i as f64));
-                    tbl.insert("voltage_limit".into(), toml::Value::Float(v_lim as f64));
-                    tbl.insert("current_limit".into(), toml::Value::Float(i_lim as f64));
-                    tbl.insert("velocity_limit".into(), toml::Value::Float(vel_lim as f64));
-                }
-                toml::to_string_pretty(&doc).ok()
+        let updated = if let Ok(raw) = std::fs::read_to_string(cfg_path) {
+            if let Ok(mut cfg) = crate::bsp::schema::parse_barefoc_cfg(&raw) {
+                cfg.defaults.pid_angle_p = pos_p;
+                cfg.defaults.pid_angle_i = pos_i;
+                cfg.defaults.pid_angle_d = pos_d;
+                cfg.defaults.pid_velocity_p = vel_p;
+                cfg.defaults.pid_velocity_i = vel_i;
+                cfg.defaults.voltage_limit = v_lim;
+                cfg.defaults.current_limit = i_lim;
+                cfg.defaults.velocity_limit = vel_lim;
+                crate::bsp::schema::serialize_barefoc_cfg(&cfg).ok()
             } else {
                 None
             }
@@ -809,16 +804,16 @@ impl WorkerState {
         };
 
         let msg = if let Some(serialized) = updated {
-            match std::fs::write(toml_path, serialized) {
-                Ok(()) => format!("Exported live settings (PosKp={pos_p:.2}, VelKp={vel_p:.2}) to {toml_path}"),
-                Err(e) => format!("Failed to write {toml_path}: {e}"),
+            match std::fs::write(cfg_path, serialized) {
+                Ok(()) => format!("Exported live settings (PosKp={pos_p:.2}, VelKp={vel_p:.2}) to {cfg_path}"),
+                Err(e) => format!("Failed to write {cfg_path}: {e}"),
             }
         } else {
-            format!("Read live settings (PosKp={pos_p:.2}, VelKp={vel_p:.2}); target file {toml_path} not updated")
+            format!("Read live settings (PosKp={pos_p:.2}, VelKp={vel_p:.2}); target file {cfg_path} not updated")
         };
 
         let _ = self.event_tx.send(UiEvent::SettingsExported {
-            path: toml_path.to_string(),
+            path: cfg_path.to_string(),
             message: msg.clone(),
         });
         let _ = self.event_tx.send(UiEvent::Status(msg));

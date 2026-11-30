@@ -2,7 +2,7 @@
 //!
 //! Routes tool calls through a shared `McpSession` backed by `barefoc_master::ControlTableClient`
 //! (for UART, I2C, I3C, CAN), `bareboot_engine` (`probe-rs` SWD), or an explicit
-//! `Simulated` control-table session, and validates `barefoc.toml` via `parse_barefoc_toml`.
+//! `Simulated` control-table session, and validates `barefoc.cfg` via `parse_barefoc_cfg`.
 
 use std::sync::{mpsc, Mutex, OnceLock};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use barefoc_master::{ControlTableClient, OperatingMode, Transport};
 
 use super::protocol::{McpTool, ToolCallResult};
-use crate::bsp::schema::{parse_bareboot_toml, parse_barefoc_toml};
+use crate::bsp::schema::{parse_bareboot_cfg, parse_barefoc_cfg};
 use crate::engine::registers;
 use crate::engine::transports::{
     auto_detect_adapters, detect_can_interfaces, detect_i2c_buses, detect_i3c_buses,
@@ -196,7 +196,7 @@ pub fn list_tools() -> Vec<McpTool> {
         },
         McpTool {
             name: "bareconfig_config".to_string(),
-            description: "Inspect, validate, and parse project configuration files (barefoc.toml via parse_barefoc_toml or bareboot.toml via parse_bareboot_toml).".to_string(),
+            description: "Inspect, validate, and parse project configuration files (barefoc.cfg via parse_barefoc_cfg or bareboot.cfg via parse_bareboot_cfg).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -477,7 +477,7 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
             };
 
             if content.contains("[bareboot]") || (content.contains("boot_window_ms") && !content.contains("[gate_driver]")) {
-                match parse_bareboot_toml(&content) {
+                match parse_bareboot_cfg(&content) {
                     Ok(cfg) => {
                         let resp = json!({
                             "type": "bareboot",
@@ -492,7 +492,7 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                     Err(e) => ToolCallResult::error(format!("BareBoot parse error: {e}")),
                 }
             } else {
-                match parse_barefoc_toml(&content) {
+                match parse_barefoc_cfg(&content) {
                     Ok(cfg) => {
                         let resp = json!({
                             "type": "barefoc",
@@ -747,9 +747,9 @@ mod tests {
     }
 
     #[test]
-    fn test_execute_config_validates_with_parse_barefoc_toml() {
+    fn test_execute_config_validates_with_parse_barefoc_cfg() {
         let res = execute_tool("bareconfig_config", &json!({
-            "raw_content": crate::setup::toml_editor::DEFAULT_MINIATA_SAMPLE
+            "raw_content": crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE
         }));
         assert!(res.is_error.is_none());
         let ToolContent::Text { text } = &res.content[0];

@@ -77,14 +77,14 @@ impl Default for BareconfigApp {
         if let Some(first) = discovered_boards.first() {
             setup.selected_bsp_name = first.config.board.name.clone();
             if let Some(path) = &first.path {
-                let _ = setup.toml_editor.load_file(&path.to_string_lossy());
-            } else if let Some(raw) = &first.raw_toml {
-                setup.toml_editor.load_raw(
-                    &format!("bareFOC/examples/{}/barefoc.toml", first.config.board.name),
+                let _ = setup.cfg_editor.load_file(&path.to_string_lossy());
+            } else if let Some(raw) = &first.raw_cfg {
+                setup.cfg_editor.load_raw(
+                    &format!("bareFOC/examples/{}/barefoc.cfg", first.config.board.name),
                     raw.clone(),
                 );
             }
-            setup.sync_from_toml();
+            setup.sync_from_cfg();
         }
 
         // If no local bareFOC/examples/ found (e.g. WASM or standalone binary), fetch from GitHub.
@@ -165,10 +165,10 @@ impl App for BareconfigApp {
                     if self.setup.selected_bsp_name.is_empty() {
                         if let Some(first) = self.discovered_boards.first() {
                             self.setup.selected_bsp_name = first.config.board.name.clone();
-                            if let Some(raw) = &first.raw_toml {
-                                self.setup.toml_editor.load_raw(
+                            if let Some(raw) = &first.raw_cfg {
+                                self.setup.cfg_editor.load_raw(
                                     &format!(
-                                        "bareFOC/examples/{}/barefoc.toml",
+                                        "bareFOC/examples/{}/barefoc.cfg",
                                         first.config.board.name
                                     ),
                                     raw.clone(),
@@ -481,19 +481,19 @@ impl App for BareconfigApp {
                                 self.github_fetch_rx = Some(rx);
                                 self.github_syncing = true;
                             }
-                            HomeAction::OpenBoardToml { toml_path, raw_toml, board_name } => {
-                                if let Some(path) = toml_path {
-                                    if self.setup.toml_editor.load_file(&path).is_err() {
-                                        if let Some(raw) = raw_toml {
-                                            self.setup.toml_editor.load_raw(&path, raw);
+                            HomeAction::OpenBoardCfg { cfg_path, raw_cfg, board_name } => {
+                                if let Some(path) = cfg_path {
+                                    if self.setup.cfg_editor.load_file(&path).is_err() {
+                                        if let Some(raw) = raw_cfg {
+                                            self.setup.cfg_editor.load_raw(&path, raw);
                                         }
                                     }
-                                } else if let Some(raw) = raw_toml {
-                                    let display = format!("bareFOC/examples/{board_name}/barefoc.toml");
-                                    self.setup.toml_editor.load_raw(&display, raw);
+                                } else if let Some(raw) = raw_cfg {
+                                    let display = format!("bareFOC/examples/{board_name}/barefoc.cfg");
+                                    self.setup.cfg_editor.load_raw(&display, raw);
                                 }
-                                self.setup.sync_from_toml();
-                                self.setup.active_page = SetupPage::TomlConfig;
+                                self.setup.sync_from_cfg();
+                                self.setup.active_page = SetupPage::CfgConfig;
                                 self.mode = AppMode::Setup;
                             }
                             HomeAction::Connect { transport, port, baud } => {
@@ -529,14 +529,14 @@ impl App for BareconfigApp {
                                     if let Some(entry) = self.discovered_boards.iter().find(|b| b.config.board.name == id || b.config.board.name.contains(&id)) {
                                         self.setup.selected_bsp_name = entry.config.board.name.clone();
                                         if let Some(path) = &entry.path {
-                                            let _ = self.setup.toml_editor.load_file(&path.to_string_lossy());
-                                        } else if let Some(raw) = &entry.raw_toml {
-                                            self.setup.toml_editor.load_raw(
-                                                &format!("bareFOC/examples/{}/barefoc.toml", entry.config.board.name),
+                                            let _ = self.setup.cfg_editor.load_file(&path.to_string_lossy());
+                                        } else if let Some(raw) = &entry.raw_cfg {
+                                            self.setup.cfg_editor.load_raw(
+                                                &format!("bareFOC/examples/{}/barefoc.cfg", entry.config.board.name),
                                                 raw.clone(),
                                             );
                                         }
-                                        self.setup.sync_from_toml();
+                                        self.setup.sync_from_cfg();
                                     }
                                 }
                                 self.mode = AppMode::Setup;
@@ -548,17 +548,17 @@ impl App for BareconfigApp {
                                     self.mode = AppMode::Setup;
                                 }
                             }
-                            HomeAction::OpenBarefocProject { toml_path } | HomeAction::OpenBarebootTarget { toml_path } => {
-                                let _ = self.setup.toml_editor.load_file(&toml_path);
-                                self.setup.sync_from_toml();
-                                self.setup.active_page = SetupPage::TomlConfig;
+                            HomeAction::OpenBarefocProject { cfg_path } | HomeAction::OpenBarebootTarget { cfg_path } => {
+                                let _ = self.setup.cfg_editor.load_file(&cfg_path);
+                                self.setup.sync_from_cfg();
+                                self.setup.active_page = SetupPage::CfgConfig;
                                 self.mode = AppMode::Setup;
                             }
-                            HomeAction::NewProject { is_bareboot, name, chip: _, starter_toml } => {
-                                let filename = if is_bareboot { "bareboot.toml" } else { "barefoc.toml" };
-                                self.setup.toml_editor.load_raw(&format!("{name}/{filename}"), starter_toml);
-                                self.setup.sync_from_toml();
-                                self.setup.active_page = SetupPage::TomlConfig;
+                            HomeAction::NewProject { is_bareboot, name, chip: _, starter_cfg } => {
+                                let filename = if is_bareboot { "bareboot.cfg" } else { "barefoc.cfg" };
+                                self.setup.cfg_editor.load_raw(&format!("{name}/{filename}"), starter_cfg);
+                                self.setup.sync_from_cfg();
+                                self.setup.active_page = SetupPage::CfgConfig;
                                 self.mode = AppMode::Setup;
                             }
                             HomeAction::None => {}

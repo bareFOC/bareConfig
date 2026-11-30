@@ -1,20 +1,21 @@
-//! TOML Configuration Editor View.
+//! Klipper-style `.cfg` Configuration Editor View.
 //!
-//! Structured and raw text editor for `barefoc.toml` and `bareboot.toml` with
+//! Structured and raw text editor for `barefoc.cfg` and `bareboot.cfg` with
 //! on-disk Open / Load / Save / Save As, board-preset quick-load, and schema
-//! validation via `parse_barefoc_toml` / `parse_bareboot_toml`.
+//! validation via `parse_barefoc_cfg` / `parse_bareboot_cfg`.
 
 use std::path::Path;
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextFormat, Ui};
+use egui::text::LayoutJob;
 use crate::bsp::discovery::DiscoveredBoard;
-use crate::bsp::schema::{parse_bareboot_toml, parse_barefoc_toml};
+use crate::bsp::schema::{parse_bareboot_cfg, parse_barefoc_cfg};
 use crate::icons;
 use crate::theme::ThemeMode;
 
-pub const DEFAULT_MINIATA_SAMPLE: &str = include_str!("../../../bareFOC/examples/miniata/barefoc.toml");
+pub const DEFAULT_MINIATA_SAMPLE: &str = include_str!("../../../bareFOC/examples/miniata/barefoc.cfg");
 
 #[derive(Debug, Clone)]
-pub struct TomlEditorState {
+pub struct CfgEditorState {
     pub file_path: String,
     pub save_as_path: String,
     pub content: String,
@@ -25,11 +26,11 @@ pub struct TomlEditorState {
     pub dirty: bool,
 }
 
-impl Default for TomlEditorState {
+impl Default for CfgEditorState {
     fn default() -> Self {
         let mut state = Self {
-            file_path: "bareFOC/examples/miniata/barefoc.toml".to_string(),
-            save_as_path: "bareFOC/examples/miniata/barefoc.custom.toml".to_string(),
+            file_path: "bareFOC/examples/miniata/barefoc.cfg".to_string(),
+            save_as_path: "bareFOC/examples/miniata/barefoc.custom.cfg".to_string(),
             content: DEFAULT_MINIATA_SAMPLE.to_string(),
             is_bareboot: false,
             validation_status: String::new(),
@@ -42,8 +43,8 @@ impl Default for TomlEditorState {
     }
 }
 
-impl TomlEditorState {
-    /// Load a `barefoc.toml` or `bareboot.toml` file from disk and validate it.
+impl CfgEditorState {
+    /// Load a `barefoc.cfg` or `bareboot.cfg` file from disk and validate it.
     pub fn load_file(&mut self, path: &str) -> Result<(), String> {
         let data = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {path}: {e}"))?;
@@ -57,7 +58,7 @@ impl TomlEditorState {
         Ok(())
     }
 
-    /// Load a TOML buffer directly (e.g. from GitHub runtime fetch or WASM).
+    /// Load a `.cfg` buffer directly (e.g. from GitHub runtime fetch or WASM).
     pub fn load_raw(&mut self, display_path: &str, content: String) {
         self.file_path = display_path.to_string();
         self.save_as_path = display_path.to_string();
@@ -79,7 +80,7 @@ impl TomlEditorState {
             let filename = Path::new(&path)
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("barefoc.toml");
+                .unwrap_or("barefoc.cfg");
             crate::bsp::discovery::trigger_browser_download(filename, &self.content)?;
             self.dirty = false;
             self.validate();
@@ -112,17 +113,17 @@ impl TomlEditorState {
         self.save_file()
     }
 
-    /// Validate `self.content` using `parse_barefoc_toml` or `parse_bareboot_toml`.
+    /// Validate `self.content` using `parse_barefoc_cfg` or `parse_bareboot_cfg`.
     pub fn validate(&mut self) {
         let treat_as_bareboot = self.is_bareboot
             || self.file_path.contains("bareboot")
             || (self.content.contains("boot_window_ms") && !self.content.contains("[gate_driver]"));
 
         if treat_as_bareboot {
-            match parse_bareboot_toml(&self.content) {
+            match parse_bareboot_cfg(&self.content) {
                 Ok(cfg) => {
                     self.is_valid = true;
-                    self.validation_status = "Valid bareboot.toml schema".to_string();
+                    self.validation_status = "Valid bareboot.cfg schema".to_string();
                     self.inferred_summary = format!(
                         "MCU: {} ({}) | Clock: {} MHz | Flash: {} KB | RAM: {} KB",
                         cfg.board.mcu,
@@ -139,10 +140,10 @@ impl TomlEditorState {
                 }
             }
         } else {
-            match parse_barefoc_toml(&self.content) {
+            match parse_barefoc_cfg(&self.content) {
                 Ok(cfg) => {
                     self.is_valid = true;
-                    self.validation_status = format!("Valid barefoc.toml ({})", cfg.board.name);
+                    self.validation_status = format!("Valid barefoc.cfg ({})", cfg.board.name);
                     let timer_str = cfg
                         .primary_gate_driver()
                         .map(|(_, g)| format!("PWM: {} kHz ({})", g.pwm_frequency_hz / 1000, g.driver_type))
@@ -170,8 +171,8 @@ impl TomlEditorState {
     }
 }
 
-pub fn render_toml_editor(
-    state: &mut TomlEditorState,
+pub fn render_cfg_editor(
+    state: &mut CfgEditorState,
     ui: &mut Ui,
     theme: &ThemeMode,
     discovered_boards: &[DiscoveredBoard],
@@ -189,7 +190,7 @@ pub fn render_toml_editor(
             icons::render_icon(ui, "document-text", 20.0, accent_cyan);
             ui.add_space(6.0);
             ui.heading(
-                RichText::new("TOML Project Configuration Editor")
+                RichText::new("Config Editor")
                     .size(18.0)
                     .strong()
                     .color(text_main),
@@ -199,7 +200,7 @@ pub fn render_toml_editor(
             }
         });
         ui.label(
-            RichText::new("Open, edit, validate (with MCU/timer inference), and save barefoc.toml or bareboot.toml files.")
+            RichText::new("Open, edit, validate (with MCU/timer inference), and save Klipper-style barefoc.cfg or bareboot.cfg files.")
                 .size(12.0)
                 .color(text_muted),
         );
@@ -235,7 +236,7 @@ pub fn render_toml_editor(
                         state.validate();
                     }
 
-                    egui::ComboBox::from_id_salt("toml_preset_quickload")
+                    egui::ComboBox::from_id_salt("cfg_preset_quickload")
                         .selected_text("Quick-Load Board...")
                         .width(150.0)
                         .show_ui(ui, |ui| {
@@ -245,9 +246,9 @@ pub fn render_toml_editor(
                                     if let Some(path) = &entry.path {
                                         let p = path.to_string_lossy().to_string();
                                         let _ = state.load_file(&p);
-                                    } else if let Some(raw) = &entry.raw_toml {
+                                    } else if let Some(raw) = &entry.raw_cfg {
                                         state.load_raw(
-                                            &format!("bareFOC/examples/{}/barefoc.toml", entry.config.board.name),
+                                            &format!("bareFOC/examples/{}/barefoc.cfg", entry.config.board.name),
                                             raw.clone(),
                                         );
                                     } else {
@@ -272,7 +273,7 @@ pub fn render_toml_editor(
                         }
                     }
 
-                    ui.checkbox(&mut state.is_bareboot, "bareboot.toml mode");
+                    ui.checkbox(&mut state.is_bareboot, "bareboot.cfg mode");
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let status_col = if state.is_valid { success_color } else { error_color };
@@ -293,7 +294,7 @@ pub fn render_toml_editor(
 
         ui.add_space(8.0);
 
-        // Raw Text Editor
+        // Raw Text Editor with Klipper .cfg syntax highlighting
         let editor_h = (ui.available_height() - 16.0).max(200.0);
         Frame::new()
             .fill(theme.bg_base())
@@ -304,10 +305,15 @@ pub fn render_toml_editor(
                 egui::ScrollArea::vertical()
                     .max_height(editor_h)
                     .show(ui, |ui| {
+                        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let layout_job = highlight_cfg_layout(text.as_str(), theme, wrap_width);
+                            ui.fonts_mut(|f| f.layout_job(layout_job))
+                        };
                         let edit = egui::TextEdit::multiline(&mut state.content)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
-                            .desired_rows(22);
+                            .desired_rows(22)
+                            .layouter(&mut layouter);
                         if ui.add(edit).changed() {
                             state.dirty = true;
                             state.validate();
@@ -317,13 +323,252 @@ pub fn render_toml_editor(
     });
 }
 
+/// Builds a syntax-highlighted `LayoutJob` for Klipper `.cfg` using `ThemeMode` semantic tokens.
+pub fn highlight_cfg_layout(text: &str, theme: &ThemeMode, wrap_width: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+
+    let font = FontId::monospace(13.0);
+    let fmt_default = TextFormat::simple(font.clone(), theme.base_content());
+    let fmt_comment = TextFormat {
+        italics: true,
+        ..TextFormat::simple(font.clone(), theme.text_muted())
+    };
+    let fmt_section = TextFormat::simple(font.clone(), theme.primary());
+    let fmt_key = TextFormat::simple(font.clone(), theme.info());
+    let fmt_punct = TextFormat::simple(font.clone(), theme.text_muted());
+    let fmt_string = TextFormat::simple(font.clone(), theme.success());
+    let fmt_bool = TextFormat::simple(font.clone(), theme.accent());
+    let fmt_number = TextFormat::simple(font, theme.warning());
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        if indent_len > 0 {
+            job.append(&line[..indent_len], 0.0, fmt_default.clone());
+        }
+
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            job.append(trimmed, 0.0, fmt_comment.clone());
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            if let Some(comment_idx) = find_comment_start(trimmed) {
+                job.append(&trimmed[..comment_idx], 0.0, fmt_section.clone());
+                job.append(&trimmed[comment_idx..], 0.0, fmt_comment.clone());
+            } else {
+                job.append(trimmed, 0.0, fmt_section.clone());
+            }
+            continue;
+        }
+
+        if let Some(colon_idx) = find_unquoted_colon(trimmed) {
+            job.append(&trimmed[..colon_idx], 0.0, fmt_key.clone());
+            job.append(":", 0.0, fmt_punct.clone());
+            let rest = &trimmed[colon_idx + 1..];
+            highlight_cfg_value(
+                rest,
+                &mut job,
+                &fmt_default,
+                &fmt_comment,
+                &fmt_punct,
+                &fmt_string,
+                &fmt_bool,
+                &fmt_number,
+            );
+        } else if let Some(comment_idx) = find_comment_start(trimmed) {
+            highlight_cfg_value(
+                &trimmed[..comment_idx],
+                &mut job,
+                &fmt_default,
+                &fmt_comment,
+                &fmt_punct,
+                &fmt_string,
+                &fmt_bool,
+                &fmt_number,
+            );
+            job.append(&trimmed[comment_idx..], 0.0, fmt_comment.clone());
+        } else {
+            highlight_cfg_value(
+                trimmed,
+                &mut job,
+                &fmt_default,
+                &fmt_comment,
+                &fmt_punct,
+                &fmt_string,
+                &fmt_bool,
+                &fmt_number,
+            );
+        }
+    }
+
+    job
+}
+
+fn find_comment_start(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_ws = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                prev_ws = false;
+            }
+            '\'' => {
+                in_single = true;
+                prev_ws = false;
+            }
+            '#' | ';' if prev_ws => return Some(idx),
+            c if c.is_whitespace() => prev_ws = true,
+            _ => prev_ws = false,
+        }
+    }
+    None
+}
+
+fn find_unquoted_colon(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut prev_ws = true;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '#' | ';' if !in_double && !in_single && prev_ws => return None,
+            ':' if !in_double && !in_single => return Some(idx),
+            c if c.is_whitespace() => prev_ws = true,
+            _ => prev_ws = false,
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight_cfg_value(
+    s: &str,
+    job: &mut LayoutJob,
+    fmt_default: &TextFormat,
+    fmt_comment: &TextFormat,
+    fmt_punct: &TextFormat,
+    fmt_string: &TextFormat,
+    fmt_bool: &TextFormat,
+    fmt_number: &TextFormat,
+) {
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let prev_is_ws = i == 0 || s[..i].chars().next_back().is_some_and(|c| c.is_whitespace());
+        if (ch == '#' || ch == ';') && prev_is_ws {
+            job.append(&s[i..], 0.0, fmt_comment.clone());
+            break;
+        } else if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let start = i;
+            i += ch.len_utf8();
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = s[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if quote == '"' && !escaped && c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if !escaped && c == quote {
+                    break;
+                }
+                escaped = false;
+            }
+            job.append(&s[start..i], 0.0, fmt_string.clone());
+        } else if ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == ',' {
+            let end = i + ch.len_utf8();
+            job.append(&s[i..end], 0.0, fmt_punct.clone());
+            i = end;
+        } else if ch.is_whitespace() {
+            let start = i;
+            while i < bytes.len() {
+                let c = s[i..].chars().next().unwrap();
+                if !c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            job.append(&s[start..i], 0.0, fmt_default.clone());
+        } else {
+            let start = i;
+            while i < bytes.len() {
+                let c = s[i..].chars().next().unwrap();
+                if c.is_whitespace() || matches!(c, ',' | ']' | '}' | '"' | '\'') {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            let token = &s[start..i];
+            let fmt = if token.eq_ignore_ascii_case("true")
+                || token.eq_ignore_ascii_case("false")
+                || token.eq_ignore_ascii_case("yes")
+                || token.eq_ignore_ascii_case("no")
+            {
+                fmt_bool
+            } else if is_cfg_number(token) {
+                fmt_number
+            } else {
+                fmt_string
+            };
+            job.append(token, 0.0, fmt.clone());
+        }
+    }
+}
+
+fn is_cfg_number(tok: &str) -> bool {
+    let t = tok.trim_start_matches(['+', '-']);
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with("0x") || t.starts_with("0X") || t.starts_with("0b") || t.starts_with("0o") {
+        return t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_hexdigit() || c == '_');
+    }
+    t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | 'e' | 'E' | '+' | '-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn default_miniata_sample_validates_with_parse_barefoc_toml() {
-        let state = TomlEditorState::default();
+    fn default_miniata_sample_validates_with_parse_barefoc_cfg() {
+        let state = CfgEditorState::default();
         assert!(state.is_valid, "Default Miniata sample must validate: {}", state.validation_status);
         assert!(state.content.contains("PA12"));
         assert!(state.content.contains("PA15"));
@@ -334,20 +579,34 @@ mod tests {
 
     #[test]
     fn load_and_save_on_disk_roundtrip() {
-        let dir = std::env::temp_dir().join("bareconfig_toml_editor_test");
+        let dir = std::env::temp_dir().join("bareconfig_cfg_editor_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("barefoc.toml");
+        let file = dir.join("barefoc.cfg");
         std::fs::write(&file, DEFAULT_MINIATA_SAMPLE).unwrap();
 
-        let mut state = TomlEditorState::default();
+        let mut state = CfgEditorState::default();
         state.load_file(file.to_str().unwrap()).unwrap();
         assert!(state.is_valid);
         assert!(!state.dirty);
 
-        let save_as = dir.join("custom.toml");
+        let save_as = dir.join("custom.cfg");
         state.save_as(save_as.to_str().unwrap()).unwrap();
         assert!(save_as.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_syntax_highlighter_preserves_text_and_assigns_colors() {
+        let sample = "# comment\n[board]\nname: miniata\nbaud: 250000\nbootloader: true\n";
+        let theme = ThemeMode::ForestDark;
+        let job = highlight_cfg_layout(sample, &theme, 800.0);
+        assert_eq!(job.text, sample);
+        assert!(job.sections.iter().any(|s| s.format.color == theme.text_muted()));
+        assert!(job.sections.iter().any(|s| s.format.color == theme.primary()));
+        assert!(job.sections.iter().any(|s| s.format.color == theme.info()));
+        assert!(job.sections.iter().any(|s| s.format.color == theme.success()));
+        assert!(job.sections.iter().any(|s| s.format.color == theme.warning()));
+        assert!(job.sections.iter().any(|s| s.format.color == theme.accent()));
     }
 }

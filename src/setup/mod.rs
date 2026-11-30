@@ -1,21 +1,21 @@
-//! Unified 3-Tab Setup View with TOML-Driven ProjectKind Auto-Detection.
+//! Unified 3-Tab Setup View with `.cfg`-Driven ProjectKind Auto-Detection.
 //!
 //! Automatically detects `ProjectKind::Barefoc` vs `ProjectKind::Bareboot` from
-//! the active TOML and keeps all 3 tabs synchronized via a shared Active Target Header:
+//! the active Klipper-style `.cfg` and keeps all 3 tabs synchronized via a shared Active Target Header:
 //! 1. `OverviewBus`: Live pinout/validation + host bus settings + Apply & Connect
 //! 2. `Flash`: Unified BareFOC app & BareBoot/Katapult bootloader deployment
-//! 3. `TomlConfig`: On-disk / browser TOML editor
+//! 3. `CfgConfig`: On-disk / browser Config editor
 
 pub mod app_flasher;
 pub mod board_pins;
 pub mod bootloader_flasher;
+pub mod cfg_editor;
 pub mod host_comm;
-pub mod toml_editor;
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use crate::bsp::discovery::DiscoveredBoard;
 use crate::bsp::schema::{
-    parse_bareboot_toml, parse_barefoc_toml, BarebootTomlConfig, BarefocBoardConfig,
+    parse_bareboot_cfg, parse_barefoc_cfg, BarebootCfgConfig, BarefocBoardConfig,
 };
 use crate::engine::worker::{TransportConfig, WorkerCommand, WorkerHandles};
 use crate::icons;
@@ -23,8 +23,8 @@ use crate::theme::ThemeMode;
 
 pub use app_flasher::AppFlasherState;
 pub use bootloader_flasher::BootloaderFlasherState;
+pub use cfg_editor::CfgEditorState;
 pub use host_comm::HostCommSettings;
-pub use toml_editor::TomlEditorState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectKind {
@@ -33,15 +33,15 @@ pub enum ProjectKind {
     Bareboot,
 }
 
-/// Auto-detect whether a configuration is BareFOC (`barefoc.toml`) or BareBOOT (`bareboot.toml`).
+/// Auto-detect whether a configuration is BareFOC (`barefoc.cfg`) or BareBOOT (`bareboot.cfg`).
 pub fn detect_project_kind(file_path: &str, content: &str) -> ProjectKind {
-    if file_path.trim().ends_with("bareboot.toml") {
+    if file_path.trim().ends_with("bareboot.cfg") {
         return ProjectKind::Bareboot;
     }
-    if parse_barefoc_toml(content).is_ok() {
+    if parse_barefoc_cfg(content).is_ok() {
         return ProjectKind::Barefoc;
     }
-    if parse_bareboot_toml(content).is_ok()
+    if parse_bareboot_cfg(content).is_ok()
         || ((content.contains("[bareboot]") || content.contains("boot_window_ms"))
             && !content.contains("[gate_driver]")
             && !content.contains("[sensor"))
@@ -56,7 +56,7 @@ pub enum SetupPage {
     #[default]
     OverviewBus,
     Flash,
-    TomlConfig,
+    CfgConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,10 +66,10 @@ pub struct SetupState {
     pub host_comm: HostCommSettings,
     pub bootloader_flasher: BootloaderFlasherState,
     pub app_flasher: AppFlasherState,
-    pub toml_editor: TomlEditorState,
+    pub cfg_editor: CfgEditorState,
     pub selected_bsp_name: String,
     pub parsed_barefoc: Option<BarefocBoardConfig>,
-    pub parsed_bareboot: Option<BarebootTomlConfig>,
+    pub parsed_bareboot: Option<BarebootCfgConfig>,
     pub unified_flash_transport: usize, // 0 = probe-rs SWD, 1 = UART, 2 = I2C/I3C, 3 = CAN
     pub unified_preserve_nvm: bool,
 }
@@ -80,19 +80,19 @@ impl SetupState {
             unified_preserve_nvm: true,
             ..Self::default()
         };
-        s.sync_from_toml();
+        s.sync_from_cfg();
         s
     }
 
     /// Re-evaluates `ProjectKind` and synchronizes `host_comm`, `app_flasher`, and
-    /// `bootloader_flasher` from the active `toml_editor` buffer.
-    pub fn sync_from_toml(&mut self) {
-        self.project_kind = detect_project_kind(&self.toml_editor.file_path, &self.toml_editor.content);
-        self.toml_editor.is_bareboot = self.project_kind == ProjectKind::Bareboot;
+    /// `bootloader_flasher` from the active `cfg_editor` buffer.
+    pub fn sync_from_cfg(&mut self) {
+        self.project_kind = detect_project_kind(&self.cfg_editor.file_path, &self.cfg_editor.content);
+        self.cfg_editor.is_bareboot = self.project_kind == ProjectKind::Bareboot;
 
         match self.project_kind {
             ProjectKind::Barefoc => {
-                if let Ok(cfg) = parse_barefoc_toml(&self.toml_editor.content) {
+                if let Ok(cfg) = parse_barefoc_cfg(&self.cfg_editor.content) {
                     self.selected_bsp_name = cfg.board.name.clone();
                     self.app_flasher.selected_board_name = cfg.board.name.clone();
                     self.app_flasher.chip_name = cfg.board.mcu.clone();
@@ -162,7 +162,7 @@ impl SetupState {
                 }
             }
             ProjectKind::Bareboot => {
-                if let Ok(cfg) = parse_bareboot_toml(&self.toml_editor.content) {
+                if let Ok(cfg) = parse_bareboot_cfg(&self.cfg_editor.content) {
                     self.selected_bsp_name = cfg.board.mcu.clone();
                     self.bootloader_flasher.target_chip = cfg.board.mcu.clone();
                     self.app_flasher.chip_name = cfg.board.mcu.clone();
@@ -230,7 +230,7 @@ impl SetupState {
                     ui.label(RichText::new("Target:").size(12.5).color(text_muted));
                     egui::ComboBox::from_id_salt("setup_active_target_cb")
                         .selected_text(if self.selected_bsp_name.is_empty() {
-                            "Custom TOML".to_string()
+                            "Custom Config".to_string()
                         } else {
                             self.selected_bsp_name.clone()
                         })
@@ -240,14 +240,14 @@ impl SetupState {
                                 let name = &entry.config.board.name;
                                 if ui.selectable_label(self.selected_bsp_name == *name, format!("{name} ({})", entry.config.board.mcu)).clicked() {
                                     if let Some(path) = &entry.path {
-                                        let _ = self.toml_editor.load_file(&path.to_string_lossy());
-                                    } else if let Some(raw) = &entry.raw_toml {
-                                        self.toml_editor.load_raw(
-                                            &format!("bareFOC/examples/{name}/barefoc.toml"),
+                                        let _ = self.cfg_editor.load_file(&path.to_string_lossy());
+                                    } else if let Some(raw) = &entry.raw_cfg {
+                                        self.cfg_editor.load_raw(
+                                            &format!("bareFOC/examples/{name}/barefoc.cfg"),
                                             raw.clone(),
                                         );
                                     }
-                                    self.sync_from_toml();
+                                    self.sync_from_cfg();
                                 }
                             }
                         });
@@ -285,7 +285,7 @@ impl SetupState {
         let nav_items: &[(SetupPage, &str, &str)] = &[
             (SetupPage::OverviewBus, "Overview & Bus", "cpu"),
             (SetupPage::Flash, "Flash", "bolt"),
-            (SetupPage::TomlConfig, "TOML Editor", "document-text"),
+            (SetupPage::CfgConfig, "Config Editor", "document-text"),
         ];
 
         let is_compact = ui.available_width() < 900.0;
@@ -395,17 +395,17 @@ impl SetupState {
                     SetupPage::Flash => {
                         self.render_unified_flash(ui, discovered_boards, worker, theme);
                     }
-                    SetupPage::TomlConfig => {
-                        let prev_content = self.toml_editor.content.clone();
-                        let prev_path = self.toml_editor.file_path.clone();
-                        toml_editor::render_toml_editor(
-                            &mut self.toml_editor,
+                    SetupPage::CfgConfig => {
+                        let prev_content = self.cfg_editor.content.clone();
+                        let prev_path = self.cfg_editor.file_path.clone();
+                        cfg_editor::render_cfg_editor(
+                            &mut self.cfg_editor,
                             ui,
                             theme,
                             discovered_boards,
                         );
-                        if self.toml_editor.content != prev_content || self.toml_editor.file_path != prev_path {
-                            self.sync_from_toml();
+                        if self.cfg_editor.content != prev_content || self.cfg_editor.file_path != prev_path {
+                            self.sync_from_cfg();
                         }
                     }
                 }
@@ -435,9 +435,9 @@ impl SetupState {
                             ui.add_space(4.0);
                             if let Some(cfg) = &self.parsed_bareboot {
                                 ui.label(format!("MCU: {} ({}) | Clock: {} MHz", cfg.board.mcu, cfg.board.family, cfg.board.system_clock_hz / 1_000_000));
-                                ui.label(format!("Validation: {}", self.toml_editor.validation_status));
+                                ui.label(format!("Validation: {}", self.cfg_editor.validation_status));
                             } else {
-                                ui.label(RichText::new(&self.toml_editor.validation_status).color(theme.warning()));
+                                ui.label(RichText::new(&self.cfg_editor.validation_status).color(theme.warning()));
                             }
                         });
                 } else {
@@ -591,25 +591,25 @@ impl SetupState {
                                 let matched = discovered_boards
                                     .iter()
                                     .find(|b| b.config.board.name == self.selected_bsp_name);
-                                let toml_path = matched
+                                let cfg_path = matched
                                     .and_then(|b| b.path.as_ref())
                                     .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| format!("bareFOC/examples/{}/barefoc.toml", self.selected_bsp_name));
+                                    .unwrap_or_else(|| format!("bareFOC/examples/{}/barefoc.cfg", self.selected_bsp_name));
                                 #[cfg(target_arch = "wasm32")]
                                 {
                                     let content = matched
-                                        .and_then(|b| b.raw_toml.as_deref())
-                                        .unwrap_or(&self.toml_editor.content);
-                                    let _ = crate::bsp::discovery::trigger_browser_download("barefoc.toml", content);
-                                    self.app_flasher.logs.push("[export] Triggered browser download of barefoc.toml".to_string());
+                                        .and_then(|b| b.raw_cfg.as_deref())
+                                        .unwrap_or(&self.cfg_editor.content);
+                                    let _ = crate::bsp::discovery::trigger_browser_download("barefoc.cfg", content);
+                                    self.app_flasher.logs.push("[export] Triggered browser download of barefoc.cfg".to_string());
                                 }
                                 #[cfg(not(target_arch = "wasm32"))]
                                 {
-                                    self.app_flasher.logs.push(format!("[export] Exporting live settings to {toml_path}"));
-                                    worker.send(WorkerCommand::ExportLiveSettingsToToml {
+                                    self.app_flasher.logs.push(format!("[export] Exporting live settings to {cfg_path}"));
+                                    worker.send(WorkerCommand::ExportLiveSettingsToCfg {
                                         node_id: 1,
                                         bsp_name: self.selected_bsp_name.clone(),
-                                        toml_path,
+                                        cfg_path,
                                     });
                                 }
                             }
@@ -644,27 +644,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_detects_barefoc_and_bareboot_from_toml() {
-        let foc_toml = toml_editor::DEFAULT_MINIATA_SAMPLE;
-        assert_eq!(detect_project_kind("barefoc.toml", foc_toml), ProjectKind::Barefoc);
+    fn auto_detects_barefoc_and_bareboot_from_cfg() {
+        let foc_cfg = cfg_editor::DEFAULT_MINIATA_SAMPLE;
+        assert_eq!(detect_project_kind("barefoc.cfg", foc_cfg), ProjectKind::Barefoc);
 
-        let boot_toml = r#"
+        let boot_cfg = r#"
 [board]
-name = "miniata-boot"
-family = "stm32h5"
-mcu = "stm32h503kbu6"
-system_clock_hz = 250000000
+name: miniata-boot
+family: stm32h5
+mcu: stm32h503kbu6
+system_clock_hz: 250000000
 
 [bareboot]
-boot_window_ms = 250
-transport = "uart"
+boot_window_ms: 250
+transport: uart
 "#;
-        assert_eq!(detect_project_kind("bareboot.toml", boot_toml), ProjectKind::Bareboot);
-        assert_eq!(detect_project_kind("untitled.toml", boot_toml), ProjectKind::Bareboot);
+        assert_eq!(detect_project_kind("bareboot.cfg", boot_cfg), ProjectKind::Bareboot);
+        assert_eq!(detect_project_kind("untitled.cfg", boot_cfg), ProjectKind::Bareboot);
     }
 
     #[test]
-    fn sync_from_toml_populates_flasher_and_host_comm() {
+    fn sync_from_cfg_populates_flasher_and_host_comm() {
         let mut setup = SetupState::new_synced();
         assert_eq!(setup.project_kind, ProjectKind::Barefoc);
         assert_eq!(setup.selected_bsp_name, "miniata-stm32h5");
@@ -672,22 +672,22 @@ transport = "uart"
         assert_eq!(setup.host_comm.uart_baud, 250000);
         assert_eq!(setup.bootloader_flasher.bootloader_bin, "katapult_uart.bin");
 
-        setup.toml_editor.load_raw(
-            "custom/bareboot.toml",
+        setup.cfg_editor.load_raw(
+            "custom/bareboot.cfg",
             r#"
 [board]
-name = "custom-boot"
-family = "stm32g4"
-mcu = "stm32g431cb"
-system_clock_hz = 170000000
+name: custom-boot
+family: stm32g4
+mcu: stm32g431cb
+system_clock_hz: 170000000
 
 [bareboot]
-boot_window_ms = 300
-transport = "can"
+boot_window_ms: 300
+transport: can
 "#
             .to_string(),
         );
-        setup.sync_from_toml();
+        setup.sync_from_cfg();
         assert_eq!(setup.project_kind, ProjectKind::Bareboot);
         assert_eq!(setup.bootloader_flasher.target_chip, "stm32g431cb");
     }

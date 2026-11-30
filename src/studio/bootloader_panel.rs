@@ -1,15 +1,15 @@
-//! Standalone BareBoot Configurator panel reading and editing bareboot.toml.
+//! Standalone BareBoot Configurator panel reading and editing bareboot.cfg.
 
 use std::collections::BTreeMap;
 use egui::{Color32, RichText, Ui};
 use crate::bsp::schema::{
-    parse_bareboot_toml, serialize_bareboot_toml, BarebootTomlConfig, BoardInfo, BootloaderConfig,
+    parse_bareboot_cfg, serialize_bareboot_cfg, BarebootCfgConfig, BoardInfo, BootloaderConfig,
     CommunicationPortConfig, RawMemoryLayout,
 };
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
 
 pub struct BootloaderPanelState {
-    pub config: BarebootTomlConfig,
+    pub config: BarebootCfgConfig,
     pub config_path: String,
     pub status_message: String,
 }
@@ -17,7 +17,7 @@ pub struct BootloaderPanelState {
 impl Default for BootloaderPanelState {
     fn default() -> Self {
         Self {
-            config: BarebootTomlConfig {
+            config: BarebootCfgConfig {
                 board: BoardInfo {
                     name: "custom-stm32h503".to_string(),
                     description: String::new(),
@@ -50,7 +50,7 @@ impl Default for BootloaderPanelState {
                 )]),
                 bootloader: BootloaderConfig::default(),
             },
-            config_path: "bareboot.toml".to_string(),
+            config_path: "bareboot.cfg".to_string(),
             status_message: "Ready to configure custom target.".to_string(),
         }
     }
@@ -71,11 +71,11 @@ pub fn render_bootloader_panel(
             ui.text_edit_singleline(&mut state.config_path);
             if ui.button("Load").clicked() {
                 if let Ok(text) = std::fs::read_to_string(&state.config_path) {
-                    if let Ok(loaded) = parse_bareboot_toml(&text) {
+                    if let Ok(loaded) = parse_bareboot_cfg(&text) {
                         state.config = loaded;
                         state.status_message = format!("Loaded {}", state.config_path);
                     } else {
-                        state.status_message = "Failed to parse bareboot.toml".to_string();
+                        state.status_message = "Failed to parse bareboot.cfg".to_string();
                     }
                 } else {
                     state.status_message = format!("File not found: {}", state.config_path);
@@ -186,8 +186,8 @@ pub fn render_bootloader_panel(
     ui.add_space(10.0);
 
     ui.horizontal(|ui| {
-        if ui.button(RichText::new("Save bareboot.toml").strong()).clicked() {
-            if let Ok(serialized) = serialize_bareboot_toml(&state.config) {
+        if ui.button(RichText::new("Save bareboot.cfg").strong()).clicked() {
+            if let Ok(serialized) = serialize_bareboot_cfg(&state.config) {
                 if std::fs::write(&state.config_path, serialized).is_ok() {
                     state.status_message = format!("Saved {}", state.config_path);
                 } else {
