@@ -19,6 +19,7 @@ dirs = "6"
 bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
 bareboot-client = { path = "../bareBoot/host/bareboot-client" }
 bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
+barefoc-bsp = { path = "../barefoc-bsp" }
 barefoc-master = { path = "../barefoc-master" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
