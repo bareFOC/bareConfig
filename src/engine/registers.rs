@@ -5,12 +5,16 @@
 
 pub use barefoc_registers::bus::*;
 pub use barefoc_registers::{
-    error_flags, CommandBlock, OperatingMode, SensorStatus, TopologyPreset, BROADCAST_ID,
-    CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS,
-    CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING, CAP_TEMPERATURE, CAP_WATCHDOG, CMD_SAVE_CONFIG,
-    COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
-    ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED,
-    INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS,
+    decode_scan_freq_hz, decode_slot_supported_mask, encode_scan_freq_hz,
+    encode_slot_supported_mask, error_flags, reg_scan_sensor, reg_sensor_bus_addr,
+    reg_sensor_supported_mask, reg_sensor_type, CommandBlock, OperatingMode, SensorStatus,
+    SensorTransport, SensorType, BROADCAST_ID, CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE,
+    CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS, CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING,
+    CAP_TEMPERATURE, CAP_WATCHDOG, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS, COMMAND_BLOCK_LEN,
+    CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG, ERR_EXT_MAGNET_FAULT,
+    ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED, INST_ACTION, INST_PING,
+    INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS, SCAN_SENSOR_RECORD_SIZE,
+    SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT,
 };
 
 /// Returns `(register_name, description)` for any byte address in the canonical
@@ -20,11 +24,16 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         0x00..=0x01 => ("REG_MODEL_NUMBER", "u16 read-only model ID"),
         0x02 => ("REG_FIRMWARE_VERSION", "u8 firmware version"),
         0x03 => ("REG_PROTOCOL_VERSION", "u8 protocol version"),
-        0x04..=0x0F => ("REG_HARDWARE_UID", "12B silicon UID"),
+        0x04..=0x0A => ("REG_HARDWARE_UID", "silicon UID / node ID"),
+        0x0B => ("REG_CMD_REBOOT_BOOTLOADER", "u8 warm reset to BareBoot"),
+        0x0C => ("REG_CMD_RUN_CALIBRATION", "u8 trigger guided calibration"),
+        0x0D => ("REG_CMD_SCAN_SENSORS", "u8 trigger on-demand sensor bus scan"),
+        0x0E..=0x0F => ("RESERVED", "Reserved"),
         0x10 => ("REG_BOARD_NODE_ID", "u8 bus node address"),
         0x11..=0x1F => ("REG_BOARD_NAME", "ASCII board identifier"),
         0x24 => ("REG_CALIBRATION_VOLTAGE", "f32/u8 calibration voltage"),
         0x25 => ("REG_CALIBRATION_VALID", "u8 calibration valid flag"),
+        0x44..=0x47 => ("REG_SENSORx_BUS_ADDR", "u8 per-slot I2C addr or SPI CS index"),
         0x54..=0x57 => ("REG_SENSOR_BUS_FREQ_HZ", "u32 sensor SPI/I2C bus frequency (Hz)"),
         0x58 => ("REG_SENSOR_RANGE", "u8 sensor full-scale range"),
         0x59 => ("REG_SENSOR_AVERAGING", "u8 sensor oversampling/averaging"),
@@ -42,7 +51,7 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         0x7C..=0x7F => ("REG_MOTOR0_CURRENT_OFFSET_A", "f32 ADC phase A zero offset"),
         0x80..=0xDF => ("REG_MOTOR_BANK_1_3", "Motor banks 1..3 configuration"),
         0xE1 => ("REG_SECONDARY_ID", "u8 secondary bus alias ID"),
-        0xE2 => ("REG_TOPOLOGY_PRESET", "u8 kinematics topology preset"),
+        0xE2 => ("RESERVED", "Reserved (TopologyPreset register removed)"),
         0xE3 => ("REG_COUPLING_MASK", "u8 differential coupling bitmask"),
         0xE4..=0xE7 => ("REG_HOMING_OFFSET", "f32 joint homing offset (rad)"),
         0xE8..=0xEB => ("REG_CURRENT_LIMIT", "f32 max current limit (A)"),
@@ -117,8 +126,11 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         0x1E0..=0x1E7 => ("REG_TOTAL_REVOLUTIONS", "f64 lifetime shaft revolutions"),
         0x1E8..=0x1F7 => ("REG_FAULT_HISTORY", "16B fault history FIFO"),
         0x1F8..=0x1FB => ("REG_HARDWARE_CAPABILITIES", "u32 equipped peripheral capability mask"),
-        REG_SENSOR_MAP..=0x23B => ("REG_SENSOR_MAP", "4B runtime sensor-to-motor slot map"),
-        REG_SUPPORTED_SENSORS..=0x23D => ("REG_SUPPORTED_SENSORS", "u16 compiled AnySensor capability bitmask"),
+        REG_SENSOR0_SUPPORTED_MASK..=0x231 => ("REG_SENSOR0_SUPPORTED_MASK", "u16 slot 0 capability bitmask + lock bit"),
+        REG_SENSOR1_SUPPORTED_MASK..=0x235 => ("REG_SENSOR1_SUPPORTED_MASK", "u16 slot 1 capability bitmask + lock bit"),
+        REG_SENSOR2_SUPPORTED_MASK..=0x239 => ("REG_SENSOR2_SUPPORTED_MASK", "u16 slot 2 capability bitmask + lock bit"),
+        REG_SENSOR3_SUPPORTED_MASK..=0x23D => ("REG_SENSOR3_SUPPORTED_MASK", "u16 slot 3 capability bitmask + lock bit"),
+        REG_SENSOR_MAP..=0x24B => ("REG_SENSOR_MAP", "4B runtime sensor-to-motor slot map"),
         _ => ("RESERVED", "Unmapped / reserved byte"),
     }
 }
@@ -128,12 +140,13 @@ pub fn is_known_register(addr: u16) -> bool {
     matches!(
         addr,
         0x00 | 0x02 | 0x03 | 0x04 | 0x10 | 0x54 | 0x58 | 0x59 | 0x5A | 0x5C | 0x60 | 0x62
-            | 0x66 | 0x6A | 0x6E | 0x72 | 0x73 | 0x74 | 0xE2 | 0xE8 | 0xEC | 0xF0 | 0xF4 | 0xF8
+            | 0x66 | 0x6A | 0x6E | 0x72 | 0x73 | 0x74 | 0xE8 | 0xEC | 0xF0 | 0xF4 | 0xF8
             | 0xFC | 0x100 | 0x10C | 0x110 | 0x114 | 0x118 | 0x11C | 0x120 | 0x122 | 0x123
             | 0x124 | 0x128 | 0x12C | 0x12D | 0x130 | 0x134 | 0x138 | 0x13C | 0x140 | 0x142
             | 0x144 | 0x148 | 0x14C | 0x150 | 0x154 | 0x16A | 0x16E | 0x172 | 0x176 | 0x180
             | 0x184 | 0x188 | 0x18C | 0x190 | 0x194 | 0x198 | 0x19C | 0x1B0 | 0x1B4 | 0x1B8
-            | 0x1BC | 0x1BE | 0x1C0 | 0x1D0 | 0x1D4 | 0x1F8 | 0x238 | 0x23C
+            | 0x1BC | 0x1BE | 0x1C0 | 0x1D0 | 0x1D4 | 0x1F8 | 0x230 | 0x234 | 0x238 | 0x23C
+            | 0x248
     )
 }
 
@@ -164,7 +177,10 @@ mod tests {
         assert_eq!(REG_FOC_ID_MEASURED, 0x190);
         assert_eq!(REG_PRESENT_TORQUE, 0x19C);
         assert_eq!(REG_HARDWARE_CAPABILITIES, 0x1F8);
-        assert_eq!(REG_SENSOR_MAP, 0x238);
-        assert_eq!(REG_SUPPORTED_SENSORS, 0x23C);
+        assert_eq!(REG_SENSOR0_SUPPORTED_MASK, 0x230);
+        assert_eq!(REG_SENSOR1_SUPPORTED_MASK, 0x234);
+        assert_eq!(REG_SENSOR2_SUPPORTED_MASK, 0x238);
+        assert_eq!(REG_SENSOR3_SUPPORTED_MASK, 0x23C);
+        assert_eq!(REG_SENSOR_MAP, 0x248);
     }
 }

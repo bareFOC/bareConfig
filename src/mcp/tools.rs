@@ -26,6 +26,7 @@ struct McpSession {
     transport_cfg: TransportConfig,
     client: Option<ControlTableClient<HardwareTransport>>,
     sim_table: [u8; registers::CONTROL_TABLE_SIZE],
+    sim_sensor_masks: [u16; 4],
 }
 
 impl Default for McpSession {
@@ -57,6 +58,7 @@ impl Default for McpSession {
             transport_cfg: TransportConfig::Simulated { node_id: 1 },
             client: None,
             sim_table,
+            sim_sensor_masks: [0x7FFF; 4],
         }
     }
 }
@@ -255,6 +257,61 @@ pub fn list_tools() -> Vec<McpTool> {
                     "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
                     "voltage_align": { "type": "number", "description": "Voltage applied for alignment (default: 3.0V)" },
                     "persist": { "type": "boolean", "description": "Save measured zero angle and pole pairs to Sector 15 NVM (default: true)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_backup_ini".to_string(),
+            description: "Read all runtime ControlTable registers from a connected board and serialize them into a {board_name}-{profile_name}.cfg INI file.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "board_name": { "type": "string", "description": "Fallback board name if REG_BOARD_NAME is empty (default: 'miniata')" },
+                    "profile_name": { "type": "string", "description": "Profile suffix for {board_name}-{profile_name}.cfg (default: 'default')" },
+                    "ini_path": { "type": "string", "description": "Optional explicit destination path for the INI file" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_restore_ini".to_string(),
+            description: "Restore a runtime INI profile onto a connected board after verifying [identity] board_name/model_number compatibility, optionally committing to Flash via CMD_SAVE_CONFIG.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "ini_path": { "type": "string", "description": "Path to the runtime INI file to restore" },
+                    "fallback_board_name": { "type": "string", "description": "Fallback target board name if REG_BOARD_NAME is empty" },
+                    "save_to_flash": { "type": "boolean", "description": "Commit restored EEPROM settings to Flash via CMD_SAVE_CONFIG (default: true)" }
+                },
+                "required": ["ini_path"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_scan_sensors".to_string(),
+            description: "Trigger an on-demand sensor bus scan (CMD_SCAN_SENSORS) on the connected node and return discovered sensors without auto-assigning motor slots.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_assign_sensor".to_string(),
+            description: "Manually assign a discovered sensor (type + address/CS) to a motor slot (0..3), updating ControlTable, Flash, and {board_name}-{profile_name}.cfg.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["motor_slot", "sensor_type", "bus_addr_or_cs"],
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "motor_slot": { "type": "integer", "description": "Target motor slot (0..3)" },
+                    "sensor_type": { "type": "string", "description": "Sensor driver name (tmag5273, as5600, mt6701, as5048a, as5047p, generic_ssi, none)" },
+                    "bus_addr_or_cs": { "type": "integer", "description": "7-bit I2C address or SPI CS index" },
+                    "board_name": { "type": "string", "description": "Board name for INI profile (default: miniata-stm32h5)" },
+                    "profile_name": { "type": "string", "description": "Profile name for INI file (default: default)" },
+                    "ini_path": { "type": "string", "description": "Optional explicit INI file path" },
+                    "save_to_flash": { "type": "boolean", "description": "Commit to Flash via CMD_SAVE_CONFIG (default: true)" }
                 }
             }),
         },
@@ -476,7 +533,7 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                 return ToolCallResult::error("Specify either 'path' or 'raw_content'");
             };
 
-            if content.contains("[bareboot]") || (content.contains("boot_window_ms") && !content.contains("[gate_driver]")) {
+            if content.contains("[bareboot]") || (content.contains("boot_window_ms") && !content.contains("[motor_driver]")) {
                 match parse_bareboot_cfg(&content) {
                     Ok(cfg) => {
                         let resp = json!({
@@ -499,7 +556,8 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                             "valid": true,
                             "board_name": cfg.board.name,
                             "mcu": cfg.board.mcu,
-                            "driver_type": cfg.primary_gate_driver().map(|(_, g)| g.driver_type.as_str()).unwrap_or("generic"),
+                            "driver_type": cfg.motor_driver.values().next().map(|g| g.driver_type.as_str()).unwrap_or("generic"),
+                            "n_motors": cfg.total_motor_channels(),
                             "pole_pairs": cfg.defaults.pole_pairs,
                             "max_voltage_v": cfg.safety.max_voltage_v,
                             "inferred_memory": json!({
@@ -508,7 +566,7 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                                 "app_origin": format!("0x{:08X}", cfg.memory.app_origin)
                             }),
                             "inferred_timers": json!({
-                                "pwm_frequency_hz": cfg.primary_gate_driver().map(|(_, g)| g.pwm_frequency_hz)
+                                "pwm_frequency_hz": cfg.motor_driver.values().next().map(|g| g.pwm_frequency_hz)
                             })
                         });
                         ToolCallResult::text(resp.to_string())
@@ -695,6 +753,178 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
             ToolCallResult::text(resp.to_string())
         }
 
+        "bareconfig_backup_ini" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let board_name = arguments
+                .get("board_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("miniata");
+            let profile_name = arguments
+                .get("profile_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let ini_path = arguments.get("ini_path").and_then(|v| v.as_str());
+
+            let mut session = shared_session().lock().unwrap();
+            let McpSession {
+                ref mut client,
+                ref sim_table,
+                ..
+            } = *session;
+            match crate::engine::worker::read_runtime_profile_to_ini(
+                client,
+                sim_table,
+                node_id,
+                board_name,
+                profile_name,
+                ini_path,
+            ) {
+                Ok((path, profile)) => ToolCallResult::text(
+                    json!({
+                        "status": "OK",
+                        "ini_path": path,
+                        "board_name": profile.identity.board_name,
+                        "model_number": format!("0x{:04X}", profile.identity.model_number),
+                        "node_id": profile.identity.node_id,
+                        "sensor0_type": profile.sensors[0].sensor_type,
+                        "sensor0_addr_or_cs": profile.sensors[0].addr_or_cs,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolCallResult::error(e),
+            }
+        }
+
+        "bareconfig_restore_ini" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let Some(ini_path) = arguments.get("ini_path").and_then(|v| v.as_str()) else {
+                return ToolCallResult::error("Missing 'ini_path' argument".to_string());
+            };
+            let fallback_board = arguments
+                .get("fallback_board_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let save_to_flash = arguments
+                .get("save_to_flash")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let mut session = shared_session().lock().unwrap();
+            let McpSession {
+                ref mut client,
+                ref mut sim_table,
+                ref sim_sensor_masks,
+                ..
+            } = *session;
+            match crate::engine::worker::apply_runtime_profile_from_ini(
+                client,
+                sim_table,
+                sim_sensor_masks,
+                node_id,
+                ini_path,
+                fallback_board,
+                save_to_flash,
+            ) {
+                Ok(profile) => ToolCallResult::text(
+                    json!({
+                        "status": "OK",
+                        "ini_path": ini_path,
+                        "board_name": profile.identity.board_name,
+                        "model_number": format!("0x{:04X}", profile.identity.model_number),
+                        "saved_to_flash": save_to_flash,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolCallResult::error(e),
+            }
+        }
+
+        "bareconfig_scan_sensors" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let mut session = shared_session().lock().unwrap();
+            let McpSession {
+                ref mut client,
+                ref mut sim_table,
+                ..
+            } = *session;
+            match crate::engine::worker::scan_sensors(client, sim_table, node_id) {
+                Ok(sensors) => ToolCallResult::text(
+                    json!({
+                        "status": "OK",
+                        "node_id": node_id,
+                        "auto_assigned": false,
+                        "sensors": sensors,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolCallResult::error(e),
+            }
+        }
+
+        "bareconfig_assign_sensor" => {
+            let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let Some(motor_slot) = arguments.get("motor_slot").and_then(|v| v.as_u64()) else {
+                return ToolCallResult::error("Missing 'motor_slot' argument".to_string());
+            };
+            let Some(sensor_name) = arguments.get("sensor_type").and_then(|v| v.as_str()) else {
+                return ToolCallResult::error("Missing 'sensor_type' argument".to_string());
+            };
+            let Some(ty) = registers::SensorType::from_str_name(sensor_name) else {
+                return ToolCallResult::error(format!("Unknown sensor_type '{sensor_name}'"));
+            };
+            let Some(bus_addr_or_cs) = arguments.get("bus_addr_or_cs").and_then(|v| v.as_u64()) else {
+                return ToolCallResult::error("Missing 'bus_addr_or_cs' argument".to_string());
+            };
+            let board_name = arguments
+                .get("board_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("miniata-stm32h5");
+            let profile_name = arguments
+                .get("profile_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let ini_path = arguments.get("ini_path").and_then(|v| v.as_str());
+            let save_to_flash = arguments
+                .get("save_to_flash")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let mut session = shared_session().lock().unwrap();
+            let McpSession {
+                ref mut client,
+                ref mut sim_table,
+                ref sim_sensor_masks,
+                ..
+            } = *session;
+            match crate::engine::worker::assign_sensor_to_motor(
+                client,
+                sim_table,
+                sim_sensor_masks,
+                node_id,
+                motor_slot as usize,
+                ty as u8,
+                bus_addr_or_cs as u8,
+                board_name,
+                profile_name,
+                ini_path,
+                save_to_flash,
+            ) {
+                Ok((path, ty_name)) => ToolCallResult::text(
+                    json!({
+                        "status": "OK",
+                        "node_id": node_id,
+                        "motor_slot": motor_slot,
+                        "sensor_type": ty_name,
+                        "bus_addr_or_cs": bus_addr_or_cs,
+                        "ini_path": path,
+                        "saved_to_flash": save_to_flash,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolCallResult::error(e),
+            }
+        }
+
         unknown => ToolCallResult::error(format!("Unknown tool: {unknown}")),
     }
 }
@@ -707,7 +937,7 @@ mod tests {
     #[test]
     fn test_list_tools() {
         let tools = list_tools();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 15);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"bareconfig_telemetry"));
         assert!(names.contains(&"bareconfig_tune"));
@@ -720,6 +950,81 @@ mod tests {
         assert!(names.contains(&"bareconfig_scan_bus"));
         assert!(names.contains(&"bareconfig_step_benchmark"));
         assert!(names.contains(&"bareconfig_calibrate_alignment"));
+        assert!(names.contains(&"bareconfig_backup_ini"));
+        assert!(names.contains(&"bareconfig_restore_ini"));
+        assert!(names.contains(&"bareconfig_scan_sensors"));
+        assert!(names.contains(&"bareconfig_assign_sensor"));
+    }
+
+    #[test]
+    fn test_execute_scan_sensors_and_assign() {
+        let _ = execute_tool("bareconfig_connect", &json!({ "bridge": "simulated", "node_id": 1 }));
+        let scan_res = execute_tool("bareconfig_scan_sensors", &json!({ "node_id": 1 }));
+        assert!(scan_res.is_error != Some(true));
+        let ToolContent::Text { text } = &scan_res.content[0];
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["auto_assigned"], false);
+        assert!(parsed["sensors"].as_array().unwrap().len() >= 2);
+
+        let tmp = std::env::temp_dir().join("mcp_scan_assign_test.cfg");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let assign_res = execute_tool(
+            "bareconfig_assign_sensor",
+            &json!({
+                "node_id": 1,
+                "motor_slot": 1,
+                "sensor_type": "as5600",
+                "bus_addr_or_cs": 0x36,
+                "board_name": "miniata-stm32h5",
+                "profile_name": "test",
+                "ini_path": tmp_str,
+                "save_to_flash": true
+            }),
+        );
+        assert!(assign_res.is_error != Some(true));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_execute_backup_and_restore_ini() {
+        let _ = execute_tool("bareconfig_connect", &json!({ "bridge": "simulated", "node_id": 1 }));
+        let tmp = std::env::temp_dir().join("mcp_miniata_test.cfg");
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        let backup_res = execute_tool(
+            "bareconfig_backup_ini",
+            &json!({
+                "node_id": 1,
+                "board_name": "miniata-stm32h5",
+                "profile_name": "test",
+                "ini_path": tmp_str,
+            }),
+        );
+        assert!(backup_res.is_error.is_none());
+
+        let restore_ok = execute_tool(
+            "bareconfig_restore_ini",
+            &json!({
+                "node_id": 1,
+                "ini_path": tmp_str,
+                "fallback_board_name": "miniata-stm32h5",
+                "save_to_flash": true,
+            }),
+        );
+        assert!(restore_ok.is_error.is_none());
+
+        // Mismatched board name must be rejected.
+        let restore_err = execute_tool(
+            "bareconfig_restore_ini",
+            &json!({
+                "node_id": 1,
+                "ini_path": tmp_str,
+                "fallback_board_name": "microspora-stm32g4",
+                "save_to_flash": true,
+            }),
+        );
+        assert_eq!(restore_err.is_error, Some(true));
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

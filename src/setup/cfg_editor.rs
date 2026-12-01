@@ -20,6 +20,8 @@ pub struct CfgEditorState {
     pub save_as_path: String,
     pub content: String,
     pub is_bareboot: bool,
+    pub is_runtime_profile: bool,
+    pub runtime_saved: bool,
     pub validation_status: String,
     pub inferred_summary: String,
     pub is_valid: bool,
@@ -33,6 +35,8 @@ impl Default for CfgEditorState {
             save_as_path: "bareFOC/examples/miniata/barefoc.custom.cfg".to_string(),
             content: DEFAULT_MINIATA_SAMPLE.to_string(),
             is_bareboot: false,
+            is_runtime_profile: false,
+            runtime_saved: false,
             validation_status: String::new(),
             inferred_summary: String::new(),
             is_valid: true,
@@ -52,7 +56,7 @@ impl CfgEditorState {
         self.save_as_path = path.to_string();
         self.content = data;
         self.is_bareboot = path.contains("bareboot")
-            || (!self.content.contains("[gate_driver]") && self.content.contains("boot_window_ms"));
+            || (!self.content.contains("[motor_driver]") && self.content.contains("boot_window_ms"));
         self.dirty = false;
         self.validate();
         Ok(())
@@ -64,7 +68,7 @@ impl CfgEditorState {
         self.save_as_path = display_path.to_string();
         self.content = content;
         self.is_bareboot = display_path.contains("bareboot")
-            || (!self.content.contains("[gate_driver]") && self.content.contains("boot_window_ms"));
+            || (!self.content.contains("[motor_driver]") && self.content.contains("boot_window_ms"));
         self.dirty = false;
         self.validate();
     }
@@ -98,6 +102,9 @@ impl CfgEditorState {
                 .map_err(|e| format!("Save failed ({path}): {e}"))?;
             self.dirty = false;
             self.validate();
+            if self.is_runtime_profile && self.is_valid {
+                self.runtime_saved = true;
+            }
             self.validation_status = format!("Saved to {path}");
             Ok(())
         }
@@ -113,13 +120,35 @@ impl CfgEditorState {
         self.save_file()
     }
 
-    /// Validate `self.content` using `parse_barefoc_cfg` or `parse_bareboot_cfg`.
+    /// Validate `self.content` using `parse_barefoc_cfg`, `parse_bareboot_cfg`, or `parse_runtime_cfg`.
     pub fn validate(&mut self) {
+        let treat_as_runtime = self.content.contains("[identity]") && !self.content.contains("[board]");
+        self.is_runtime_profile = treat_as_runtime;
         let treat_as_bareboot = self.is_bareboot
             || self.file_path.contains("bareboot")
-            || (self.content.contains("boot_window_ms") && !self.content.contains("[gate_driver]"));
+            || (self.content.contains("boot_window_ms") && !self.content.contains("[motor_driver]"));
 
-        if treat_as_bareboot {
+        if treat_as_runtime {
+            match bare_bsp::parse_runtime_cfg(&self.content) {
+                Ok(cfg) => {
+                    self.is_valid = true;
+                    self.validation_status = "Valid runtime INI profile".to_string();
+                    self.inferred_summary = format!(
+                        "Board: {} (0x{:04X}) | Node: {} | Sensor0: {} (0x{:02X})",
+                        cfg.identity.board_name,
+                        cfg.identity.model_number,
+                        cfg.identity.node_id,
+                        cfg.sensors[0].sensor_type,
+                        cfg.sensors[0].addr_or_cs,
+                    );
+                }
+                Err(e) => {
+                    self.is_valid = false;
+                    self.validation_status = format!("Runtime INI validation error: {e}");
+                    self.inferred_summary.clear();
+                }
+            }
+        } else if treat_as_bareboot {
             match parse_bareboot_cfg(&self.content) {
                 Ok(cfg) => {
                     self.is_valid = true;
@@ -145,8 +174,10 @@ impl CfgEditorState {
                     self.is_valid = true;
                     self.validation_status = format!("Valid barefoc.cfg ({})", cfg.board.name);
                     let timer_str = cfg
-                        .primary_gate_driver()
-                        .map(|(_, g)| format!("PWM: {} kHz ({})", g.pwm_frequency_hz / 1000, g.driver_type))
+                        .motor_driver
+                        .values()
+                        .next()
+                        .map(|g| format!("PWM: {} kHz ({})", g.pwm_frequency_hz / 1000, g.driver_type))
                         .unwrap_or_else(|| "PWM: auto".to_string());
                     let mem_str = format!(
                         "Flash {}KB / App 0x{:08X}",

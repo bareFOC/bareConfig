@@ -249,6 +249,26 @@ impl App for BareconfigApp {
                 UiEvent::SettingsExported { message, .. } => {
                     self.setup.app_flasher.logs.push(format!("[export] {message}"));
                 }
+                UiEvent::RuntimeProfileBackedUp { message, .. } => {
+                    self.setup.app_flasher.logs.push(format!("[ini-backup] {message}"));
+                }
+                UiEvent::RuntimeProfileRestored { message, .. } => {
+                    self.setup.app_flasher.logs.push(format!("[ini-restore] {message}"));
+                }
+                UiEvent::SensorsDiscovered { sensors, .. } => {
+                    self.studio.calibration.scan_in_progress = false;
+                    self.studio.calibration.scan_status = format!(
+                        "Discovered {} sensor(s). Select a motor slot and click Assign.",
+                        sensors.len()
+                    );
+                    self.studio.calibration.discovered_sensors = sensors;
+                }
+                UiEvent::SensorSlotMasks { masks, .. } => {
+                    self.studio.calibration.slot_supported_masks = masks;
+                }
+                UiEvent::SensorAssigned { message, .. } => {
+                    self.studio.calibration.scan_status = message;
+                }
                 _ => {}
             }
         }

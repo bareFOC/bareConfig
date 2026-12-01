@@ -54,6 +54,30 @@ pub enum WorkerCommand {
     BringupBoard { bsp_name: String },
     SendRawFrame { frame: Vec<u8> },
     ExportLiveSettingsToCfg { node_id: u8, bsp_name: String, cfg_path: String },
+    BackupRuntimeProfileIni {
+        node_id: u8,
+        board_name: String,
+        profile_name: String,
+        ini_path: Option<String>,
+    },
+    RestoreRuntimeProfileIni {
+        node_id: u8,
+        ini_path: String,
+        save_to_flash: bool,
+    },
+    ScanSensors {
+        node_id: u8,
+    },
+    AssignSensorToMotor {
+        node_id: u8,
+        motor_slot: usize,
+        sensor_type: u8,
+        bus_addr_or_cs: u8,
+        board_name: String,
+        profile_name: String,
+        ini_path: Option<String>,
+        save_to_flash: bool,
+    },
     Shutdown,
 }
 
@@ -113,6 +137,14 @@ pub struct DiscoveredNode {
     pub uid: [u8; 12],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiscoveredSensorInfo {
+    pub sensor_type: String,
+    pub sensor_type_id: u8,
+    pub bus_addr_or_cs: u8,
+    pub max_freq_hz: u32,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     Connected { info: String },
@@ -142,6 +174,24 @@ pub enum UiEvent {
     FlashComplete { success: bool, message: String },
     BringupComplete { success: bool, message: String },
     SettingsExported { path: String, message: String },
+    RuntimeProfileBackedUp { path: String, message: String },
+    RuntimeProfileRestored { path: String, message: String },
+    SensorsDiscovered {
+        node_id: u8,
+        sensors: Vec<DiscoveredSensorInfo>,
+    },
+    SensorSlotMasks {
+        node_id: u8,
+        masks: [u16; 4],
+    },
+    SensorAssigned {
+        node_id: u8,
+        motor_slot: usize,
+        sensor_type: String,
+        bus_addr_or_cs: u8,
+        ini_path: String,
+        message: String,
+    },
 }
 
 pub struct WorkerHandles {
@@ -210,6 +260,7 @@ struct WorkerState {
     active_transport: Option<TransportConfig>,
     client: Option<ControlTableClient<HardwareTransport>>,
     sim_table: [u8; registers::CONTROL_TABLE_SIZE],
+    sim_sensor_masks: [u16; 4],
     sim_pos: f32,
     sim_vel: f32,
     sim_target_pos: f32,
@@ -251,6 +302,7 @@ impl WorkerState {
             active_transport: None,
             client: None,
             sim_table,
+            sim_sensor_masks: [0x7FFF; 4],
             sim_pos: 0.0,
             sim_vel: 0.0,
             sim_target_pos: 0.0,
@@ -361,6 +413,8 @@ impl WorkerState {
                         self.client = client;
                         self.active_transport = Some(transport);
                         let _ = self.event_tx.send(UiEvent::Connected { info });
+                        let masks = read_slot_supported_masks(&mut self.client, &self.sim_sensor_masks, 1);
+                        let _ = self.event_tx.send(UiEvent::SensorSlotMasks { node_id: 1, masks });
                         let _ = self.event_tx.send(UiEvent::Status("Link established".to_string()));
                         self.scan_nodes();
                     }
@@ -458,11 +512,17 @@ impl WorkerState {
                     }
                     if ok {
                         let _ = self.event_tx.send(UiEvent::ControlTableData { node_id, table });
+                        let masks = read_slot_supported_masks(&mut self.client, &self.sim_sensor_masks, node_id);
+                        let _ = self.event_tx.send(UiEvent::SensorSlotMasks { node_id, masks });
                     }
                 } else {
                     let _ = self.event_tx.send(UiEvent::ControlTableData {
                         node_id,
                         table: self.sim_table.to_vec(),
+                    });
+                    let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
+                        node_id,
+                        masks: self.sim_sensor_masks,
                     });
                 }
             }
@@ -639,6 +699,111 @@ impl WorkerState {
             }
             WorkerCommand::ExportLiveSettingsToCfg { node_id, bsp_name: _, cfg_path } => {
                 self.export_live_settings_to_cfg(node_id, &cfg_path);
+            }
+            WorkerCommand::BackupRuntimeProfileIni {
+                node_id,
+                board_name,
+                profile_name,
+                ini_path,
+            } => {
+                match self.read_runtime_profile_to_ini(
+                    node_id,
+                    &board_name,
+                    &profile_name,
+                    ini_path.as_deref(),
+                ) {
+                    Ok((path, _profile)) => {
+                        let msg = format!("Backed up runtime INI profile to {path}");
+                        let _ = self.event_tx.send(UiEvent::RuntimeProfileBackedUp {
+                            path,
+                            message: msg.clone(),
+                        });
+                        let _ = self.event_tx.send(UiEvent::Status(msg));
+                    }
+                    Err(e) => {
+                        let _ = self.event_tx.send(UiEvent::Error(e));
+                    }
+                }
+            }
+            WorkerCommand::RestoreRuntimeProfileIni {
+                node_id,
+                ini_path,
+                save_to_flash,
+            } => {
+                match self.apply_runtime_profile_from_ini(node_id, &ini_path, save_to_flash) {
+                    Ok(_profile) => {
+                        let msg = format!(
+                            "Restored runtime INI profile from {ini_path}{}",
+                            if save_to_flash { " and saved to Flash" } else { "" }
+                        );
+                        let _ = self.event_tx.send(UiEvent::RuntimeProfileRestored {
+                            path: ini_path,
+                            message: msg.clone(),
+                        });
+                        let _ = self.event_tx.send(UiEvent::Status(msg));
+                    }
+                    Err(e) => {
+                        let _ = self.event_tx.send(UiEvent::Error(e));
+                    }
+                }
+            }
+            WorkerCommand::ScanSensors { node_id } => {
+                let masks = read_slot_supported_masks(&mut self.client, &self.sim_sensor_masks, node_id);
+                let _ = self.event_tx.send(UiEvent::SensorSlotMasks { node_id, masks });
+                match scan_sensors(&mut self.client, &mut self.sim_table, node_id) {
+                    Ok(sensors) => {
+                        let count = sensors.len();
+                        let _ = self.event_tx.send(UiEvent::SensorsDiscovered { node_id, sensors });
+                        let _ = self.event_tx.send(UiEvent::Status(format!(
+                            "Sensor scan complete: {count} sensor(s) discovered (no auto-assignment)."
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = self.event_tx.send(UiEvent::Error(e));
+                    }
+                }
+            }
+            WorkerCommand::AssignSensorToMotor {
+                node_id,
+                motor_slot,
+                sensor_type,
+                bus_addr_or_cs,
+                board_name,
+                profile_name,
+                ini_path,
+                save_to_flash,
+            } => {
+                match assign_sensor_to_motor(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    &self.sim_sensor_masks,
+                    node_id,
+                    motor_slot,
+                    sensor_type,
+                    bus_addr_or_cs,
+                    &board_name,
+                    &profile_name,
+                    ini_path.as_deref(),
+                    save_to_flash,
+                ) {
+                    Ok((path, ty_name)) => {
+                        let msg = format!(
+                            "Assigned {ty_name} @ 0x{bus_addr_or_cs:02X} to Motor {motor_slot} and updated {path}"
+                        );
+                        let _ = self.event_tx.send(UiEvent::SensorAssigned {
+                            node_id,
+                            motor_slot,
+                            sensor_type: ty_name,
+                            bus_addr_or_cs,
+                            ini_path: path,
+                            message: msg.clone(),
+                        });
+                        let _ = self.event_tx.send(UiEvent::Status(msg));
+                    }
+                    Err(e) => {
+                        let _ = self.event_tx.send(UiEvent::Error(e));
+                    }
+                }
             }
             WorkerCommand::Shutdown => {}
         }
@@ -967,5 +1132,968 @@ impl WorkerState {
             summary: summary.to_string(),
         };
         let _ = self.event_tx.send(UiEvent::SnifferFrame(packet));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bytes_from_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+    out: &mut [u8],
+) {
+    if let Some(c) = client {
+        if c.transport_mut().read(node_id, addr, out).is_ok() {
+            return;
+        }
+    }
+    let idx = addr as usize;
+    if idx + out.len() <= sim_table.len() {
+        out.copy_from_slice(&sim_table[idx..idx + out.len()]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bytes_to_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &mut [u8],
+    node_id: u8,
+    addr: u16,
+    data: &[u8],
+) -> Result<(), String> {
+    if let Some(c) = client {
+        c.transport_mut()
+            .write(node_id, addr, data)
+            .map_err(|e| format!("Register write 0x{addr:04X} failed: {e}"))?;
+    } else {
+        let idx = addr as usize;
+        if idx + data.len() <= sim_table.len() {
+            sim_table[idx..idx + data.len()].copy_from_slice(data);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_f32_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+) -> f32 {
+    let mut buf = [0u8; 4];
+    read_bytes_from_target(client, sim_table, node_id, addr, &mut buf);
+    f32::from_le_bytes(buf)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_u32_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+) -> u32 {
+    let mut buf = [0u8; 4];
+    read_bytes_from_target(client, sim_table, node_id, addr, &mut buf);
+    u32::from_le_bytes(buf)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_u16_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+) -> u16 {
+    let mut buf = [0u8; 2];
+    read_bytes_from_target(client, sim_table, node_id, addr, &mut buf);
+    u16::from_le_bytes(buf)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_u8_target(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+) -> u8 {
+    let mut buf = [0u8; 1];
+    read_bytes_from_target(client, sim_table, node_id, addr, &mut buf);
+    buf[0]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ascii_z(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    addr: u16,
+    len: usize,
+) -> String {
+    let mut buf = vec![0u8; len];
+    read_bytes_from_target(client, sim_table, node_id, addr, &mut buf);
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Read all runtime `ControlTable` registers from a connected board (or simulated
+/// table) and serialize them to a `{board_name}-{profile_name}.cfg` INI file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_runtime_profile_to_ini(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &[u8],
+    node_id: u8,
+    fallback_board_name: &str,
+    profile_name: &str,
+    ini_path: Option<&str>,
+) -> Result<(String, bare_bsp::RuntimeProfileCfg), String> {
+    use bare_bsp::{
+        runtime_profile_filename, serialize_runtime_cfg, RuntimeCalibrationCfg, RuntimeDefaultsCfg,
+        RuntimeIdentityCfg, RuntimeProfileCfg,
+    };
+
+    let mut board_name = read_ascii_z(client, sim_table, node_id, registers::REG_BOARD_NAME, 15);
+    if board_name.is_empty() {
+        board_name = fallback_board_name.trim().to_string();
+    }
+    let model_number = read_u16_target(client, sim_table, node_id, registers::REG_MODEL_NUMBER);
+    let fw_version = read_u8_target(client, sim_table, node_id, registers::REG_FIRMWARE_VERSION);
+    let tbl_node_id = read_u8_target(client, sim_table, node_id, registers::REG_NODE_ID);
+
+    let mut profile = RuntimeProfileCfg::default();
+    profile.identity = RuntimeIdentityCfg {
+        board_name: board_name.clone(),
+        model_number,
+        fw_version,
+        node_id: if tbl_node_id == 0 { node_id } else { tbl_node_id },
+    };
+
+    profile.defaults = RuntimeDefaultsCfg {
+        pole_pairs: read_u16_target(client, sim_table, node_id, registers::REG_MOTOR0_POLE_PAIRS),
+        voltage_limit: read_f32_target(client, sim_table, node_id, registers::REG_VOLTAGE_LIMIT),
+        current_limit: read_f32_target(client, sim_table, node_id, registers::REG_CURRENT_LIMIT),
+        velocity_limit: read_f32_target(client, sim_table, node_id, registers::REG_VELOCITY_LIMIT),
+        pid_velocity_p: read_f32_target(client, sim_table, node_id, registers::REG_VEL_P_GAIN),
+        pid_velocity_i: read_f32_target(client, sim_table, node_id, registers::REG_VEL_I_GAIN),
+        pid_velocity_d: read_f32_target(client, sim_table, node_id, registers::REG_VEL_D_GAIN),
+        pid_angle_p: read_f32_target(client, sim_table, node_id, registers::REG_POS_P_GAIN),
+        pid_angle_i: read_f32_target(client, sim_table, node_id, registers::REG_POS_I_GAIN),
+        pid_angle_d: read_f32_target(client, sim_table, node_id, registers::REG_POS_D_GAIN),
+        lpf_velocity_tf: 0.02,
+        lpf_angle_tf: 0.0,
+        pwm_frequency_hz: read_u32_target(client, sim_table, node_id, registers::REG_PWM_FREQUENCY_HZ),
+        bus_freq_hz: read_u32_target(client, sim_table, node_id, registers::REG_SENSOR_BUS_FREQ_HZ),
+    };
+
+    let range = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_RANGE);
+    let averaging = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_AVERAGING);
+    let crc_enable =
+        read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_CRC_ENABLE) != 0;
+    let tempco = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_TEMPCO);
+    let read_mode = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_READ_MODE);
+    let gain_channel =
+        read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_GAIN_CHANNEL);
+    let gain = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_GAIN);
+    let offset_1 = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_OFFSET_1) as i8;
+    let offset_2 = read_u8_target(client, sim_table, node_id, registers::REG_SENSOR_OFFSET_2) as i8;
+
+    for slot in 0..4 {
+        let type_addr = registers::reg_sensor_type(slot).unwrap_or(0) as u16;
+        let bus_addr_reg = registers::reg_sensor_bus_addr(slot).unwrap_or(0) as u16;
+        let raw_ty = read_u8_target(client, sim_table, node_id, type_addr);
+        let ty = registers::SensorType::try_from(raw_ty).unwrap_or(registers::SensorType::None);
+        let addr_or_cs = read_u8_target(client, sim_table, node_id, bus_addr_reg);
+        profile.sensors[slot] = bare_bsp::RuntimeSensorSlotCfg {
+            sensor_type: ty.as_str().to_string(),
+            addr_or_cs,
+            range,
+            averaging,
+            crc_enable,
+            tempco,
+            read_mode,
+            gain_channel,
+            gain,
+            offset_1,
+            offset_2,
+        };
+    }
+
+    let joint_addr_regs = [
+        registers::REG_JOINT0_ADDR,
+        registers::REG_JOINT1_ADDR,
+        registers::REG_JOINT2_ADDR,
+        registers::REG_JOINT3_ADDR,
+    ];
+    let joint_name_regs = [
+        registers::REG_JOINT0_NAME,
+        registers::REG_JOINT1_NAME,
+        registers::REG_JOINT2_NAME,
+        registers::REG_JOINT3_NAME,
+    ];
+    let min_pos = read_f32_target(client, sim_table, node_id, registers::REG_MIN_POSITION_LIMIT);
+    let max_pos = read_f32_target(client, sim_table, node_id, registers::REG_MAX_POSITION_LIMIT);
+    for slot in 0..4 {
+        profile.kinematics[slot] = bare_bsp::RuntimeKinematicsSlotCfg {
+            joint_type: "1dof".to_string(),
+            addr: read_u8_target(client, sim_table, node_id, joint_addr_regs[slot]),
+            name: read_ascii_z(client, sim_table, node_id, joint_name_regs[slot], 3),
+            motor: slot as u8,
+            sensor: slot as u8,
+            gear_ratio: 1.0,
+            soft_limit_min_rad: min_pos,
+            soft_limit_max_rad: max_pos,
+            ..Default::default()
+        };
+    }
+
+    let mut zero_angles = [0.0f32; 4];
+    let mut dirs = [0u8; 4];
+    for slot in 0..4 {
+        let base = registers::REG_MOTOR0_BASE + (slot as u16) * 32;
+        zero_angles[slot] = read_f32_target(client, sim_table, node_id, base + 0x0E);
+        dirs[slot] = read_u8_target(client, sim_table, node_id, base + 0x12);
+    }
+    profile.calibration = RuntimeCalibrationCfg {
+        valid: read_u8_target(client, sim_table, node_id, registers::REG_CALIBRATION_VALID) != 0,
+        calibration_voltage: read_f32_target(
+            client,
+            sim_table,
+            node_id,
+            registers::REG_CALIBRATION_VOLTAGE,
+        ),
+        homing_offset: read_f32_target(client, sim_table, node_id, registers::REG_HOMING_OFFSET),
+        coupling_mask: read_u8_target(client, sim_table, node_id, registers::REG_COUPLING_MASK),
+        zero_electric_angle: zero_angles,
+        sensor_direction: dirs,
+    };
+
+    let target_path = match ini_path {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => runtime_profile_filename(&board_name, profile_name),
+    };
+    let serialized = serialize_runtime_cfg(&profile);
+    std::fs::write(&target_path, &serialized)
+        .map_err(|e| format!("Failed to write runtime INI '{target_path}': {e}"))?;
+
+    Ok((target_path, profile))
+}
+
+/// Read `Sensor{slot}SupportedMask` (`u16` including bit 15 lock bit) from hardware or simulation.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_slot_supported_mask(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_sensor_masks: &[u16; 4],
+    node_id: u8,
+    slot: usize,
+) -> u16 {
+    if slot >= 4 {
+        return registers::SENSOR_MASK_LOCKED_BIT;
+    }
+    if let Some(c) = client.as_mut() {
+        if let Some(reg) = registers::reg_sensor_supported_mask(slot) {
+            let mut buf = [0u8; 2];
+            if c.transport_mut().read(node_id, reg as u16, &mut buf).is_ok() {
+                return u16::from_le_bytes(buf);
+            }
+        }
+    }
+    sim_sensor_masks[slot]
+}
+
+/// Read all 4 `Sensor{0..3}SupportedMask` values from hardware or simulation.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_slot_supported_masks(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_sensor_masks: &[u16; 4],
+    node_id: u8,
+) -> [u16; 4] {
+    [
+        read_slot_supported_mask(client, sim_sensor_masks, node_id, 0),
+        read_slot_supported_mask(client, sim_sensor_masks, node_id, 1),
+        read_slot_supported_mask(client, sim_sensor_masks, node_id, 2),
+        read_slot_supported_mask(client, sim_sensor_masks, node_id, 3),
+    ]
+}
+
+/// Validate a candidate `SensorType` assignment against a slot's `Sensor{i}SupportedMask`.
+pub fn validate_slot_sensor_assignment(
+    slot: usize,
+    ty: registers::SensorType,
+    raw_mask: u16,
+    current_ty: registers::SensorType,
+) -> Result<(), String> {
+    let (supported_mask, runtime_configurable) = registers::decode_slot_supported_mask(raw_mask);
+    if !runtime_configurable {
+        if ty != current_ty {
+            return Err(format!(
+                "Sensor slot {slot} is locked (onboard fixed sensor '{}') and cannot be changed to '{}'",
+                current_ty.as_str(),
+                ty.as_str()
+            ));
+        }
+        return Ok(());
+    }
+    if ty != registers::SensorType::None && (supported_mask & ty.bit()) == 0 {
+        return Err(format!(
+            "Sensor '{}' is incompatible with slot {slot} (supported_mask=0x{supported_mask:04X})",
+            ty.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a runtime INI profile, validate board compatibility and per-slot sensor capabilities
+/// against the connected target, write all runtime registers to `ControlTable`, and optionally
+/// commit to Flash via `CMD_SAVE_CONFIG` (`0x55`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_runtime_profile_from_ini(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &mut [u8],
+    sim_sensor_masks: &[u16; 4],
+    node_id: u8,
+    ini_path: &str,
+    fallback_target_board_name: &str,
+    save_to_flash: bool,
+) -> Result<bare_bsp::RuntimeProfileCfg, String> {
+    let raw = std::fs::read_to_string(ini_path)
+        .map_err(|e| format!("Failed to read runtime INI '{ini_path}': {e}"))?;
+    let profile = bare_bsp::parse_runtime_cfg(&raw)?;
+
+    let mut target_board = read_ascii_z(client, sim_table, node_id, registers::REG_BOARD_NAME, 15);
+    if target_board.is_empty() {
+        target_board = fallback_target_board_name.trim().to_string();
+    }
+    let target_model = read_u16_target(client, sim_table, node_id, registers::REG_MODEL_NUMBER);
+    bare_bsp::validate_board_compatibility(&profile, &target_board, target_model)
+        .map_err(|e| e.to_string())?;
+
+    // Validate per-slot sensor lock & supported_mask constraints before mutating target registers.
+    for (slot, s) in profile.sensors.iter().enumerate() {
+        let ty = registers::SensorType::from_str_name(&s.sensor_type)
+            .ok_or_else(|| format!("Unknown sensor_type '{}' in [sensor s{slot}]", s.sensor_type))?;
+        let raw_mask = read_slot_supported_mask(client, sim_sensor_masks, node_id, slot);
+        let current_ty = registers::reg_sensor_type(slot)
+            .and_then(|off| registers::SensorType::try_from(read_u8_target(client, sim_table, node_id, off as u16)).ok())
+            .unwrap_or(registers::SensorType::None);
+        validate_slot_sensor_assignment(slot, ty, raw_mask, current_ty)?;
+    }
+
+    // Write [defaults]
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_MOTOR0_POLE_PAIRS,
+        &profile.defaults.pole_pairs.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VOLTAGE_LIMIT,
+        &profile.defaults.voltage_limit.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_CURRENT_LIMIT,
+        &profile.defaults.current_limit.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VELOCITY_LIMIT,
+        &profile.defaults.velocity_limit.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VEL_P_GAIN,
+        &profile.defaults.pid_velocity_p.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VEL_I_GAIN,
+        &profile.defaults.pid_velocity_i.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VEL_D_GAIN,
+        &profile.defaults.pid_velocity_d.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_POS_P_GAIN,
+        &profile.defaults.pid_angle_p.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_POS_I_GAIN,
+        &profile.defaults.pid_angle_i.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_POS_D_GAIN,
+        &profile.defaults.pid_angle_d.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_PWM_FREQUENCY_HZ,
+        &profile.defaults.pwm_frequency_hz.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_BUS_FREQ_HZ,
+        &profile.defaults.bus_freq_hz.to_le_bytes(),
+    )?;
+
+    // Write [sensor s0..s3]
+    for (slot, s) in profile.sensors.iter().enumerate() {
+        let ty = registers::SensorType::from_str_name(&s.sensor_type)
+            .unwrap_or(registers::SensorType::None);
+        if let Some(off) = registers::reg_sensor_type(slot) {
+            write_bytes_to_target(client, sim_table, node_id, off as u16, &[ty as u8])?;
+        }
+        if let Some(off) = registers::reg_sensor_bus_addr(slot) {
+            write_bytes_to_target(client, sim_table, node_id, off as u16, &[s.addr_or_cs])?;
+        }
+    }
+    let s0 = &profile.sensors[0];
+    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_RANGE, &[s0.range])?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_AVERAGING,
+        &[s0.averaging],
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_CRC_ENABLE,
+        &[u8::from(s0.crc_enable)],
+    )?;
+    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_TEMPCO, &[s0.tempco])?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_READ_MODE,
+        &[s0.read_mode],
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_GAIN_CHANNEL,
+        &[s0.gain_channel],
+    )?;
+    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_GAIN, &[s0.gain])?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_OFFSET_1,
+        &[s0.offset_1 as u8],
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_SENSOR_OFFSET_2,
+        &[s0.offset_2 as u8],
+    )?;
+
+    // Write [kinematics j0..j3]
+    let joint_addr_regs = [
+        registers::REG_JOINT0_ADDR,
+        registers::REG_JOINT1_ADDR,
+        registers::REG_JOINT2_ADDR,
+        registers::REG_JOINT3_ADDR,
+    ];
+    for (slot, k) in profile.kinematics.iter().enumerate() {
+        write_bytes_to_target(client, sim_table, node_id, joint_addr_regs[slot], &[k.addr])?;
+    }
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_MIN_POSITION_LIMIT,
+        &profile.kinematics[0].soft_limit_min_rad.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_MAX_POSITION_LIMIT,
+        &profile.kinematics[0].soft_limit_max_rad.to_le_bytes(),
+    )?;
+
+    // Write [calibration]
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_CALIBRATION_VALID,
+        &[u8::from(profile.calibration.valid)],
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_CALIBRATION_VOLTAGE,
+        &profile.calibration.calibration_voltage.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_HOMING_OFFSET,
+        &profile.calibration.homing_offset.to_le_bytes(),
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_COUPLING_MASK,
+        &[profile.calibration.coupling_mask],
+    )?;
+    for slot in 0..4 {
+        let base = registers::REG_MOTOR0_BASE + (slot as u16) * 32;
+        write_bytes_to_target(
+            client,
+            sim_table,
+            node_id,
+            base + 0x0E,
+            &profile.calibration.zero_electric_angle[slot].to_le_bytes(),
+        )?;
+        write_bytes_to_target(
+            client,
+            sim_table,
+            node_id,
+            base + 0x12,
+            &[profile.calibration.sensor_direction[slot]],
+        )?;
+    }
+
+    if save_to_flash {
+        write_bytes_to_target(
+            client,
+            sim_table,
+            node_id,
+            registers::REG_SAVE_CONFIG_CMD,
+            &[registers::CMD_SAVE_CONFIG],
+        )?;
+    }
+
+    Ok(profile)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkerState {
+    /// Read all runtime registers from the connected target into a `{board_name}-{profile_name}.cfg` INI file.
+    pub fn read_runtime_profile_to_ini(
+        &mut self,
+        node_id: u8,
+        board_name: &str,
+        profile_name: &str,
+        ini_path: Option<&str>,
+    ) -> Result<(String, bare_bsp::RuntimeProfileCfg), String> {
+        read_runtime_profile_to_ini(
+            &mut self.client,
+            &self.sim_table,
+            node_id,
+            board_name,
+            profile_name,
+            ini_path,
+        )
+    }
+
+    /// Apply a runtime INI profile to the connected target after verifying board compatibility.
+    pub fn apply_runtime_profile_from_ini(
+        &mut self,
+        node_id: u8,
+        ini_path: &str,
+        save_to_flash: bool,
+    ) -> Result<bare_bsp::RuntimeProfileCfg, String> {
+        apply_runtime_profile_from_ini(
+            &mut self.client,
+            &mut self.sim_table,
+            &self.sim_sensor_masks,
+            node_id,
+            ini_path,
+            "simulated",
+            save_to_flash,
+        )
+    }
+}
+
+/// Trigger an on-demand sensor bus scan (`CMD_SCAN_SENSORS`) and read the read-only
+/// scan result registers without modifying any motor sensor assignments.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn scan_sensors(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &mut [u8],
+    node_id: u8,
+) -> Result<Vec<DiscoveredSensorInfo>, String> {
+    if let Some(c) = client.as_mut() {
+        c.transport_mut()
+            .write(
+                node_id,
+                registers::REG_CMD_SCAN_SENSORS,
+                &[registers::CMD_SCAN_SENSORS],
+            )
+            .map_err(|e| format!("Failed to trigger CMD_SCAN_SENSORS: {e}"))?;
+
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let mut cmd_buf = [0u8; 1];
+            if c.transport_mut()
+                .read(node_id, registers::REG_CMD_SCAN_SENSORS, &mut cmd_buf)
+                .is_ok()
+                && cmd_buf[0] == 0
+            {
+                break;
+            }
+        }
+    } else if sim_table.len() >= registers::CONTROL_TABLE_SIZE {
+        let count_idx = registers::REG_SCAN_SENSOR_COUNT as usize;
+        if sim_table[count_idx] == 0 {
+            sim_table[count_idx] = 2;
+            let s0 = registers::REG_SCAN_SENSOR0 as usize;
+            sim_table[s0..s0 + 3].copy_from_slice(&[
+                registers::SensorType::Tmag5273 as u8,
+                0x35,
+                registers::encode_scan_freq_hz(1_000_000),
+            ]);
+            let s1 = registers::REG_SCAN_SENSOR1 as usize;
+            sim_table[s1..s1 + 3].copy_from_slice(&[
+                registers::SensorType::As5600 as u8,
+                0x36,
+                registers::encode_scan_freq_hz(400_000),
+            ]);
+        }
+        sim_table[registers::REG_CMD_SCAN_SENSORS as usize] = 0;
+    }
+
+    let count = (read_u8_target(client, sim_table, node_id, registers::REG_SCAN_SENSOR_COUNT)
+        as usize)
+        .min(registers::SCAN_SENSOR_SLOTS);
+    let mut out = Vec::with_capacity(count);
+    for slot in 0..count {
+        if let Some(off) = registers::reg_scan_sensor(slot) {
+            let mut buf = [0u8; registers::SCAN_SENSOR_RECORD_SIZE];
+            if let Some(c) = client.as_mut() {
+                c.transport_mut()
+                    .read(node_id, off as u16, &mut buf)
+                    .map_err(|e| format!("Failed to read scan slot {slot}: {e}"))?;
+            } else if off + registers::SCAN_SENSOR_RECORD_SIZE <= sim_table.len() {
+                buf.copy_from_slice(&sim_table[off..off + registers::SCAN_SENSOR_RECORD_SIZE]);
+            }
+            let ty = registers::SensorType::try_from(buf[0])
+                .unwrap_or(registers::SensorType::None);
+            out.push(DiscoveredSensorInfo {
+                sensor_type: ty.as_str().to_string(),
+                sensor_type_id: buf[0],
+                bus_addr_or_cs: buf[1],
+                max_freq_hz: registers::decode_scan_freq_hz(buf[2]),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Manually assign a discovered sensor `(sensor_type, bus_addr_or_cs)` to `motor_slot` (`0..4`),
+/// updating `ControlTable`, optionally committing to Flash, and syncing `{board_name}-{profile_name}.cfg`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn assign_sensor_to_motor(
+    client: &mut Option<ControlTableClient<HardwareTransport>>,
+    sim_table: &mut [u8],
+    sim_sensor_masks: &[u16; 4],
+    node_id: u8,
+    motor_slot: usize,
+    sensor_type: u8,
+    bus_addr_or_cs: u8,
+    board_name: &str,
+    profile_name: &str,
+    ini_path: Option<&str>,
+    save_to_flash: bool,
+) -> Result<(String, String), String> {
+    let type_reg = registers::reg_sensor_type(motor_slot)
+        .ok_or_else(|| format!("Invalid motor slot {motor_slot} (expected 0..4)"))?;
+    let addr_reg = registers::reg_sensor_bus_addr(motor_slot)
+        .ok_or_else(|| format!("Invalid motor slot {motor_slot} (expected 0..4)"))?;
+    let ty = registers::SensorType::try_from(sensor_type)
+        .map_err(|raw| format!("Unknown SensorType {raw}"))?;
+
+    let raw_mask = read_slot_supported_mask(client, sim_sensor_masks, node_id, motor_slot);
+    let current_ty = registers::SensorType::try_from(read_u8_target(
+        client,
+        sim_table,
+        node_id,
+        type_reg as u16,
+    ))
+    .unwrap_or(registers::SensorType::None);
+    validate_slot_sensor_assignment(motor_slot, ty, raw_mask, current_ty)?;
+
+    write_bytes_to_target(client, sim_table, node_id, type_reg as u16, &[sensor_type])?;
+    write_bytes_to_target(client, sim_table, node_id, addr_reg as u16, &[bus_addr_or_cs])?;
+
+    if save_to_flash {
+        write_bytes_to_target(
+            client,
+            sim_table,
+            node_id,
+            registers::REG_SAVE_CONFIG_CMD,
+            &[registers::CMD_SAVE_CONFIG],
+        )?;
+    }
+
+    let (written_path, _profile) = read_runtime_profile_to_ini(
+        client,
+        sim_table,
+        node_id,
+        board_name,
+        profile_name,
+        ini_path,
+    )?;
+    Ok((written_path, ty.as_str().to_string()))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_and_restore_runtime_ini_roundtrip_and_reject_cross_board() {
+        let mut sim = vec![0u8; registers::CONTROL_TABLE_SIZE];
+        sim[registers::REG_MODEL_NUMBER as usize..registers::REG_MODEL_NUMBER as usize + 2]
+            .copy_from_slice(&0x0040u16.to_le_bytes());
+        sim[registers::REG_FIRMWARE_VERSION as usize] = 1;
+        sim[registers::REG_NODE_ID as usize] = 64;
+        let name = b"fishyservo-stm32h5";
+        let copy_len = name.len().min(15);
+        sim[registers::REG_BOARD_NAME as usize..registers::REG_BOARD_NAME as usize + copy_len]
+            .copy_from_slice(&name[..copy_len]);
+        sim[registers::REG_SENSOR0_TYPE as usize] = registers::SensorType::Tmag5273 as u8;
+        sim[registers::REG_SENSOR0_BUS_ADDR as usize] = 0x35;
+        sim[registers::REG_POS_P_GAIN as usize..registers::REG_POS_P_GAIN as usize + 4]
+            .copy_from_slice(&33.5f32.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join("fishyservo-lowerleg.cfg");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let mut client = None;
+
+        let (written_path, backed_up) = read_runtime_profile_to_ini(
+            &mut client,
+            &sim,
+            64,
+            "fishyservo-stm32h5",
+            "lowerleg",
+            Some(&tmp_str),
+        )
+        .expect("backup must succeed");
+        assert_eq!(written_path, tmp_str);
+        assert_eq!(backed_up.sensors[0].sensor_type, "tmag5273");
+        assert_eq!(backed_up.sensors[0].addr_or_cs, 0x35);
+        assert_eq!(backed_up.defaults.pid_angle_p, 33.5);
+
+        // Restore onto another FishyServo unit succeeds and writes registers + CMD_SAVE_CONFIG.
+        let mut sim2 = vec![0u8; registers::CONTROL_TABLE_SIZE];
+        sim2[registers::REG_MODEL_NUMBER as usize..registers::REG_MODEL_NUMBER as usize + 2]
+            .copy_from_slice(&0x0040u16.to_le_bytes());
+        sim2[registers::REG_BOARD_NAME as usize..registers::REG_BOARD_NAME as usize + copy_len]
+            .copy_from_slice(&name[..copy_len]);
+
+        apply_runtime_profile_from_ini(&mut client, &mut sim2, &[0x7FFF; 4], 64, &tmp_str, "", true)
+            .expect("same-board restore must succeed");
+        assert_eq!(
+            sim2[registers::REG_SENSOR0_TYPE as usize],
+            registers::SensorType::Tmag5273 as u8
+        );
+        assert_eq!(sim2[registers::REG_SENSOR0_BUS_ADDR as usize], 0x35);
+        assert_eq!(
+            sim2[registers::REG_SAVE_CONFIG_CMD as usize],
+            registers::CMD_SAVE_CONFIG
+        );
+
+        // Cross-board restore onto Microspora is rejected before writing any registers.
+        let mut microspora_sim = vec![0u8; registers::CONTROL_TABLE_SIZE];
+        microspora_sim
+            [registers::REG_MODEL_NUMBER as usize..registers::REG_MODEL_NUMBER as usize + 2]
+            .copy_from_slice(&0x0050u16.to_le_bytes());
+        let ms_name = b"microspora";
+        microspora_sim
+            [registers::REG_BOARD_NAME as usize..registers::REG_BOARD_NAME as usize + ms_name.len()]
+            .copy_from_slice(ms_name);
+
+        let err = apply_runtime_profile_from_ini(
+            &mut client,
+            &mut microspora_sim,
+            &[0x7FFF; 4],
+            64,
+            &tmp_str,
+            "microspora",
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("Board mismatch"));
+        assert_eq!(microspora_sim[registers::REG_SENSOR0_TYPE as usize], 0);
+        assert_eq!(microspora_sim[registers::REG_SAVE_CONFIG_CMD as usize], 0);
+
+        // Locked slot 0 rejects INI restore changing slot 0 to Tmag5273.
+        let mut sim_locked = sim2.clone();
+        sim_locked[registers::REG_SENSOR0_TYPE as usize] = registers::SensorType::Mt6701 as u8;
+        let locked_masks = [
+            registers::encode_slot_supported_mask(registers::SensorType::Mt6701.bit(), false),
+            0x7FFF,
+            0x7FFF,
+            0x7FFF,
+        ];
+        let lock_err = apply_runtime_profile_from_ini(
+            &mut client,
+            &mut sim_locked,
+            &locked_masks,
+            64,
+            &tmp_str,
+            "",
+            false,
+        )
+        .unwrap_err();
+        assert!(lock_err.contains("locked"), "got: {lock_err}");
+        assert_eq!(
+            sim_locked[registers::REG_SENSOR0_TYPE as usize],
+            registers::SensorType::Mt6701 as u8
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn scan_sensors_does_not_auto_assign_and_manual_assign_updates_table_and_cfg() {
+        let mut sim = vec![0u8; registers::CONTROL_TABLE_SIZE];
+        sim[registers::REG_MODEL_NUMBER as usize..registers::REG_MODEL_NUMBER as usize + 2]
+            .copy_from_slice(&0x0040u16.to_le_bytes());
+        sim[registers::REG_NODE_ID as usize] = 64;
+        let name = b"fishyservo-stm32h5";
+        sim[registers::REG_BOARD_NAME as usize..registers::REG_BOARD_NAME as usize + name.len()]
+            .copy_from_slice(name);
+
+        let mut client = None;
+        let found = scan_sensors(&mut client, &mut sim, 64).expect("scan_sensors should succeed");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].sensor_type, "tmag5273");
+        assert_eq!(found[0].bus_addr_or_cs, 0x35);
+        assert_eq!(found[0].max_freq_hz, 1_000_000);
+        assert_eq!(found[1].sensor_type, "as5600");
+        assert_eq!(found[1].bus_addr_or_cs, 0x36);
+        assert_eq!(found[1].max_freq_hz, 400_000);
+
+        // Scan must NOT auto-assign any motor slot.
+        for slot in 0..4 {
+            let ty_off = registers::reg_sensor_type(slot).unwrap();
+            let addr_off = registers::reg_sensor_bus_addr(slot).unwrap();
+            assert_eq!(sim[ty_off], 0);
+            assert_eq!(sim[addr_off], 0);
+        }
+
+        // Manual assignment to Motor 1 writes ControlTable + {board}-{profile}.cfg.
+        let tmp = std::env::temp_dir().join("fishyservo-manual-assign.cfg");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let (written, ty_name) = assign_sensor_to_motor(
+            &mut client,
+            &mut sim,
+            &[0x7FFF; 4],
+            64,
+            1,
+            registers::SensorType::As5600 as u8,
+            0x36,
+            "fishyservo-stm32h5",
+            "manual",
+            Some(&tmp_str),
+            true,
+        )
+        .expect("manual assign must succeed");
+
+        // Incompatible transport on slot 1 (I2C-only mask) must be rejected.
+        let i2c_only_masks = [
+            registers::encode_slot_supported_mask(registers::SensorType::Mt6701.bit(), false),
+            registers::encode_slot_supported_mask(
+                registers::SensorType::default_mask_for_protocol("i2c"),
+                true,
+            ),
+            0x7FFF,
+            0x7FFF,
+        ];
+        let locked_err = assign_sensor_to_motor(
+            &mut client,
+            &mut sim,
+            &i2c_only_masks,
+            64,
+            0,
+            registers::SensorType::As5600 as u8,
+            0x36,
+            "fishyservo-stm32h5",
+            "manual",
+            Some(&tmp_str),
+            false,
+        )
+        .unwrap_err();
+        assert!(locked_err.contains("locked"), "got: {locked_err}");
+
+        let incompat_err = assign_sensor_to_motor(
+            &mut client,
+            &mut sim,
+            &i2c_only_masks,
+            64,
+            1,
+            registers::SensorType::Mt6701 as u8,
+            0,
+            "fishyservo-stm32h5",
+            "manual",
+            Some(&tmp_str),
+            false,
+        )
+        .unwrap_err();
+        assert!(incompat_err.contains("incompatible"), "got: {incompat_err}");
+        assert_eq!(written, tmp_str);
+        assert_eq!(ty_name, "as5600");
+        assert_eq!(
+            sim[registers::reg_sensor_type(1).unwrap()],
+            registers::SensorType::As5600 as u8
+        );
+        assert_eq!(sim[registers::reg_sensor_bus_addr(1).unwrap()], 0x36);
+        assert_eq!(
+            sim[registers::REG_SAVE_CONFIG_CMD as usize],
+            registers::CMD_SAVE_CONFIG
+        );
+
+        let cfg_text = std::fs::read_to_string(&tmp).expect("cfg file must be written");
+        let parsed = bare_bsp::parse_runtime_cfg(&cfg_text).expect("cfg must parse");
+        assert_eq!(parsed.sensors[0].sensor_type, "none");
+        assert_eq!(parsed.sensors[1].sensor_type, "as5600");
+        assert_eq!(parsed.sensors[1].addr_or_cs, 0x36);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

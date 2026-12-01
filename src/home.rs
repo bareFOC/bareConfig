@@ -110,26 +110,19 @@ description: Custom BareFOC Board ({mcu})
 mcu: {mcu}
 
 [communication uart1]
+protocol: uart
 bootloader: true
 tx_pin: PB6
 rx_pin: PB7
 bitrate: 250000
 
 [safety]
-max_voltage_v: 24.0
-max_current_a: 5.0
-max_velocity_rad_s: 200.0
+max_voltage: 24.0
+max_current: 5.0
+max_velocity_rad: 200.0
 
-[defaults]
-node_id: 1
-pole_pairs: 7
-voltage_limit: 6.0
-current_limit: 2.0
-velocity_limit: 100.0
-
-[gate_driver]
+[motor_driver]
 type: {}
-topology: half_bridge
 pwm_pin: PB5, PA9, PA8
 en_pin: PB1, PB0, PA7
 sleep_pin: PB15
@@ -409,8 +402,10 @@ cs_pin: !PA11
                     for entry in row {
                         let cfg = &entry.config;
                         let driver_str = cfg
-                            .primary_gate_driver()
-                            .map(|(_, g)| g.driver_type.as_str())
+                            .motor_driver
+                            .values()
+                            .next()
+                            .map(|g| g.driver_type.as_str())
                             .unwrap_or("none");
                         let sensor_str = cfg
                             .primary_sensor()

@@ -25,6 +25,7 @@ impl Default for BootloaderPanelState {
                     family: "stm32h503".to_string(),
                     system_clock_hz: 250_000_000,
                     status_leds: Vec::new(),
+                    initial_pins: Vec::new(),
                     vbus_adc_peripheral: None,
                     vbus_adc_pin: None,
                     vbus_divider_scale: None,

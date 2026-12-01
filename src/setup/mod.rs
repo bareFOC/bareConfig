@@ -43,7 +43,7 @@ pub fn detect_project_kind(file_path: &str, content: &str) -> ProjectKind {
     }
     if parse_bareboot_cfg(content).is_ok()
         || ((content.contains("[bareboot]") || content.contains("boot_window_ms"))
-            && !content.contains("[gate_driver]")
+            && !content.contains("[motor_driver]")
             && !content.contains("[sensor"))
     {
         return ProjectKind::Bareboot;
@@ -407,6 +407,16 @@ impl SetupState {
                         if self.cfg_editor.content != prev_content || self.cfg_editor.file_path != prev_path {
                             self.sync_from_cfg();
                         }
+                        if self.cfg_editor.runtime_saved {
+                            self.cfg_editor.runtime_saved = false;
+                            let path = self.cfg_editor.file_path.clone();
+                            self.app_flasher.logs.push(format!("[ini-sync] Applying edited runtime INI {path} to board"));
+                            worker.send(WorkerCommand::RestoreRuntimeProfileIni {
+                                node_id: 1,
+                                ini_path: path,
+                                save_to_flash: true,
+                            });
+                        }
                     }
                 }
             });
@@ -612,6 +622,29 @@ impl SetupState {
                                         cfg_path,
                                     });
                                 }
+                            }
+                            if ui.button("Backup Runtime INI").clicked() {
+                                let ini_path = bare_bsp::runtime_profile_filename(&self.selected_bsp_name, "default");
+                                self.app_flasher.logs.push(format!("[ini-backup] Backing up runtime INI to {ini_path}"));
+                                worker.send(WorkerCommand::BackupRuntimeProfileIni {
+                                    node_id: 1,
+                                    board_name: self.selected_bsp_name.clone(),
+                                    profile_name: "default".to_string(),
+                                    ini_path: Some(ini_path),
+                                });
+                            }
+                            if ui.button("Restore Runtime INI").clicked() {
+                                let ini_path = if self.cfg_editor.is_runtime_profile {
+                                    self.cfg_editor.file_path.clone()
+                                } else {
+                                    bare_bsp::runtime_profile_filename(&self.selected_bsp_name, "default")
+                                };
+                                self.app_flasher.logs.push(format!("[ini-restore] Restoring runtime INI from {ini_path}"));
+                                worker.send(WorkerCommand::RestoreRuntimeProfileIni {
+                                    node_id: 1,
+                                    ini_path,
+                                    save_to_flash: true,
+                                });
                             }
                         }
                     });

@@ -7,12 +7,19 @@
 //! 4. Non-volatile calibration persistence (Sector 15 Flash commit)
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
-use crate::engine::worker::{WorkerCommand, WorkerHandles};
+use crate::engine::worker::{DiscoveredSensorInfo, WorkerCommand, WorkerHandles};
 use crate::icons;
 use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone)]
 pub struct CalibrationState {
+    pub discovered_sensors: Vec<DiscoveredSensorInfo>,
+    pub scan_in_progress: bool,
+    pub scan_status: String,
+    pub assign_motor_slot: usize,
+    pub assign_board_name: String,
+    pub assign_profile_name: String,
+    pub slot_supported_masks: [u16; 4],
     pub sensor_angle_rad: f32,
     pub sensor_mag_field: f32,
     pub sensor_mag_ok: bool,
@@ -33,6 +40,13 @@ pub struct CalibrationState {
 impl Default for CalibrationState {
     fn default() -> Self {
         Self {
+            discovered_sensors: Vec::new(),
+            scan_in_progress: false,
+            scan_status: "Click 'Scan Sensors' to probe I2C/SPI sensors without modifying motor assignments.".to_string(),
+            assign_motor_slot: 0,
+            assign_board_name: "miniata-stm32h5".to_string(),
+            assign_profile_name: "default".to_string(),
+            slot_supported_masks: [0x7FFF; 4],
             sensor_angle_rad: 0.0,
             sensor_mag_field: 0.75,
             sensor_mag_ok: true,
@@ -82,6 +96,143 @@ pub fn render_calibration(
                 .size(12.0)
                 .color(text_muted),
         );
+        ui.add_space(10.0);
+
+        // =====================================================================
+        // 0. ON-DEMAND SENSOR DISCOVERY & MANUAL SLOT ASSIGNMENT
+        // =====================================================================
+        Frame::new()
+            .fill(bg_card)
+            .stroke(Stroke::new(1.0, border_color))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "radar", 18.0, accent_cyan);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("0. On-Demand Sensor Discovery & Slot Assignment")
+                            .size(14.0)
+                            .strong()
+                            .color(text_main),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&state.scan_status)
+                        .size(11.0)
+                        .color(text_muted),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let scan_btn = egui::Button::new(
+                        RichText::new(if state.scan_in_progress {
+                            "Scanning Sensors..."
+                        } else {
+                            "Scan Sensors"
+                        })
+                        .strong()
+                        .color(theme.primary_content()),
+                    )
+                    .fill(theme.primary())
+                    .stroke(Stroke::new(1.0, border_color))
+                    .corner_radius(CornerRadius::same(6));
+
+                    if ui.add_enabled(!state.scan_in_progress, scan_btn).clicked() {
+                        state.scan_in_progress = true;
+                        state.scan_status = "Probing sensor bus across 50 kHz, 100 kHz, 400 kHz, and 1 MHz...".to_string();
+                        worker.send(WorkerCommand::ScanSensors { node_id: 1 });
+                    }
+
+                    ui.label(RichText::new("Target Motor Slot:").color(text_muted));
+                    let selected_raw_mask = state
+                        .slot_supported_masks
+                        .get(state.assign_motor_slot)
+                        .copied()
+                        .unwrap_or(0x7FFF);
+                    let (_selected_mask, selected_unlocked) =
+                        crate::engine::registers::decode_slot_supported_mask(selected_raw_mask);
+                    let selected_label = if selected_unlocked {
+                        format!("Motor {}", state.assign_motor_slot)
+                    } else {
+                        format!("Motor {} (Locked)", state.assign_motor_slot)
+                    };
+                    egui::ComboBox::from_id_salt("assign_motor_slot_combo")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for slot in 0..4 {
+                                let raw = state.slot_supported_masks.get(slot).copied().unwrap_or(0x7FFF);
+                                let (_mask, unlocked) =
+                                    crate::engine::registers::decode_slot_supported_mask(raw);
+                                let label = if unlocked {
+                                    format!("Motor {slot}")
+                                } else {
+                                    format!("Motor {slot} (Locked)")
+                                };
+                                ui.selectable_value(&mut state.assign_motor_slot, slot, label);
+                            }
+                        });
+                });
+
+                if !state.discovered_sensors.is_empty() {
+                    ui.add_space(8.0);
+                    let selected_raw_mask = state
+                        .slot_supported_masks
+                        .get(state.assign_motor_slot)
+                        .copied()
+                        .unwrap_or(0x7FFF);
+                    let (selected_mask, selected_unlocked) =
+                        crate::engine::registers::decode_slot_supported_mask(selected_raw_mask);
+                    egui::Grid::new("discovered_sensors_grid")
+                        .num_columns(4)
+                        .spacing(Vec2::new(16.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Driver").strong().color(text_muted));
+                            ui.label(RichText::new("Addr / CS").strong().color(text_muted));
+                            ui.label(RichText::new("Max Freq").strong().color(text_muted));
+                            ui.label(RichText::new("Manual Action").strong().color(text_muted));
+                            ui.end_row();
+
+                            for sensor in &state.discovered_sensors {
+                                ui.label(RichText::new(&sensor.sensor_type).strong().color(text_main));
+                                ui.label(RichText::new(format!("0x{:02X}", sensor.bus_addr_or_cs)).color(accent_cyan));
+                                ui.label(RichText::new(format!("{} kHz", sensor.max_freq_hz / 1000)).color(text_main));
+                                let bit = crate::engine::registers::SensorType::try_from(sensor.sensor_type_id)
+                                    .map(|t| t.bit())
+                                    .unwrap_or(0);
+                                let compatible = selected_unlocked && (selected_mask & bit) != 0;
+                                let btn_label = if !selected_unlocked {
+                                    format!("Motor {} Locked", state.assign_motor_slot)
+                                } else if !compatible {
+                                    format!("Incompatible (Motor {})", state.assign_motor_slot)
+                                } else {
+                                    format!("Assign to Motor {}", state.assign_motor_slot)
+                                };
+                                let assign_btn = egui::Button::new(
+                                    RichText::new(btn_label)
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add_enabled(compatible, assign_btn).clicked() {
+                                    worker.send(WorkerCommand::AssignSensorToMotor {
+                                        node_id: 1,
+                                        motor_slot: state.assign_motor_slot,
+                                        sensor_type: sensor.sensor_type_id,
+                                        bus_addr_or_cs: sensor.bus_addr_or_cs,
+                                        board_name: state.assign_board_name.clone(),
+                                        profile_name: state.assign_profile_name.clone(),
+                                        ini_path: None,
+                                        save_to_flash: true,
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+
         ui.add_space(10.0);
 
         // =====================================================================

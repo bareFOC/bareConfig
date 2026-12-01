@@ -336,15 +336,16 @@ description: Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)
 mcu: stm32h503kbu6
 
 [communication uart1]
+protocol: uart
 bootloader: true
 tx_pin: PB6
 rx_pin: PB7
 bitrate: 250000
 
 [safety]
-max_voltage_v: 12.6
-max_current_a: 5.0
-max_velocity_rad_s: 200.0
+max_voltage: 12.6
+max_current: 5.0
+max_velocity_rad: 200.0
 
 [defaults]
 node_id: 1
@@ -353,9 +354,8 @@ voltage_limit: 6.0
 current_limit: 2.0
 velocity_limit: 100.0
 
-[gate_driver]
+[motor_driver]
 type: drv8311
-topology: half_bridge
 pwm_pin: PB5, PA9, PA8
 en_pin: PB1, PB0, PA7
 sleep_pin: PB15

@@ -135,7 +135,7 @@ pub fn render_board_pins(
                     };
                     let primary_sensor = b.primary_sensor().map(|(_, s)| s);
                     let host_port = b.primary_host_port().map(|(_, p)| p);
-                    let gd = b.primary_gate_driver().map(|(_, g)| g);
+                    let gd = b.motor_driver.values().next();
                     let hi = gd.map(|g| if !g.high_pwm_pin.is_empty() { g.high_pwm_pin.as_slice() } else { g.pwm_pin.as_slice() }).unwrap_or(&[]);
                     let en = gd.map(|g| if !g.en_pin.is_empty() { g.en_pin.as_slice() } else { g.low_pwm_pin.as_slice() }).unwrap_or(&[]);
                     vec![
