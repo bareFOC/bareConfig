@@ -572,7 +572,7 @@ cs_pin: !PA11
                         egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
                             .selected_text(&self.new_project_sensor)
                             .show_ui(ui, |ui| {
-                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf"] {
+                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf", "sensorless_ortega", "sensorless_hfi"] {
                                     ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
                                 }
                             });

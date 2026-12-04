@@ -309,7 +309,7 @@ pub fn list_tools() -> Vec<McpTool> {
                 "properties": {
                     "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
                     "motor_slot": { "type": "integer", "description": "Target motor slot (0..3)" },
-                    "sensor_type": { "type": "string", "description": "Sensor driver name (tmag5273, as5600, mt6701, as5048a, as5047p, generic_ssi, qei, hall, sensorless_bemf, none)" },
+                    "sensor_type": { "type": "string", "description": "Sensor driver name (tmag5273, as5600, mt6701, as5048a, as5047p, generic_ssi, qei, hall, sensorless_bemf, sensorless_ortega, sensorless_hfi, none)" },
                     "bus_addr_or_cs": { "type": "integer", "description": "7-bit I2C address or SPI CS index" },
                     "board_name": { "type": "string", "description": "Board name for INI profile (default: miniata-stm32h5)" },
                     "profile_name": { "type": "string", "description": "Profile name for INI file (default: default)" },
