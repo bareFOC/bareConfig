@@ -46,6 +46,8 @@ pub struct HomeState {
     pub new_project_driver: String,
     pub new_project_sensor: String,
     pub new_project_bus: String,
+    /// Static 7-bit BareBoot I2C address (`0x08..=0x77`) written to the `BBADDR01` slot.
+    pub new_project_static_addr: u8,
 }
 
 impl Default for HomeState {
@@ -62,6 +64,7 @@ impl Default for HomeState {
             new_project_driver: "drv8311".to_string(),
             new_project_sensor: "mt6701_ssi".to_string(),
             new_project_bus: "uart".to_string(),
+            new_project_static_addr: 0x20,
         }
     }
 }
@@ -89,18 +92,24 @@ impl HomeState {
             } else {
                 "stm32h5"
             };
+            // Emit the unified `[communication host]` port schema. `protocol` drives
+            // BareBoot's compile-time `host_i2c` / `host_i3c` transport selection;
+            // `address` is the static 7-bit I2C address provisioned into BBADDR01.
+            let addr = self.new_project_static_addr.clamp(0x08, 0x77);
+            let bus = self.new_project_bus.to_ascii_lowercase();
+            let comm = match bus.as_str() {
+                "i2c" => format!(
+                    "[communication host]\nprotocol: i2c\nperipheral: I2C2\nrole: target\nbootloader: true\nscl_pin: PB3\nsda_pin: PB4\naddress: 0x{addr:02X}\n"
+                ),
+                "i3c" => format!(
+                    "[communication host]\nprotocol: i3c\nperipheral: I3C2\nrole: target\nbootloader: true\nscl_pin: PB3\nsda_pin: PB4\nbitrate: 1000000\naddress: 0x{addr:02X}\n"
+                ),
+                "can" => "[communication host]\nprotocol: can\nperipheral: FDCAN1\nrole: target\nbootloader: true\ntx_pin: PB9\nrx_pin: PB8\nbitrate: 1000000\n".to_string(),
+                "usb" => "[communication host]\nprotocol: usb\nrole: target\nbootloader: true\n".to_string(),
+                _ => "[communication host]\nprotocol: uart\nperipheral: USART1\nrole: target\nbootloader: true\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 250000\n".to_string(),
+            };
             format!(
-                r#"[board]
-name: {name}
-family: {family}
-mcu: {mcu}
-system_clock_hz: 250000000
-
-[bareboot]
-boot_window_ms: 250
-transport: {}
-"#,
-                self.new_project_bus
+                "[board]\nname: {name}\nfamily: {family}\nmcu: {mcu}\nsystem_clock_hz: 250000000\n\n{comm}\n[bootloader]\nboot_window_ms: 250\n"
             )
         } else {
             format!(
@@ -531,11 +540,23 @@ cs_pin: !PA11
                         egui::ComboBox::from_id_salt("modal_boot_bus_select")
                             .selected_text(&self.new_project_bus)
                             .show_ui(ui, |ui| {
-                                for bus in ["uart", "can", "i2c", "usb"] {
+                                for bus in ["uart", "i2c", "i3c", "can", "usb"] {
                                     ui.selectable_value(&mut self.new_project_bus, bus.to_string(), bus);
                                 }
                             });
                         ui.end_row();
+
+                        if matches!(self.new_project_bus.as_str(), "i2c" | "i3c") {
+                            ui.label(RichText::new("Static Address:").color(text_muted));
+                            ui.horizontal(|ui| {
+                                let mut addr = self.new_project_static_addr as i32;
+                                if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
+                                    self.new_project_static_addr = addr as u8;
+                                }
+                                ui.label(RichText::new("7-bit, BBADDR01 slot").size(11.0).color(text_muted));
+                            });
+                            ui.end_row();
+                        }
                     } else {
                         ui.label(RichText::new("Gate Driver:").color(text_muted));
                         egui::ComboBox::from_id_salt("modal_gate_drv_select")
@@ -551,7 +572,7 @@ cs_pin: !PA11
                         egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
                             .selected_text(&self.new_project_sensor)
                             .show_ui(ui, |ui| {
-                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall"] {
+                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf"] {
                                     ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
                                 }
                             });
@@ -611,5 +632,30 @@ mod tests {
         state.new_project_is_bareboot = true;
         let boot_cfg = state.generate_starter_cfg();
         assert!(crate::bsp::schema::parse_bareboot_cfg(&boot_cfg).is_ok());
+    }
+
+    #[test]
+    fn test_bareboot_i2c_static_address_starter_cfg() {
+        let mut state = HomeState::default();
+        state.new_project_is_bareboot = true;
+        state.new_project_bus = "i2c".to_string();
+        state.new_project_static_addr = 0x21;
+        let cfg = state.generate_starter_cfg();
+        assert!(cfg.contains("protocol: i2c"));
+        assert!(cfg.contains("peripheral: I2C2"));
+        assert!(cfg.contains("address: 0x21"));
+        assert!(crate::bsp::schema::parse_bareboot_cfg(&cfg).is_ok());
+    }
+
+    #[test]
+    fn test_bareboot_i3c_starter_cfg() {
+        let mut state = HomeState::default();
+        state.new_project_is_bareboot = true;
+        state.new_project_bus = "i3c".to_string();
+        state.new_project_static_addr = 0x40;
+        let cfg = state.generate_starter_cfg();
+        assert!(cfg.contains("protocol: i3c"));
+        assert!(cfg.contains("peripheral: I3C2"));
+        assert!(crate::bsp::schema::parse_bareboot_cfg(&cfg).is_ok());
     }
 }

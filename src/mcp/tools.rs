@@ -171,14 +171,16 @@ pub fn list_tools() -> Vec<McpTool> {
         },
         McpTool {
             name: "bareconfig_flash".to_string(),
-            description: "Deploy firmware or Katapult bootloader binary via probe-rs SWD or Katapult over UART/I2C/CAN with optional Sector 15 NVM preservation.".to_string(),
+            description: "Deploy firmware or Katapult bootloader binary via probe-rs SWD or Katapult over UART/I2C/CAN with optional Sector 15 NVM preservation. For native I2C BareBoot builds, `static_addr` corresponds to the BBADDR01 flash-slot patch applied by flash_bareboot_swd.py --addr and handed to BareFOC via SoftResetMailbox.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "required": ["chip_name"],
                 "properties": {
                     "chip_name": { "type": "string", "description": "Target microcontroller part number (e.g. stm32h503kbu6)" },
                     "target_bin": { "type": "string", "description": "Optional path to firmware/bootloader binary" },
-                    "preserve_nvm": { "type": "boolean", "default": true, "description": "Whether to preserve Sector 15 calibration NVM flash settings" }
+                    "preserve_nvm": { "type": "boolean", "default": true, "description": "Whether to preserve Sector 15 calibration NVM flash settings" },
+                    "peripheral": { "type": "string", "enum": ["I2C1", "I2C2", "I3C1", "I3C2"], "description": "BareBoot host peripheral; I2C2 uses PB3/PB4 AF8, I2C1 uses PB6/PB7 AF4 (I3C uses AF3)" },
+                    "static_addr": { "type": "integer", "minimum": 8, "maximum": 119, "description": "Static 7-bit I2C address (0x08..=0x77) patched into the BBADDR01 slot via flash_bareboot_swd.py --addr; BareFOC adopts it from SoftResetMailbox and persists to NVM" }
                 }
             }),
         },
@@ -218,7 +220,8 @@ pub fn list_tools() -> Vec<McpTool> {
                     "baud": { "type": "integer", "description": "UART baud rate (default: 250000)" },
                     "chip": { "type": "string", "description": "Target MCU chip for probe-rs (default: stm32h503kbu6)" },
                     "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
-                    "bus_address": { "type": "integer", "description": "I2C/I3C 7-bit bus address (default: 0x40)" }
+                    "bus_address": { "type": "integer", "description": "I2C/I3C 7-bit bus address (default: 0x40); in native I2C builds this is the static BBADDR01 address (0x08..=0x77, e.g. 0x20/0x21)" },
+                    "peripheral": { "type": "string", "enum": ["I2C1", "I2C2", "I3C1", "I3C2"], "description": "Optional BareBoot/BareFOC host peripheral metadata (I2C2: PB3/PB4 AF8, I2C1: PB6/PB7 AF4); compile-time selection is protocol: i2c|i3c / bus_i2c" }
                 }
             }),
         },
@@ -306,7 +309,7 @@ pub fn list_tools() -> Vec<McpTool> {
                 "properties": {
                     "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
                     "motor_slot": { "type": "integer", "description": "Target motor slot (0..3)" },
-                    "sensor_type": { "type": "string", "description": "Sensor driver name (tmag5273, as5600, mt6701, as5048a, as5047p, generic_ssi, none)" },
+                    "sensor_type": { "type": "string", "description": "Sensor driver name (tmag5273, as5600, mt6701, as5048a, as5047p, generic_ssi, qei, hall, sensorless_bemf, none)" },
                     "bus_addr_or_cs": { "type": "integer", "description": "7-bit I2C address or SPI CS index" },
                     "board_name": { "type": "string", "description": "Board name for INI profile (default: miniata-stm32h5)" },
                     "profile_name": { "type": "string", "description": "Profile name for INI file (default: default)" },
@@ -446,6 +449,13 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
             };
             let preserve_nvm = arguments.get("preserve_nvm").and_then(|v| v.as_bool()).unwrap_or(true);
             let target_bin = arguments.get("target_bin").and_then(|v| v.as_str());
+            let peripheral = arguments.get("peripheral").and_then(|v| v.as_str());
+            let static_addr = arguments.get("static_addr").and_then(|v| v.as_u64()).map(|a| a as u8);
+            if let Some(addr) = static_addr {
+                if !(0x08..=0x77).contains(&addr) {
+                    return ToolCallResult::error("static_addr must be a 7-bit I2C address in 0x08..=0x77");
+                }
+            }
 
             if let Some(bin_path) = target_bin.filter(|p| !p.trim().is_empty()) {
                 let (tx, rx) = mpsc::channel();
@@ -463,11 +473,21 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                         _ => {}
                     }
                 }
+                let mut logs = logs;
+                if let Some(addr) = static_addr {
+                    logs.push(format!(
+                        "BBADDR01 slot patch: flash_bareboot_swd.py --addr 0x{:02X} on {}; SoftResetMailbox hands node_id + BUS_TYPE_I2C to BareFOC",
+                        addr,
+                        peripheral.unwrap_or("I2C2")
+                    ));
+                }
                 let resp = json!({
                     "status": "flash_successful",
                     "chip": chip,
                     "binary": bin_path,
                     "preserve_nvm": preserve_nvm,
+                    "peripheral": peripheral,
+                    "static_addr": static_addr.map(|a| format!("0x{a:02X}")),
                     "sector_15_action": if preserve_nvm { "PRESERVED_UNCHANGED" } else { "OVERWRITTEN_TO_DEFAULTS" },
                     "logs": logs
                 });
@@ -479,6 +499,8 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                 "chip": chip,
                 "binary": "firmware.bin",
                 "preserve_nvm": preserve_nvm,
+                "peripheral": peripheral,
+                "static_addr": static_addr.map(|a| format!("0x{a:02X}")),
                 "sector_15_action": if preserve_nvm { "PRESERVED_UNCHANGED" } else { "OVERWRITTEN_TO_DEFAULTS" }
             });
             ToolCallResult::text(resp.to_string())
@@ -1090,6 +1112,31 @@ mod tests {
         }));
         let ToolContent::Text { text } = &res_wipe.content[0];
         assert!(text.contains("OVERWRITTEN_TO_DEFAULTS"));
+    }
+
+    #[test]
+    fn test_bareconfig_flash_static_i2c_address_schema() {
+        let tools = list_tools();
+        let flash = tools.iter().find(|t| t.name == "bareconfig_flash").unwrap();
+        let props = flash.input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("peripheral"));
+        assert!(props.contains_key("static_addr"));
+
+        let res = execute_tool("bareconfig_flash", &json!({
+            "chip_name": "STM32H503",
+            "peripheral": "I2C2",
+            "static_addr": 0x20
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("0x20"));
+        assert!(text.contains("I2C2"));
+
+        let invalid = execute_tool("bareconfig_flash", &json!({
+            "chip_name": "STM32H503",
+            "static_addr": 0x03
+        }));
+        assert_eq!(invalid.is_error, Some(true));
     }
 
     #[test]
