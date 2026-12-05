@@ -826,11 +826,11 @@ pub fn render_joint_setup(
     // -------------------------------------------------------------------------
     // 2. MAIN 2-PANE SPLIT (Left 52% Config + Homing | Right 48% Schematic + Nudge)
     // -------------------------------------------------------------------------
-    let two_pane = body_rect.width() >= 760.0;
+    let two_pane = body_rect.width() >= 780.0;
     if two_pane {
-        let col_gap = 14.0;
+        let col_gap = 12.0;
         let left_w = ((body_rect.width() - col_gap) * 0.52).floor();
-        let right_w = (body_rect.width() - col_gap - left_w).max(280.0);
+        let right_w = (body_rect.width() - col_gap - left_w).floor().max(260.0);
         let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(left_w, body_rect.height()));
         let right_rect = Rect::from_min_size(
             Pos2::new(left_rect.right() + col_gap, body_rect.top()),
@@ -842,9 +842,11 @@ pub fn render_joint_setup(
                 .fill(surface)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(18))
+                .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((left_w - 36.0).max(120.0), (body_rect.height() - 36.0).max(120.0)));
+                    let inner_w = (left_w - 34.0).max(160.0);
+                    ui.set_min_size(Vec2::new(inner_w, (body_rect.height() - 34.0).max(120.0)));
+                    ui.set_max_width(inner_w);
                     egui::ScrollArea::vertical()
                         .id_salt("joints_left_scroll")
                         .auto_shrink([false, false])
@@ -862,9 +864,11 @@ pub fn render_joint_setup(
                 .fill(surface)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(18))
+                .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((right_w - 36.0).max(120.0), (body_rect.height() - 36.0).max(120.0)));
+                    let inner_w = (right_w - 34.0).max(160.0);
+                    ui.set_min_size(Vec2::new(inner_w, (body_rect.height() - 34.0).max(120.0)));
+                    ui.set_max_width(inner_w);
                     egui::ScrollArea::vertical()
                         .id_salt("joints_right_scroll")
                         .auto_shrink([false, false])
@@ -882,12 +886,17 @@ pub fn render_joint_setup(
                 .id_salt("joints_compact_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let content_w = (ui.available_width() - 4.0).max(240.0);
+                    ui.set_max_width(content_w);
+                    let card_inner = (content_w - 34.0).max(180.0);
                     Frame::new()
                         .fill(surface)
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
+                            ui.set_width(card_inner);
+                            ui.set_max_width(card_inner);
                             render_joint_builder_pane(
                                 state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
                                 accent, success, warning,
@@ -900,6 +909,8 @@ pub fn render_joint_setup(
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
+                            ui.set_width(card_inner);
+                            ui.set_max_width(card_inner);
                             render_kinematics_and_nudge_pane(
                                 state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
                                 accent, success, warning,
@@ -910,7 +921,7 @@ pub fn render_joint_setup(
     }
 
     // -------------------------------------------------------------------------
-    // 3. PINNED BOTTOM ACTION BAR
+    // 3. PINNED BOTTOM ACTION BAR (Responsive — CTA buttons never clip)
     // -------------------------------------------------------------------------
     let has_conflict = conflict_msg.is_some();
     ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
@@ -918,11 +929,19 @@ pub fn render_joint_setup(
             .fill(surface)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 8))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width((footer_rect.width() - 28.0).max(200.0));
+                let inner_w = (footer_rect.width() - 26.0).max(200.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                let save_w = if inner_w < 480.0 { 136.0 } else { 202.0 };
+                let drive_w = if inner_w < 480.0 { 142.0 } else { 182.0 };
+                let mid_w = inner_w - save_w - drive_w - 24.0;
+
                 ui.horizontal(|ui| {
-                    let save_label = if state.dirty {
+                    let save_label = if inner_w < 480.0 {
+                        if state.dirty { "Save Joints *" } else { "Save Joints" }
+                    } else if state.dirty {
                         "Save Joints to Board & Profile *"
                     } else {
                         "Save Joints to Board & Profile"
@@ -930,43 +949,59 @@ pub fn render_joint_setup(
                     let highlight = state.dirty && !has_conflict;
                     let save_btn = egui::Button::new(
                         RichText::new(save_label)
-                            .size(12.5)
+                            .size(12.0)
                             .strong()
                             .color(if highlight { theme.primary_content() } else { text_main }),
                     )
                     .fill(if highlight { theme.primary() } else { theme.base_100() })
                     .stroke(Stroke::new(1.0, if highlight { theme.primary() } else { border }))
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add_enabled(!has_conflict, save_btn).clicked() {
+                    if ui
+                        .add_enabled_ui(!has_conflict, |ui| ui.add_sized([save_w, 34.0], save_btn))
+                        .inner
+                        .clicked()
+                    {
                         state.save_joints_and_profile(cal, worker);
                     }
 
-                    ui.add_space(10.0);
-                    if !state.save_status.is_empty() {
-                        ui.label(RichText::new(&state.save_status).size(12.0).color(success));
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "Coupling Mask 0x{:02X} · saves kinematics, ramps & homing to flash NVM + INI",
-                                state.total_coupling_mask()
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(text_muted),
+                    if mid_w >= 80.0 {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(mid_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(mid_w);
+                                let fallback = format!(
+                                    "Coupling Mask 0x{:02X} · saves kinematics, ramps & homing to flash NVM + INI",
+                                    state.total_coupling_mask()
+                                );
+                                let (txt, col) = if !state.save_status.is_empty() {
+                                    (state.save_status.as_str(), success)
+                                } else {
+                                    (fallback.as_str(), text_muted)
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(txt).monospace().size(11.0).color(col)).truncate(),
+                                );
+                            },
                         );
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let drive_lbl = if inner_w < 480.0 {
+                            "Drive & Scope ->"
+                        } else {
+                            "Open Drive & Live Scope"
+                        };
                         let drive_btn = egui::Button::new(
-                            RichText::new("Open Drive & Live Scope")
-                                .size(12.5)
+                            RichText::new(drive_lbl)
+                                .size(12.0)
                                 .strong()
                                 .color(theme.primary_content()),
                         )
                         .fill(theme.primary())
                         .stroke(Stroke::new(1.0, theme.primary()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([186.0, 34.0], drive_btn).clicked() {
+                        if ui.add_sized([drive_w, 34.0], drive_btn).clicked() {
                             state.stop_inline_nudge(worker);
                             action = JointSetupAction::OpenDrive;
                         }
@@ -997,36 +1032,64 @@ fn render_joint_rail(
     let can_add_1 = state.can_add_1dof(cal);
     let can_add_2 = state.can_add_2dof(cal);
 
-    ui.horizontal(|ui| {
-        for idx in 0..state.joints.len() {
-            let j = &state.joints[idx];
-            let active = state.selected_joint == idx;
-            let dof_tag = if j.dof == JointDof::TwoDof {
-                "2-DOF"
-            } else if JointSetupState::joint_is_sensorless(j, cal) {
-                "1-DOF · OL"
-            } else {
-                "1-DOF"
-            };
-            let label = format!("J{idx} · {} ({dof_tag})", j.name);
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .size(12.5)
-                    .strong()
-                    .color(if active { theme.primary_content() } else { text_main }),
-            )
-            .fill(if active { theme.primary() } else { surface })
-            .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(110.0, 34.0));
-            if ui.add(btn).clicked() {
-                state.stop_inline_nudge(worker);
-                state.selected_joint = idx;
-            }
-        }
+    let full_rect = ui.available_rect_before_wrap();
+    let show_budget_text = full_rect.width() >= 640.0;
+    let right_w = if enabled_total >= 2 {
+        if show_budget_text { 326.0 } else { 176.0 }
+    } else if show_budget_text {
+        236.0
+    } else {
+        92.0
+    };
+    let left_w = (full_rect.width() - right_w - 8.0).max(120.0);
+    let left_rect = Rect::from_min_size(full_rect.min, Vec2::new(left_w, full_rect.height()));
+    let right_rect = Rect::from_min_size(
+        Pos2::new(left_rect.right() + 8.0, full_rect.top()),
+        Vec2::new((full_rect.width() - left_w - 8.0).max(88.0), full_rect.height()),
+    );
+    ui.allocate_rect(full_rect, egui::Sense::hover());
 
+    // Left: horizontally scrollable joint selector tabs (never pushes right controls off-screen)
+    ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("joints_rail_tabs_hscroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for idx in 0..state.joints.len() {
+                        let j = &state.joints[idx];
+                        let active = state.selected_joint == idx;
+                        let dof_tag = if j.dof == JointDof::TwoDof {
+                            "2-DOF"
+                        } else if JointSetupState::joint_is_sensorless(j, cal) {
+                            "1-DOF · OL"
+                        } else {
+                            "1-DOF"
+                        };
+                        let label = format!("J{idx} · {} ({dof_tag})", j.name);
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(if active { theme.primary_content() } else { text_main }),
+                        )
+                        .fill(if active { theme.primary() } else { surface })
+                        .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(104.0, 34.0));
+                        if ui.add(btn).clicked() {
+                            state.stop_inline_nudge(worker);
+                            state.selected_joint = idx;
+                        }
+                    }
+                });
+            });
+    });
+
+    // Right: pinned Motor Budget + Add Joint controls
+    ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // + 2-DOF Joint button (only on boards with >= 2 enabled motors; requires >= 2 free motors)
+            ui.spacing_mut().item_spacing.x = 6.0;
             if enabled_total >= 2 {
                 let add2 = egui::Button::new(
                     RichText::new("+ 2-DOF")
@@ -1037,15 +1100,16 @@ fn render_joint_rail(
                 .fill(surface)
                 .stroke(Stroke::new(1.0, if can_add_2 { accent } else { border }))
                 .corner_radius(CornerRadius::same(6));
-                let r2 = ui.add_enabled_ui(can_add_2, |ui| ui.add_sized([80.0, 34.0], add2)).inner;
+                let r2 = ui.add_enabled_ui(can_add_2, |ui| ui.add_sized([76.0, 34.0], add2)).inner;
                 if r2.clicked() {
                     state.add_2dof_joint(cal);
                 } else if !can_add_2 {
-                    r2.on_disabled_hover_text("Requires 2 free enabled motors (free motors by removing or downgrading a joint)");
+                    r2.on_disabled_hover_text(
+                        "Requires 2 free enabled motors (free motors by removing or downgrading a joint)",
+                    );
                 }
             }
 
-            // + 1-DOF Joint button (requires >= 1 free motor)
             let add1 = egui::Button::new(
                 RichText::new("+ 1-DOF")
                     .size(12.0)
@@ -1055,25 +1119,26 @@ fn render_joint_rail(
             .fill(surface)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(6));
-            let r1 = ui.add_enabled_ui(can_add_1, |ui| ui.add_sized([80.0, 34.0], add1)).inner;
+            let r1 = ui.add_enabled_ui(can_add_1, |ui| ui.add_sized([76.0, 34.0], add1)).inner;
             if r1.clicked() {
                 state.add_1dof_joint(cal);
             } else if !can_add_1 {
                 r1.on_disabled_hover_text("All enabled motors on this board are assigned to existing joints");
             }
 
-            ui.add_space(6.0);
-            let budget_txt = if free_count == 0 {
-                format!("Motors: {used_total}/{enabled_total} (full)")
-            } else {
-                format!("Motors: {used_total}/{enabled_total} · {free_count} free")
-            };
-            ui.label(
-                RichText::new(budget_txt)
-                    .monospace()
-                    .size(11.5)
-                    .color(if free_count == 0 { text_muted } else { accent }),
-            );
+            if show_budget_text {
+                let budget_txt = if free_count == 0 {
+                    format!("Motors: {used_total}/{enabled_total} (full)")
+                } else {
+                    format!("Motors: {used_total}/{enabled_total} · {free_count} free")
+                };
+                ui.label(
+                    RichText::new(budget_txt)
+                        .monospace()
+                        .size(11.0)
+                        .color(if free_count == 0 { text_muted } else { accent }),
+                );
+            }
         });
     });
 }
@@ -1096,7 +1161,8 @@ fn render_joint_builder_pane(
 ) {
     let idx = state.selected_joint;
     let total_joints = state.joints.len();
-    let pane_w = ui.available_width().max(260.0);
+    let pane_w = (ui.available_width() - 4.0).max(240.0);
+    ui.set_max_width(pane_w);
     let enabled_motors = cal.enabled_motor_indices();
     let ext_sensors = cal.external_sensor_indices();
     let claimed_by_others = state.claimed_motors_except(Some(idx));
@@ -1134,10 +1200,10 @@ fn render_joint_builder_pane(
         });
         ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Name").size(12.5).color(text_muted));
             if ui
-                .add(egui::TextEdit::singleline(&mut j.name).desired_width((pane_w - 275.0).clamp(110.0, 200.0)))
+                .add(egui::TextEdit::singleline(&mut j.name).desired_width((pane_w - 220.0).clamp(110.0, 190.0)))
                 .changed()
             {
                 dirty = true;
@@ -1206,7 +1272,7 @@ fn render_joint_builder_pane(
         );
         ui.add_space(8.0);
 
-        let combo_motor_w = 148.0;
+        let combo_motor_w: f32 = 148.0;
         let motor_label = |m_idx: usize| -> String {
             if let Some(m) = cal.motors.get(m_idx) {
                 format!("M{m_idx} · {}", m.name)
@@ -1234,12 +1300,12 @@ fn render_joint_builder_pane(
         };
 
         // Axis A / Drive Motor Row
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let lbl = if j.dof == JointDof::TwoDof { "Axis A" } else { "Motor" };
-            ui.add_sized([52.0, 24.0], egui::Label::new(RichText::new(lbl).size(12.0).color(text_muted)));
+            ui.add_sized([50.0, 24.0], egui::Label::new(RichText::new(lbl).size(12.0).color(text_muted)));
             egui::ComboBox::from_id_salt(format!("j_ma_{idx}"))
                 .selected_text(motor_label(j.motor_a))
-                .width(combo_motor_w)
+                .width(combo_motor_w.min(pane_w - 80.0))
                 .show_ui(ui, |ui| {
                     for &m in &enabled_motors {
                         let available_for_a =
@@ -1254,7 +1320,6 @@ fn render_joint_builder_pane(
                         }
                     }
                 });
-            ui.add_space(6.0);
             let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_a);
             ui.label(
                 RichText::new(rotor_txt)
@@ -1267,11 +1332,11 @@ fn render_joint_builder_pane(
         // Axis B Row (2-DOF)
         if j.dof == JointDof::TwoDof {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_sized([52.0, 24.0], egui::Label::new(RichText::new("Axis B").size(12.0).color(text_muted)));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([50.0, 24.0], egui::Label::new(RichText::new("Axis B").size(12.0).color(text_muted)));
                 egui::ComboBox::from_id_salt(format!("j_mb_{idx}"))
                     .selected_text(motor_label(j.motor_b))
-                    .width(combo_motor_w)
+                    .width(combo_motor_w.min(pane_w - 80.0))
                     .show_ui(ui, |ui| {
                         for &m in &enabled_motors {
                             let available_for_b = m == j.motor_b || (!claimed_by_others.contains(&m) && m != j.motor_a);
@@ -1281,7 +1346,6 @@ fn render_joint_builder_pane(
                             }
                         }
                     });
-                ui.add_space(6.0);
                 let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_b);
                 ui.label(
                     RichText::new(rotor_txt)
@@ -1294,9 +1358,9 @@ fn render_joint_builder_pane(
 
         // Optional External Joint Output Sensor (STRICTLY External & Joint Sensors from Board Setup)
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_sized(
-                [52.0, 24.0],
+                [50.0, 24.0],
                 egui::Label::new(RichText::new("Output").size(12.0).color(text_muted)),
             );
             let out_sel_txt = match j.output_sensor {
@@ -1311,7 +1375,7 @@ fn render_joint_builder_pane(
             };
             egui::ComboBox::from_id_salt(format!("j_out_sens_{idx}"))
                 .selected_text(out_sel_txt)
-                .width((pane_w - 196.0).clamp(150.0, 265.0))
+                .width((pane_w - 178.0).clamp(130.0, 250.0))
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_value(&mut j.output_sensor, None, "None (Motor rotor sensor only)")
@@ -1338,7 +1402,7 @@ fn render_joint_builder_pane(
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(5));
             if ui
-                .add_sized([92.0, 24.0], add_ext_btn)
+                .add_sized([90.0, 24.0], add_ext_btn)
                 .on_hover_text("Adds an external sensor in Board Setup and attaches it as this joint's output sensor")
                 .clicked()
             {
@@ -1495,12 +1559,19 @@ fn render_joint_builder_pane(
             };
 
             let card_gap = 8.0;
-            let card_w = ((pane_w - card_gap) / 2.0).max(140.0);
+            let two_col_cards = pane_w >= 310.0;
+            let card_w = if two_col_cards {
+                ((pane_w - card_gap - 2.0) / 2.0).floor().max(130.0)
+            } else {
+                (pane_w - 2.0).max(160.0)
+            };
             let card_h = 60.0;
+            let cols = if two_col_cards { 2 } else { 1 };
 
-            for chunk in presets.chunks(2) {
+            for chunk in presets.chunks(cols) {
                 ui.horizontal(|ui| {
-                    for (ci, &preset) in chunk.iter().enumerate() {
+                    ui.spacing_mut().item_spacing.x = card_gap;
+                    for &preset in chunk {
                         let selected = j.preset == preset;
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
                         let fill = if selected {
@@ -1511,7 +1582,7 @@ fn render_joint_builder_pane(
                             surface
                         };
                         let stroke_col = if selected { accent } else { border };
-                        let painter = ui.painter();
+                        let painter = ui.painter().with_clip_rect(rect);
                         painter.rect_filled(rect, CornerRadius::same(7), fill);
                         painter.rect_stroke(
                             rect,
@@ -1525,7 +1596,7 @@ fn render_joint_builder_pane(
                             Vec2::splat(34.0),
                         );
                         draw_preset_glyph(
-                            painter,
+                            &painter,
                             icon_rect,
                             preset,
                             if selected { accent } else { text_muted },
@@ -1537,14 +1608,14 @@ fn render_joint_builder_pane(
                             Pos2::new(text_x, rect.top() + 13.0),
                             egui::Align2::LEFT_TOP,
                             preset.label(),
-                            egui::FontId::proportional(12.5),
+                            egui::FontId::proportional(12.0),
                             if selected { accent } else { text_main },
                         );
                         painter.text(
                             Pos2::new(text_x, rect.top() + 31.0),
                             egui::Align2::LEFT_TOP,
                             preset.subtitle(),
-                            egui::FontId::proportional(10.5),
+                            egui::FontId::proportional(10.0),
                             text_muted,
                         );
 
@@ -1556,9 +1627,6 @@ fn render_joint_builder_pane(
                                 j.gear_ratio = 6.0;
                             }
                             dirty = true;
-                        }
-                        if ci == 0 && chunk.len() == 2 {
-                            ui.add_space(card_gap - 4.0);
                         }
                     }
                 });
@@ -1775,7 +1843,8 @@ fn render_joint_builder_pane(
             ui.add_space(8.0);
 
             // Mode switcher: Auto-Home vs Manual Teach
-            let tab_w = ((pane_w - 8.0) / 2.0).clamp(120.0, 220.0);
+            let sp = ui.spacing().item_spacing.x;
+            let tab_w = ((pane_w - sp - 2.0) / 2.0).floor().max(105.0);
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (HomingUiTab::AutoHome, "Auto-Home (Hard-Stop)"),
@@ -1784,7 +1853,7 @@ fn render_joint_builder_pane(
                     let active = state.homing_ui_tab == tab;
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .size(12.0)
+                            .size(11.5)
                             .strong()
                             .color(if active { accent } else { text_muted }),
                     )
@@ -1804,7 +1873,9 @@ fn render_joint_builder_pane(
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_min_width((pane_w - 24.0).max(160.0));
+                    let h_inner_w = (pane_w - 26.0).max(160.0);
+                    ui.set_width(h_inner_w);
+                    ui.set_max_width(h_inner_w);
                     match state.homing_ui_tab {
                         HomingUiTab::AutoHome => {
                             egui::Grid::new(format!("j_auto_home_grid_{idx}"))
@@ -1981,12 +2052,13 @@ fn render_joint_builder_pane(
                             );
                             ui.add_space(8.0);
 
-                            // Capture buttons row
-                            let cap_w = ((pane_w - 44.0) / 3.0).clamp(84.0, 148.0);
+                            // Capture buttons row (exact spacing math so 3 buttons never clip)
+                            let cap_sp = ui.spacing().item_spacing.x;
+                            let cap_w = ((h_inner_w - cap_sp * 2.0 - 2.0) / 3.0).floor().max(76.0);
                             ui.horizontal(|ui| {
                                 let home_btn = egui::Button::new(
                                     RichText::new("Set Home (0°)")
-                                        .size(12.0)
+                                        .size(11.5)
                                         .strong()
                                         .color(theme.primary_content()),
                                 )
@@ -2072,7 +2144,7 @@ fn render_joint_builder_pane(
                     ui.add_space(6.0);
 
                     // Direct numeric Soft Travel Limits + Homing Offset summary
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Travel Limits").size(12.0).color(text_muted));
                         if ui
                             .add(
@@ -2099,14 +2171,12 @@ fn render_joint_builder_pane(
                             dirty = true;
                             homing_write_req = true;
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("Offset {:+.1}°", j.homing_offset_rad.to_degrees()))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(text_muted),
-                            );
-                        });
+                        ui.label(
+                            RichText::new(format!("· Offset {:+.1}°", j.homing_offset_rad.to_degrees()))
+                                .monospace()
+                                .size(11.0)
+                                .color(text_muted),
+                        );
                     });
                 });
         }
@@ -2233,7 +2303,8 @@ fn render_kinematics_and_nudge_pane(
         .output_sensor
         .and_then(|s_idx| cal.sensors.get(s_idx))
         .map(|s| (s.slot, s.angle_rad));
-    let pane_w = ui.available_width().max(260.0);
+    let pane_w = (ui.available_width() - 4.0).max(240.0);
+    ui.set_max_width(pane_w);
 
     // -------------------------------------------------------------------------
     // 1. LIVE ANIMATED KINEMATICS & HOMING SCHEMATIC
@@ -2252,7 +2323,7 @@ fn render_kinematics_and_nudge_pane(
 
     let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(pane_w, 186.0), egui::Sense::hover());
     draw_live_kinematics_canvas(
-        ui.painter(),
+        &ui.painter().with_clip_rect(canvas_rect),
         canvas_rect,
         &joint,
         is_sensorless,
@@ -2298,8 +2369,11 @@ fn render_kinematics_and_nudge_pane(
     );
     ui.add_space(10.0);
 
-    // Deadman Nudge Buttons (CCW + CW for 1-DOF, M_a + M_b for 2-DOF)
+    // Deadman Nudge Buttons (exact responsive width math — never clips right edge)
     let mut held_cmd: Option<(usize, i8)> = None;
+    let sp = ui.spacing().item_spacing.x;
+    let stop_w = 66.0;
+    let nudge_w = ((pane_w - stop_w - sp * 2.0 - 2.0) / 2.0).floor().max(84.0);
     ui.horizontal(|ui| {
         let ma = joint.motor_a;
         if joint.dof == JointDof::OneDof {
@@ -2313,7 +2387,7 @@ fn render_kinematics_and_nudge_pane(
             .fill(if ccw_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if ccw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([118.0, 34.0], btn_ccw).is_pointer_button_down_on() {
+            if ui.add_sized([nudge_w, 34.0], btn_ccw).is_pointer_button_down_on() {
                 held_cmd = Some((ma, -1));
             }
 
@@ -2327,7 +2401,7 @@ fn render_kinematics_and_nudge_pane(
             .fill(if cw_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if cw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([118.0, 34.0], btn_cw).is_pointer_button_down_on() {
+            if ui.add_sized([nudge_w, 34.0], btn_cw).is_pointer_button_down_on() {
                 held_cmd = Some((ma, 1));
             }
         } else {
@@ -2341,7 +2415,7 @@ fn render_kinematics_and_nudge_pane(
             .fill(if a_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if a_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([118.0, 34.0], btn_a).is_pointer_button_down_on() {
+            if ui.add_sized([nudge_w, 34.0], btn_a).is_pointer_button_down_on() {
                 held_cmd = Some((ma, 1));
             }
 
@@ -2356,7 +2430,7 @@ fn render_kinematics_and_nudge_pane(
             .fill(if b_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if b_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([118.0, 34.0], btn_b).is_pointer_button_down_on() {
+            if ui.add_sized([nudge_w, 34.0], btn_b).is_pointer_button_down_on() {
                 held_cmd = Some((mb, 1));
             }
         }
@@ -2365,7 +2439,7 @@ fn render_kinematics_and_nudge_pane(
             .fill(theme.base_100())
             .stroke(Stroke::new(1.0, theme.error()))
             .corner_radius(CornerRadius::same(6));
-        if ui.add_sized([68.0, 34.0], stop).clicked() {
+        if ui.add_sized([stop_w, 34.0], stop).clicked() {
             held_cmd = None;
             state.stop_inline_nudge(worker);
         }
@@ -2432,11 +2506,11 @@ fn render_kinematics_and_nudge_pane(
     }
 
     let tile_gap = 8.0;
-    let two_col = ext_indices.len() >= 2 && pane_w >= 310.0;
+    let two_col = ext_indices.len() >= 2 && pane_w >= 340.0;
     let tile_w = if two_col {
-        ((pane_w - tile_gap) / 2.0).max(130.0)
+        ((pane_w - tile_gap - 2.0) / 2.0).floor().max(130.0)
     } else {
-        pane_w
+        (pane_w - 2.0).max(160.0)
     };
     let sel = state.selected_joint;
 
@@ -2462,8 +2536,9 @@ fn render_kinematics_and_nudge_pane(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    let inner_w = (tile_w - 20.0).max(90.0);
+                    let inner_w = (tile_w - 22.0).max(90.0);
                     ui.set_min_size(Vec2::new(inner_w, tile_h - 16.0));
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("S{s_idx} · {}", sensor.name))
@@ -2522,9 +2597,9 @@ fn render_kinematics_and_nudge_pane(
     if two_col {
         for chunk in ext_indices.chunks(2) {
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = tile_gap;
                 render_ext_card(ui, chunk[0]);
                 if chunk.len() == 2 {
-                    ui.add_space(tile_gap - 4.0);
                     render_ext_card(ui, chunk[1]);
                 }
             });
@@ -2633,8 +2708,8 @@ fn draw_live_kinematics_canvas(
         egui::StrokeKind::Inside,
     );
 
-    let vis_center = Pos2::new(rect.left() + (rect.width() * 0.34).clamp(76.0, 118.0), rect.center().y);
-    let info_x = vis_center.x + 74.0;
+    let vis_center = Pos2::new(rect.left() + (rect.width() * 0.28).clamp(64.0, 108.0), rect.center().y);
+    let info_x = (vis_center.x + 68.0).min(rect.right() - 132.0);
     let ma_pos = motor_positions.get(joint.motor_a).copied().unwrap_or(0.0);
     let mb_pos = motor_positions.get(joint.motor_b).copied().unwrap_or(0.0);
 

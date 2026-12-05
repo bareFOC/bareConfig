@@ -146,7 +146,7 @@ pub fn render_oscilloscope(
     ui.add_space(6.0);
 
     // egui_plot Viewport
-    let height = ui.available_height().max(220.0);
+    let height = ui.available_height().max(100.0);
     Plot::new("foc_telemetry_plot")
         .legend(Legend::default())
         .height(height)

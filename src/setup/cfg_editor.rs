@@ -244,9 +244,11 @@ pub fn render_cfg_editor(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let tb_w = ui.available_width().max(220.0);
+                let input_w = (tb_w * 0.34).clamp(140.0, 260.0);
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("File:").color(text_muted));
-                    ui.add(egui::TextEdit::singleline(&mut state.file_path).desired_width(280.0));
+                    ui.add(egui::TextEdit::singleline(&mut state.file_path).desired_width(input_w));
 
                     if ui.button("Open / Load").clicked() {
                         let path = state.file_path.clone();
@@ -269,7 +271,7 @@ pub fn render_cfg_editor(
 
                     egui::ComboBox::from_id_salt("cfg_preset_quickload")
                         .selected_text("Quick-Load Board...")
-                        .width(150.0)
+                        .width(145.0)
                         .show_ui(ui, |ui| {
                             for entry in discovered_boards {
                                 let label = format!("{} ({})", entry.config.board.name, entry.config.board.mcu);
@@ -293,9 +295,9 @@ pub fn render_cfg_editor(
                 });
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Save As:").color(text_muted));
-                    ui.add(egui::TextEdit::singleline(&mut state.save_as_path).desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut state.save_as_path).desired_width(input_w));
                     if ui.button("Save As").clicked() {
                         let target = state.save_as_path.clone();
                         if let Err(err) = state.save_as(&target) {
@@ -306,10 +308,8 @@ pub fn render_cfg_editor(
 
                     ui.checkbox(&mut state.is_bareboot, "bareboot.cfg mode");
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status_col = if state.is_valid { success_color } else { error_color };
-                        ui.label(RichText::new(&state.validation_status).size(11.0).color(status_col));
-                    });
+                    let status_col = if state.is_valid { success_color } else { error_color };
+                    ui.label(RichText::new(&state.validation_status).size(11.0).color(status_col));
                 });
 
                 if !state.inferred_summary.is_empty() {

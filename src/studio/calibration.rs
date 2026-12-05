@@ -1011,6 +1011,9 @@ pub fn render_calibration(
             .id_salt("board_setup_stacked_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let content_w = (ui.available_width() - 4.0).max(260.0);
+                ui.set_max_width(content_w);
+
                 // =============================================================
                 // SECTION 1: MOTORS & HARDWARE (Motor Driver + Bound Rotor Sensor + Diagnostics)
                 // =============================================================
@@ -1020,7 +1023,9 @@ pub fn render_calibration(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 4.0).max(260.0));
+                        let sec_inner_w = (content_w - 34.0).max(220.0);
+                        ui.set_width(sec_inner_w);
+                        ui.set_max_width(sec_inner_w);
 
                         // Section header
                         ui.horizontal(|ui| {
@@ -1055,6 +1060,7 @@ pub fn render_calibration(
                         // Dynamic 1..N Motor Rail
                         render_motor_channel_rail(
                             state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
+                            sec_inner_w,
                         );
 
                         ui.add_space(14.0);
@@ -1062,65 +1068,82 @@ pub fn render_calibration(
                         // 2-Pane Split inside Motors & Hardware:
                         // Left (52%): Driver Enable, Specs, Open-Loop Spin & Auto-Alignment
                         // Right (48%): Selected Motor's Rotor Sensor | Selected Motor's FOC Diagnostics
-                        let avail_w = ui.available_width().max(260.0);
-                        let two_pane = avail_w >= 740.0;
+                        let two_pane = sec_inner_w >= 780.0;
 
                         if two_pane {
-                            let col_gap = 14.0;
-                            let left_w = ((avail_w - col_gap) * 0.52).floor();
-                            let right_w = (avail_w - col_gap - left_w).max(260.0);
+                            let col_gap = 12.0;
+                            let left_w = ((sec_inner_w - col_gap - 2.0) * 0.52).floor();
+                            let right_w = (sec_inner_w - col_gap - 2.0 - left_w).floor().max(240.0);
+                            let left_inner_w = (left_w - 30.0).max(160.0);
+                            let right_inner_w = (right_w - 30.0).max(160.0);
+
                             ui.horizontal_top(|ui| {
-                                ui.allocate_ui(Vec2::new(left_w, 0.0), |ui| {
-                                    Frame::new()
-                                        .fill(theme.base_100())
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::same(14))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width((left_w - 28.0).max(160.0));
-                                            render_motor_bringup_pane(
-                                                state, ui, worker, theme, border, text_main, text_muted, accent,
-                                                success, warning,
-                                            );
-                                        });
-                                });
-                                ui.add_space(col_gap - 4.0);
-                                ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
-                                    Frame::new()
-                                        .fill(theme.base_100())
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::same(14))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width((right_w - 28.0).max(160.0));
-                                            render_motor_right_header(
-                                                state, ui, theme, border, text_main, text_muted, accent,
-                                            );
-                                            ui.add_space(10.0);
-                                            match state.right_tab {
-                                                BoardSetupRightTab::RotorSensor => {
-                                                    render_motor_rotor_sensor_pane(
-                                                        state, ui, worker, theme, surface, border, text_main,
-                                                        text_muted, accent, success, warning,
-                                                    );
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_max_width(left_w);
+                                        Frame::new()
+                                            .fill(theme.base_100())
+                                            .stroke(Stroke::new(1.0, border))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::same(14))
+                                            .show(ui, |ui| {
+                                                ui.set_width(left_inner_w);
+                                                ui.set_max_width(left_inner_w);
+                                                render_motor_bringup_pane(
+                                                    state, ui, worker, theme, border, text_main, text_muted, accent,
+                                                    success, warning,
+                                                );
+                                            });
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_max_width(right_w);
+                                        Frame::new()
+                                            .fill(theme.base_100())
+                                            .stroke(Stroke::new(1.0, border))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::same(14))
+                                            .show(ui, |ui| {
+                                                ui.set_width(right_inner_w);
+                                                ui.set_max_width(right_inner_w);
+                                                render_motor_right_header(
+                                                    state, ui, theme, border, text_main, text_muted, accent,
+                                                );
+                                                ui.add_space(10.0);
+                                                match state.right_tab {
+                                                    BoardSetupRightTab::RotorSensor => {
+                                                        render_motor_rotor_sensor_pane(
+                                                            state, ui, worker, theme, surface, border, text_main,
+                                                            text_muted, accent, success, warning,
+                                                        );
+                                                    }
+                                                    BoardSetupRightTab::MotorDiagnostics => {
+                                                        render_motor_diagnostics_pane(
+                                                            state, vector_scope, ui, theme, surface, border, text_main,
+                                                            text_muted, accent, success, warning,
+                                                        );
+                                                    }
                                                 }
-                                                BoardSetupRightTab::MotorDiagnostics => {
-                                                    render_motor_diagnostics_pane(
-                                                        state, vector_scope, ui, theme, surface, border, text_main,
-                                                        text_muted, accent, success, warning,
-                                                    );
-                                                }
-                                            }
-                                        });
-                                });
+                                            });
+                                    },
+                                );
                             });
                         } else {
+                            let pane_inner_w = (sec_inner_w - 30.0).max(160.0);
                             Frame::new()
                                 .fill(theme.base_100())
                                 .stroke(Stroke::new(1.0, border))
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(Margin::same(14))
                                 .show(ui, |ui| {
+                                    ui.set_width(pane_inner_w);
+                                    ui.set_max_width(pane_inner_w);
                                     render_motor_bringup_pane(
                                         state, ui, worker, theme, border, text_main, text_muted, accent, success,
                                         warning,
@@ -1133,6 +1156,8 @@ pub fn render_calibration(
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(Margin::same(14))
                                 .show(ui, |ui| {
+                                    ui.set_width(pane_inner_w);
+                                    ui.set_max_width(pane_inner_w);
                                     render_motor_right_header(
                                         state, ui, theme, border, text_main, text_muted, accent,
                                     );
@@ -1162,6 +1187,7 @@ pub fn render_calibration(
                 // =============================================================
                 render_external_sensors_section(
                     state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
+                    content_w,
                 );
 
                 ui.add_space(8.0);
@@ -1169,59 +1195,78 @@ pub fn render_calibration(
     });
 
     // -------------------------------------------------------------------------
-    // PINNED BOTTOM ACTION BAR
+    // PINNED BOTTOM ACTION BAR (Responsive — CTA buttons never clip)
     // -------------------------------------------------------------------------
     ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
         Frame::new()
             .fill(surface)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 8))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width((footer_rect.width() - 28.0).max(200.0));
+                let inner_w = (footer_rect.width() - 26.0).max(200.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                let save_w = if inner_w < 460.0 { 138.0 } else { 184.0 };
+                let next_w = if inner_w < 460.0 { 150.0 } else { 186.0 };
+                let mid_w = inner_w - save_w - next_w - 24.0;
+
                 ui.horizontal(|ui| {
-                    let save_label = if state.dirty {
+                    let save_label = if inner_w < 460.0 {
+                        if state.dirty { "Save Board *" } else { "Save Board" }
+                    } else if state.dirty {
                         "Save to Board & Profile *"
                     } else {
                         "Save to Board & Profile"
                     };
                     let save_btn = egui::Button::new(
                         RichText::new(save_label)
-                            .size(12.5)
+                            .size(12.0)
                             .strong()
                             .color(if state.dirty { theme.primary_content() } else { text_main }),
                     )
                     .fill(if state.dirty { theme.primary() } else { theme.base_100() })
                     .stroke(Stroke::new(1.0, if state.dirty { theme.primary() } else { border }))
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([196.0, 34.0], save_btn).clicked() {
+                    if ui.add_sized([save_w, 34.0], save_btn).clicked() {
                         state.save_board_and_profile(worker);
                     }
 
-                    ui.add_space(10.0);
-                    if !state.save_status.is_empty() {
-                        ui.label(RichText::new(&state.save_status).size(12.0).color(success));
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Writes motor drivers, rotor sensors, external sensors & alignment to flash + INI",
-                            )
-                            .size(11.5)
-                            .color(text_muted),
+                    if mid_w >= 80.0 {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(mid_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(mid_w);
+                                let (txt, col) = if !state.save_status.is_empty() {
+                                    (state.save_status.as_str(), success)
+                                } else {
+                                    (
+                                        "Writes motor drivers, rotor sensors, external sensors & alignment to flash + INI",
+                                        text_muted,
+                                    )
+                                };
+                                ui.add(egui::Label::new(RichText::new(txt).size(11.5).color(col)).truncate());
+                            },
                         );
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let next_lbl = if inner_w < 460.0 {
+                            "Joints & Drive ->"
+                        } else {
+                            "Continue to Joints & Drive"
+                        };
                         let next_btn = egui::Button::new(
-                            RichText::new("Continue to Joints & Drive")
-                                .size(12.5)
+                            RichText::new(next_lbl)
+                                .size(12.0)
                                 .strong()
                                 .color(theme.primary_content()),
                         )
                         .fill(theme.primary())
                         .stroke(Stroke::new(1.0, theme.primary()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([196.0, 34.0], next_btn).clicked() {
+                        if ui.add_sized([next_w, 34.0], next_btn).clicked() {
                             state.stop_open_loop(worker);
                             action = CalibrationAction::ContinueToDrive;
                         }
@@ -1245,6 +1290,7 @@ fn render_motor_channel_rail(
     text_muted: egui::Color32,
     success: egui::Color32,
     warning: egui::Color32,
+    avail_w: f32,
 ) {
     let total = state.motors.len();
 
@@ -1261,8 +1307,10 @@ fn render_motor_channel_rail(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 24.0).max(160.0));
-                ui.horizontal(|ui| {
+                let inner_w = (avail_w - 26.0).max(160.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("M0 · {}", m.name))
                             .size(13.5)
@@ -1275,117 +1323,118 @@ fn render_motor_channel_rail(
                             .size(11.5)
                             .color(text_muted),
                     );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (badge, col) = if !m.enabled {
-                            ("Driver Disabled", warning)
-                        } else if !state.motor_has_physical_encoder(0) {
-                            ("Enabled · Open-Loop / Sensorless", text_muted)
-                        } else if m.align_complete {
-                            ("Aligned & Ready", success)
-                        } else {
-                            ("Enabled · Needs Alignment", text_muted)
-                        };
-                        ui.label(RichText::new(badge).monospace().size(11.5).strong().color(col));
-                    });
+                    let (badge, col) = if !m.enabled {
+                        ("Driver Disabled", warning)
+                    } else if !state.motor_has_physical_encoder(0) {
+                        ("Enabled · Open-Loop / Sensorless", text_muted)
+                    } else if m.align_complete {
+                        ("Aligned & Ready", success)
+                    } else {
+                        ("Enabled · Needs Alignment", text_muted)
+                    };
+                    ui.label(RichText::new(format!("· {badge}")).monospace().size(11.5).strong().color(col));
                 });
             });
         return;
     }
 
-    // Multi-motor board (2..N motors): dynamic channel tabs
-    let avail_w = ui.available_width().max(260.0);
+    // Multi-motor board (2..N motors): dynamic channel tabs with horizontal scroll fallback
     let slot_gap = 8.0;
-    let tab_w = ((avail_w - slot_gap * (total.saturating_sub(1) as f32)) / (total as f32)).clamp(112.0, 210.0);
+    let tab_w = ((avail_w - slot_gap * (total.saturating_sub(1) as f32) - 2.0) / (total as f32))
+        .floor()
+        .clamp(112.0, 210.0);
 
-    ui.horizontal(|ui| {
-        for slot in 0..total {
-            let m = &state.motors[slot];
-            let selected = state.selected_motor_slot == slot;
-            let has_enc = state.motor_has_physical_encoder(slot);
-            let rotor_short = state
-                .motor_sensor(slot)
-                .map(|s| s.short_chip.as_str())
-                .unwrap_or("None");
-            let status_txt = if !m.enabled {
-                "Disabled".to_string()
-            } else if !has_enc {
-                rotor_short.to_string()
-            } else if m.align_complete {
-                format!("{rotor_short} · Aligned")
-            } else {
-                rotor_short.to_string()
-            };
+    egui::ScrollArea::horizontal()
+        .id_salt("motor_channel_rail_hscroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = slot_gap;
+                for slot in 0..total {
+                    let m = &state.motors[slot];
+                    let selected = state.selected_motor_slot == slot;
+                    let has_enc = state.motor_has_physical_encoder(slot);
+                    let rotor_short = state
+                        .motor_sensor(slot)
+                        .map(|s| s.short_chip.as_str())
+                        .unwrap_or("None");
+                    let status_txt = if !m.enabled {
+                        "Disabled".to_string()
+                    } else if !has_enc {
+                        rotor_short.to_string()
+                    } else if m.align_complete {
+                        format!("{rotor_short} · Aligned")
+                    } else {
+                        rotor_short.to_string()
+                    };
 
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 42.0), egui::Sense::click());
-            let fill = if selected {
-                theme.primary()
-            } else if resp.hovered() {
-                theme.base_300()
-            } else {
-                theme.base_100()
-            };
-            let stroke_col = if selected {
-                theme.primary()
-            } else if !m.enabled {
-                border
-            } else if m.align_complete {
-                success
-            } else {
-                border
-            };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 42.0), egui::Sense::click());
+                    let fill = if selected {
+                        theme.primary()
+                    } else if resp.hovered() {
+                        theme.base_300()
+                    } else {
+                        theme.base_100()
+                    };
+                    let stroke_col = if selected {
+                        theme.primary()
+                    } else if !m.enabled {
+                        border
+                    } else if m.align_complete {
+                        success
+                    } else {
+                        border
+                    };
 
-            let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(7), fill);
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, stroke_col),
-                egui::StrokeKind::Inside,
-            );
+                    let painter = ui.painter().with_clip_rect(rect);
+                    painter.rect_filled(rect, CornerRadius::same(7), fill);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
 
-            let title_col = if selected {
-                theme.primary_content()
-            } else if !m.enabled {
-                text_muted
-            } else {
-                text_main
-            };
-            let sub_col = if selected {
-                theme.primary_content()
-            } else if !m.enabled {
-                warning
-            } else if m.align_complete {
-                success
-            } else {
-                text_muted
-            };
+                    let title_col = if selected {
+                        theme.primary_content()
+                    } else if !m.enabled {
+                        text_muted
+                    } else {
+                        text_main
+                    };
+                    let sub_col = if selected {
+                        theme.primary_content()
+                    } else if !m.enabled {
+                        warning
+                    } else if m.align_complete {
+                        success
+                    } else {
+                        text_muted
+                    };
 
-            painter.text(
-                Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
-                egui::Align2::LEFT_TOP,
-                format!("M{slot} · {}", m.name),
-                egui::FontId::proportional(12.5),
-                title_col,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 10.0, rect.top() + 24.0),
-                egui::Align2::LEFT_TOP,
-                format!("{status_txt} · {} PP", m.pole_pairs),
-                egui::FontId::monospace(10.5),
-                sub_col,
-            );
+                    painter.text(
+                        Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("M{slot} · {}", m.name),
+                        egui::FontId::proportional(12.5),
+                        title_col,
+                    );
+                    painter.text(
+                        Pos2::new(rect.left() + 10.0, rect.top() + 24.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{status_txt} · {} PP", m.pole_pairs),
+                        egui::FontId::monospace(10.5),
+                        sub_col,
+                    );
 
-            if resp.clicked() && state.selected_motor_slot != slot {
-                state.stop_open_loop(worker);
-                state.selected_motor_slot = slot;
-                state.assign_motor_slot = slot;
-            }
-            if slot + 1 < total {
-                ui.add_space(slot_gap - 4.0);
-            }
-        }
-    });
+                    if resp.clicked() && state.selected_motor_slot != slot {
+                        state.stop_open_loop(worker);
+                        state.selected_motor_slot = slot;
+                        state.assign_motor_slot = slot;
+                    }
+                }
+            });
+        });
     let _ = surface;
 }
 
@@ -1400,8 +1449,9 @@ fn render_motor_right_header(
     accent: egui::Color32,
 ) {
     let slot = state.selected_motor_slot;
-    let pane_w = ui.available_width().max(220.0);
-    let btn_w = ((pane_w - 8.0) / 2.0).clamp(118.0, 220.0);
+    let pane_w = ui.available_width().max(200.0);
+    let sp = ui.spacing().item_spacing.x;
+    let btn_w = ((pane_w - sp - 2.0) / 2.0).floor().max(96.0);
     ui.horizontal(|ui| {
         for (tab, label) in [
             (BoardSetupRightTab::RotorSensor, format!("M{slot} Rotor Sensor")),
@@ -1410,7 +1460,7 @@ fn render_motor_right_header(
             let active = state.right_tab == tab;
             let btn = egui::Button::new(
                 RichText::new(label)
-                    .size(12.5)
+                    .size(12.0)
                     .strong()
                     .color(if active { accent } else { text_muted }),
             )
@@ -1672,41 +1722,37 @@ fn render_motor_bringup_pane(
     // OPEN-LOOP TEST SPIN (DEADMAN HOLD)
     // -------------------------------------------------------------------------
     let is_spinning = state.active_open_loop_motor == Some(slot);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Open-Loop Test Spin")
-                .size(14.5)
-                .strong()
-                .color(text_main),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let status = if is_spinning {
-                if state.active_open_loop_dir < 0 {
-                    "Spinning CCW — watch Rotor & External dials"
-                } else {
-                    "Spinning CW — watch Rotor & External dials"
-                }
-            } else {
-                "Hold to spin & verify encoder response"
-            };
-            ui.label(
-                RichText::new(status)
-                    .size(11.5)
-                    .color(if is_spinning { accent } else { text_muted }),
-            );
-        });
-    });
+    ui.label(
+        RichText::new("Open-Loop Test Spin")
+            .size(14.5)
+            .strong()
+            .color(text_main),
+    );
+    let status = if is_spinning {
+        if state.active_open_loop_dir < 0 {
+            "Spinning CCW — watch Rotor & External dials"
+        } else {
+            "Spinning CW — watch Rotor & External dials"
+        }
+    } else {
+        "Hold CCW / CW to spin & verify encoder response"
+    };
+    ui.label(
+        RichText::new(status)
+            .size(11.5)
+            .color(if is_spinning { accent } else { text_muted }),
+    );
     ui.add_space(8.0);
 
     let mut desired_dir: i8 = 0;
     ui.add_enabled_ui(motor_enabled, |ui| {
         egui::Grid::new(format!("m_ol_sliders_{slot}"))
             .num_columns(2)
-            .spacing([14.0, 8.0])
+            .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.label(RichText::new("Drive Voltage").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
+                    ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(96.0, 210.0);
                     ui.add(
                         egui::Slider::new(&mut state.open_loop_voltage, 0.5..=6.0)
                             .step_by(0.1)
@@ -1717,7 +1763,7 @@ fn render_motor_bringup_pane(
 
                 ui.label(RichText::new("Test Speed").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
+                    ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(96.0, 210.0);
                     ui.add(
                         egui::Slider::new(&mut state.open_loop_speed, 0.5..=15.0)
                             .step_by(0.5)
@@ -1729,13 +1775,14 @@ fn render_motor_bringup_pane(
 
         ui.add_space(10.0);
 
-        let stop_w = 84.0;
-        let dir_w = ((pane_w - stop_w - 16.0) / 2.0).max(88.0);
+        let sp = ui.spacing().item_spacing.x;
+        let stop_w = 78.0;
+        let dir_w = ((pane_w - stop_w - sp * 2.0 - 2.0) / 2.0).floor().max(72.0);
         ui.horizontal(|ui| {
             let ccw_active = is_spinning && state.active_open_loop_dir == -1;
             let ccw_btn = egui::Button::new(
                 RichText::new("Hold CCW")
-                    .size(12.5)
+                    .size(12.0)
                     .strong()
                     .color(if ccw_active { theme.primary_content() } else { text_main }),
             )
@@ -1747,7 +1794,7 @@ fn render_motor_bringup_pane(
             }
 
             let stop_btn = egui::Button::new(
-                RichText::new("STOP").size(12.5).strong().color(theme.error()),
+                RichText::new("STOP").size(12.0).strong().color(theme.error()),
             )
             .fill(theme.base_200())
             .stroke(Stroke::new(1.0, theme.error()))
@@ -1760,7 +1807,7 @@ fn render_motor_bringup_pane(
             let cw_active = is_spinning && state.active_open_loop_dir == 1;
             let cw_btn = egui::Button::new(
                 RichText::new("Hold CW")
-                    .size(12.5)
+                    .size(12.0)
                     .strong()
                     .color(if cw_active { theme.primary_content() } else { text_main }),
             )
@@ -1838,7 +1885,7 @@ fn render_motor_bringup_pane(
         );
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let align_enabled =
                 motor_enabled && state.safety_gate_confirmed && !state.motors[slot].align_in_progress;
             let align_label = if state.motors[slot].align_in_progress {
@@ -1872,7 +1919,6 @@ fn render_motor_bringup_pane(
 
             let m = &state.motors[slot];
             if m.align_complete {
-                ui.add_space(8.0);
                 let dir_str = if m.direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
                 ui.label(
                     RichText::new(format!(
@@ -2208,6 +2254,7 @@ fn render_external_sensors_section(
     accent: egui::Color32,
     success: egui::Color32,
     warning: egui::Color32,
+    content_w: f32,
 ) {
     let ext_indices = state.external_sensor_indices();
 
@@ -2217,51 +2264,80 @@ fn render_external_sensors_section(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(260.0));
+            let sec_inner_w = (content_w - 34.0).max(220.0);
+            ui.set_width(sec_inner_w);
+            ui.set_max_width(sec_inner_w);
 
-            // Header Row
-            ui.horizontal(|ui| {
-                icons::render_icon(ui, "compass", 16.0, accent);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("External & Joint Sensors")
-                        .size(15.5)
+            // Responsive Header Row
+            let render_actions = |state: &mut CalibrationState, ui: &mut Ui| {
+                let add_btn = egui::Button::new(
+                    RichText::new("+ Add External Sensor")
+                        .size(12.0)
                         .strong()
-                        .color(text_main),
-                );
-                ui.label(
-                    RichText::new(format!("({} port{})", ext_indices.len(), if ext_indices.len() == 1 { "" } else { "s" }))
-                        .monospace()
-                        .size(11.5)
-                        .color(text_muted),
-                );
+                        .color(accent),
+                )
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, accent))
+                .corner_radius(CornerRadius::same(5));
+                if ui.add_sized([152.0, 28.0], add_btn).clicked() {
+                    state.add_external_sensor(worker);
+                }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let add_btn = egui::Button::new(
-                        RichText::new("+ Add External Sensor")
-                            .size(12.0)
-                            .strong()
-                            .color(accent),
-                    )
+                let scan_lbl = if state.scan_in_progress { "Scanning..." } else { "Scan Buses" };
+                let scan_btn = egui::Button::new(RichText::new(scan_lbl).size(12.0).color(text_main))
                     .fill(theme.base_100())
-                    .stroke(Stroke::new(1.0, accent))
+                    .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(5));
-                    if ui.add_sized([152.0, 28.0], add_btn).clicked() {
-                        state.add_external_sensor(worker);
-                    }
+                if ui.add_enabled(!state.scan_in_progress, scan_btn).clicked() {
+                    state.scan_in_progress = true;
+                    state.scan_status = "Scanning I2C & SPI buses...".to_string();
+                    worker.send(WorkerCommand::ScanSensors { node_id: 1 });
+                }
+            };
 
-                    let scan_lbl = if state.scan_in_progress { "Scanning..." } else { "Scan Buses" };
-                    let scan_btn = egui::Button::new(RichText::new(scan_lbl).size(12.0).color(text_main))
-                        .fill(theme.base_100())
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(5));
-                    if ui.add_enabled(!state.scan_in_progress, scan_btn).clicked() {
-                        state.scan_in_progress = true;
-                        state.scan_status = "Scanning I2C & SPI buses...".to_string();
-                        worker.send(WorkerCommand::ScanSensors { node_id: 1 });
-                    }
+            if sec_inner_w >= 620.0 {
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "compass", 16.0, accent);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("External & Joint Sensors")
+                            .size(15.5)
+                            .strong()
+                            .color(text_main),
+                    );
+                    ui.label(
+                        RichText::new(format!("({} port{})", ext_indices.len(), if ext_indices.len() == 1 { "" } else { "s" }))
+                            .monospace()
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_actions(state, ui);
+                    });
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "compass", 16.0, accent);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("External & Joint Sensors")
+                            .size(15.5)
+                            .strong()
+                            .color(text_main),
+                    );
+                    ui.label(
+                        RichText::new(format!("({} port{})", ext_indices.len(), if ext_indices.len() == 1 { "" } else { "s" }))
+                            .monospace()
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    render_actions(state, ui);
+                });
+            }
 
             ui.add_space(3.0);
             ui.label(
@@ -2283,45 +2359,44 @@ fn render_external_sensors_section(
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(Margin::symmetric(16, 14))
                     .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 32.0).max(200.0));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "No external or joint output sensors configured yet. Add an I2C/SPI sensor (e.g. AS5600, MT6701, TMAG5273) to read live joint output telemetry.",
-                                )
-                                .size(12.0)
-                                .color(text_muted),
-                            );
-                        });
+                        let empty_w = (sec_inner_w - 34.0).max(180.0);
+                        ui.set_width(empty_w);
+                        ui.set_max_width(empty_w);
+                        ui.label(
+                            RichText::new(
+                                "No external or joint output sensors configured yet. Add an I2C/SPI sensor (e.g. AS5600, MT6701, TMAG5273) to read live joint output telemetry.",
+                            )
+                            .size(12.0)
+                            .color(text_muted),
+                        );
                     });
                 return;
             }
 
-            // Adaptive 1-up / 2-col / 3-col grid of External Sensor live cards
-            let avail_w = ui.available_width().max(240.0);
+            // Adaptive 1-up / 2-col / 3-col grid of External Sensor live cards (zero double-spacing!)
             let tile_gap = 10.0;
-            let cols = if ext_indices.len() >= 3 && avail_w >= 860.0 {
+            let cols = if ext_indices.len() >= 3 && sec_inner_w >= 860.0 {
                 3
-            } else if ext_indices.len() >= 2 && avail_w >= 520.0 {
+            } else if ext_indices.len() >= 2 && sec_inner_w >= 540.0 {
                 2
             } else {
                 1
             };
-            let tile_w = ((avail_w - tile_gap * ((cols - 1) as f32)) / (cols as f32)).floor();
+            let tile_w = ((sec_inner_w - tile_gap * ((cols - 1) as f32) - 2.0) / (cols as f32))
+                .floor()
+                .max(200.0);
 
             let mut remove_idx: Option<usize> = None;
 
             for chunk in ext_indices.chunks(cols) {
                 ui.horizontal_top(|ui| {
-                    for (pos, &s_idx) in chunk.iter().enumerate() {
+                    ui.spacing_mut().item_spacing.x = tile_gap;
+                    for &s_idx in chunk {
                         if render_external_sensor_card(
                             state, s_idx, tile_w, ui, worker, theme, surface, border, text_main, text_muted,
                             accent, success, warning,
                         ) {
                             remove_idx = Some(s_idx);
-                        }
-                        if pos + 1 < chunk.len() {
-                            ui.add_space(tile_gap - 4.0);
                         }
                     }
                 });
@@ -2570,54 +2645,100 @@ fn render_motor_diagnostics_pane(
     });
     ui.add_space(6.0);
 
-    // Compact 4-metric readout row
+    // Compact 4-metric readout row (responsive 2x2 when pane is narrow)
+    let diag_w = ui.available_width().max(200.0);
     Frame::new()
         .fill(surface)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 24.0).max(160.0));
-            egui::Grid::new(format!("m_diag_metrics_{slot}"))
-                .num_columns(4)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Rotor").size(10.5).color(text_muted));
-                    ui.label(RichText::new("Current Iq / Id").size(10.5).color(text_muted));
-                    ui.label(RichText::new("Bus Supply").size(10.5).color(text_muted));
-                    ui.label(RichText::new("MOSFET Temp").size(10.5).color(text_muted));
-                    ui.end_row();
+            let inner_w = (diag_w - 26.0).max(160.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            let temp_col = if state.last_temp_mosfet > 75.0 { warning } else { success };
+            if inner_w >= 380.0 {
+                egui::Grid::new(format!("m_diag_metrics_{slot}"))
+                    .num_columns(4)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Rotor").size(10.5).color(text_muted));
+                        ui.label(RichText::new("Current Iq / Id").size(10.5).color(text_muted));
+                        ui.label(RichText::new("Bus Supply").size(10.5).color(text_muted));
+                        ui.label(RichText::new("MOSFET Temp").size(10.5).color(text_muted));
+                        ui.end_row();
 
-                    ui.label(
-                        RichText::new(format!("{deg:5.1}° · {rpm:.0} RPM"))
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(text_main),
-                    );
-                    ui.label(
-                        RichText::new(format!("{:+.2} / {:+.2} A", m.live_iq, m.live_id))
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(accent),
-                    );
-                    ui.label(
-                        RichText::new(format!("{:.2} V · {:.2} A", state.last_bus_voltage, state.last_bus_current))
-                            .monospace()
-                            .size(11.5)
-                            .color(text_main),
-                    );
-                    let temp_col = if state.last_temp_mosfet > 75.0 { warning } else { success };
-                    ui.label(
-                        RichText::new(format!("{:.1} °C", state.last_temp_mosfet))
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(temp_col),
-                    );
-                    ui.end_row();
-                });
+                        ui.label(
+                            RichText::new(format!("{deg:5.1}° · {rpm:.0} RPM"))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(text_main),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:+.2} / {:+.2} A", m.live_iq, m.live_id))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.2} V · {:.2} A", state.last_bus_voltage, state.last_bus_current))
+                                .monospace()
+                                .size(11.0)
+                                .color(text_main),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1} °C", state.last_temp_mosfet))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(temp_col),
+                        );
+                        ui.end_row();
+                    });
+            } else {
+                egui::Grid::new(format!("m_diag_metrics_compact_{slot}"))
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Rotor").size(10.5).color(text_muted));
+                        ui.label(RichText::new("Current Iq / Id").size(10.5).color(text_muted));
+                        ui.end_row();
+                        ui.label(
+                            RichText::new(format!("{deg:5.1}° · {rpm:.0} RPM"))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(text_main),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:+.2} / {:+.2} A", m.live_iq, m.live_id))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Bus Supply").size(10.5).color(text_muted));
+                        ui.label(RichText::new("MOSFET Temp").size(10.5).color(text_muted));
+                        ui.end_row();
+                        ui.label(
+                            RichText::new(format!("{:.2} V · {:.2} A", state.last_bus_voltage, state.last_bus_current))
+                                .monospace()
+                                .size(11.0)
+                                .color(text_main),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1} °C", state.last_temp_mosfet))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(temp_col),
+                        );
+                        ui.end_row();
+                    });
+            }
         });
 
     ui.add_space(8.0);

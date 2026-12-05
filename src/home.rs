@@ -5,7 +5,7 @@
 //! - Side-by-side Offline Simulation vs. Physical Hardware connection cards
 //! - Dynamic Any-Board Library with `Import / Paste .cfg`, `+ Custom Board` (1–4 motors), and GitHub Sync
 
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
 use crate::bsp::discovery::DiscoveredBoard;
 use crate::bsp::schema::parse_barefoc_cfg;
 use crate::engine::transports::{AdapterKind, DetectedAdapter};
@@ -219,6 +219,9 @@ max_velocity_rad: 200.0
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Reserve slight breathing room so vertical scrollbar never causes right-edge clip
+                let content_w = (ui.available_width() - 4.0).max(260.0);
+                ui.set_max_width(content_w);
                 ui.vertical(|ui| {
                     // Header
                     ui.horizontal_wrapped(|ui| {
@@ -262,37 +265,47 @@ max_velocity_rad: 200.0
                     ui.add_space(14.0);
 
                     // Section 1: Workbench Readiness & Quick-Jump Strip
-                    if let Some(a) = self.render_readiness_strip(ui, theme, summary, is_connected && node_verified) {
+                    if let Some(a) = self.render_readiness_strip(ui, theme, summary, is_connected && node_verified, content_w) {
                         action = a;
                     }
 
                     ui.add_space(14.0);
 
                     // Section 2: Connection Cards (Simulation vs Physical Hardware)
-                    let avail_w = ui.available_width().max(300.0);
-                    let two_col = avail_w >= 740.0;
+                    let two_col = content_w >= 760.0;
                     let sim_active = is_connected && connection_info.to_ascii_lowercase().contains("sim");
                     if two_col {
-                        let col_w = ((avail_w - 12.0) / 2.0).max(260.0);
+                        let gap = 12.0;
+                        let col_w = ((content_w - gap - 2.0) / 2.0).floor().max(260.0);
                         ui.horizontal_top(|ui| {
-                            ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
-                                if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary) {
-                                    action = a;
-                                }
-                            });
-                            ui.add_space(12.0);
-                            ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
-                                if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters) {
-                                    action = a;
-                                }
-                            });
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_max_width(col_w);
+                                    if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary, col_w) {
+                                        action = a;
+                                    }
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_max_width(col_w);
+                                    if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters, col_w) {
+                                        action = a;
+                                    }
+                                },
+                            );
                         });
                     } else {
-                        if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary) {
+                        if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary, content_w) {
                             action = a;
                         }
                         ui.add_space(10.0);
-                        if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters) {
+                        if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters, content_w) {
                             action = a;
                         }
                     }
@@ -306,6 +319,7 @@ max_velocity_rad: 200.0
                         discovered_boards,
                         summary.board_name,
                         github_syncing,
+                        content_w,
                     ) {
                         action = a;
                     }
@@ -328,6 +342,7 @@ max_velocity_rad: 200.0
         theme: &ThemeMode,
         summary: &HomeDashboardSummary<'_>,
         node_ready: bool,
+        avail_w: f32,
     ) -> Option<HomeAction> {
         let mut action = None;
         let bg_card = theme.base_200();
@@ -336,13 +351,14 @@ max_velocity_rad: 200.0
         let text_muted = theme.text_muted();
         let accent = theme.accent_barefoc();
 
-        let avail_w = ui.available_width().max(300.0);
-        let three_col = avail_w >= 820.0;
+        let gap = 12.0;
+        let three_col = avail_w >= 860.0;
         let col_w = if three_col {
-            ((avail_w - 24.0) / 3.0).max(240.0)
+            ((avail_w - gap * 2.0 - 2.0) / 3.0).floor().max(220.0)
         } else {
             avail_w
         };
+        let inner_w = (col_w - 30.0).max(160.0);
 
         let render_card_1 = |ui: &mut Ui, action: &mut Option<HomeAction>| {
             Frame::new()
@@ -351,7 +367,8 @@ max_velocity_rad: 200.0
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
                         icons::render_icon(ui, "bolt", 16.0, accent);
                         ui.label(RichText::new("Board & Flash").size(14.0).strong().color(text_main));
@@ -400,7 +417,8 @@ max_velocity_rad: 200.0
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
                         icons::render_icon(ui, "settings", 16.0, if all_aligned { theme.success() } else { theme.primary() });
                         ui.label(RichText::new("Board Setup").size(14.0).strong().color(text_main));
@@ -448,7 +466,8 @@ max_velocity_rad: 200.0
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
                         icons::render_icon(ui, "compass", 16.0, accent);
                         ui.label(RichText::new("Joints & Drive").size(14.0).strong().color(text_main));
@@ -470,19 +489,19 @@ max_velocity_rad: 200.0
                             .color(text_muted),
                     );
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let joints_btn = egui::Button::new(RichText::new("Joints").size(12.0).strong().color(text_main))
                             .fill(theme.base_100())
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([82.0, 32.0], joints_btn).clicked() {
+                        if ui.add_sized([78.0, 32.0], joints_btn).clicked() {
                             *action = Some(HomeAction::LaunchJoints);
                         }
                         let drive_btn = egui::Button::new(RichText::new("Drive & Scope").size(12.0).strong().color(accent))
                             .fill(theme.base_100())
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([112.0, 32.0], drive_btn).clicked() {
+                        if ui.add_sized([108.0, 32.0], drive_btn).clicked() {
                             *action = Some(HomeAction::LaunchStudio);
                         }
                     });
@@ -491,11 +510,19 @@ max_velocity_rad: 200.0
 
         if three_col {
             ui.horizontal_top(|ui| {
-                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_1(ui, &mut action));
-                ui.add_space(12.0);
-                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_2(ui, &mut action));
-                ui.add_space(12.0);
-                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_3(ui, &mut action));
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_max_width(col_w);
+                    render_card_1(ui, &mut action);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_max_width(col_w);
+                    render_card_2(ui, &mut action);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_max_width(col_w);
+                    render_card_3(ui, &mut action);
+                });
             });
         } else {
             render_card_1(ui, &mut action);
@@ -514,10 +541,12 @@ max_velocity_rad: 200.0
         theme: &ThemeMode,
         sim_active: bool,
         summary: &HomeDashboardSummary<'_>,
+        outer_w: f32,
     ) -> Option<HomeAction> {
         let mut action = None;
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
+        let inner_w = (outer_w - 34.0).max(180.0);
 
         Frame::new()
             .fill(theme.base_200())
@@ -528,7 +557,8 @@ max_velocity_rad: 200.0
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     icons::render_icon(ui, "play", 18.0, theme.primary());
                     ui.add_space(4.0);
@@ -595,11 +625,13 @@ max_velocity_rad: 200.0
         ui: &mut Ui,
         theme: &ThemeMode,
         detected_adapters: &[DetectedAdapter],
+        outer_w: f32,
     ) -> Option<HomeAction> {
         let mut action = None;
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
         let border_subtle = theme.base_300();
+        let inner_w = (outer_w - 34.0).max(180.0);
 
         Frame::new()
             .fill(theme.base_200())
@@ -607,7 +639,8 @@ max_velocity_rad: 200.0
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     icons::render_icon(ui, "link", 18.0, theme.accent_barefoc());
                     ui.add_space(4.0);
@@ -750,6 +783,7 @@ max_velocity_rad: 200.0
         discovered_boards: &[DiscoveredBoard],
         selected_board_name: &str,
         github_syncing: bool,
+        avail_w: f32,
     ) -> Option<HomeAction> {
         let mut action = None;
         let bg_card = theme.base_200();
@@ -759,57 +793,96 @@ max_velocity_rad: 200.0
         let accent_cyan = theme.accent_barefoc();
 
         ui.vertical(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                icons::render_icon(ui, "cpu", 18.0, accent_cyan);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Board Library (Any `.cfg` Supported)")
-                        .size(16.0)
-                        .strong()
-                        .color(text_main),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let sync_label = if github_syncing {
-                        "Syncing GitHub..."
-                    } else {
-                        "Sync GitHub Presets"
-                    };
-                    let sync_btn = egui::Button::new(
-                        RichText::new(sync_label).size(12.0).color(text_main),
-                    )
-                    .fill(bg_card)
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(136.0, 32.0));
-                    if ui.add_enabled(!github_syncing, sync_btn).clicked() {
-                        action = Some(HomeAction::SyncFromGithub);
-                    }
+            // Responsive header: inline on wide viewports, wrapped 2-row on narrow/medium viewports
+            let render_header_actions = |ui: &mut Ui,
+                                         state_new: &mut bool,
+                                         state_import: &mut bool,
+                                         state_import_err: &mut String,
+                                         action: &mut Option<HomeAction>| {
+                let import_btn = egui::Button::new(
+                    RichText::new("Import / Paste .cfg").size(12.0).strong().color(accent_cyan),
+                )
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, accent_cyan))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(130.0, 30.0));
+                if ui.add(import_btn).clicked() {
+                    state_import_err.clear();
+                    *state_import = true;
+                }
 
-                    let new_btn = egui::Button::new(
-                        RichText::new("+ Custom Board").size(12.0).strong().color(text_main),
-                    )
-                    .fill(theme.base_100())
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(118.0, 32.0));
-                    if ui.add(new_btn).clicked() {
-                        self.new_project_modal_open = true;
-                    }
+                let new_btn = egui::Button::new(
+                    RichText::new("+ Custom Board").size(12.0).strong().color(text_main),
+                )
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, border_subtle))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(116.0, 30.0));
+                if ui.add(new_btn).clicked() {
+                    *state_new = true;
+                }
 
-                    let import_btn = egui::Button::new(
-                        RichText::new("Import / Paste .cfg").size(12.0).strong().color(accent_cyan),
-                    )
-                    .fill(theme.base_100())
-                    .stroke(Stroke::new(1.0, accent_cyan))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(134.0, 32.0));
-                    if ui.add(import_btn).clicked() {
-                        self.import_cfg_error.clear();
-                        self.import_cfg_modal_open = true;
-                    }
+                let sync_label = if github_syncing {
+                    "Syncing GitHub..."
+                } else {
+                    "Sync GitHub Presets"
+                };
+                let sync_btn = egui::Button::new(
+                    RichText::new(sync_label).size(12.0).color(text_main),
+                )
+                .fill(bg_card)
+                .stroke(Stroke::new(1.0, border_subtle))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(132.0, 30.0));
+                if ui.add_enabled(!github_syncing, sync_btn).clicked() {
+                    *action = Some(HomeAction::SyncFromGithub);
+                }
+            };
+
+            if avail_w >= 820.0 {
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "cpu", 18.0, accent_cyan);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Board Library (Any `.cfg` Supported)")
+                            .size(16.0)
+                            .strong()
+                            .color(text_main),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_header_actions(
+                            ui,
+                            &mut self.new_project_modal_open,
+                            &mut self.import_cfg_modal_open,
+                            &mut self.import_cfg_error,
+                            &mut action,
+                        );
+                    });
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "cpu", 18.0, accent_cyan);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Board Library (Any `.cfg` Supported)")
+                            .size(16.0)
+                            .strong()
+                            .color(text_main),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    render_header_actions(
+                        ui,
+                        &mut self.new_project_modal_open,
+                        &mut self.import_cfg_modal_open,
+                        &mut self.import_cfg_error,
+                        &mut action,
+                    );
+                });
+            }
 
+            ui.add_space(4.0);
             ui.label(
                 RichText::new("Select a discovered board, import any custom `barefoc.cfg`, or generate a 1–4 motor board. The entire workbench adapts dynamically to its motor channels, sensors, and joints.")
                     .size(12.5)
@@ -822,13 +895,22 @@ max_velocity_rad: 200.0
                 return;
             }
 
-            let avail_w = ui.available_width().max(260.0);
             let spacing = 10.0;
-            let cols = ((avail_w / 320.0).floor() as usize).clamp(1, 3);
-            let card_w = ((avail_w - spacing * (cols.saturating_sub(1) as f32)) / cols as f32).max(220.0);
+            let cols: usize = if avail_w >= 960.0 {
+                3
+            } else if avail_w >= 620.0 {
+                2
+            } else {
+                1
+            };
+            let card_w = ((avail_w - spacing * (cols.saturating_sub(1) as f32) - 2.0) / cols as f32)
+                .floor()
+                .max(220.0);
+            let inner_w = (card_w - 30.0).max(160.0);
 
             for row in discovered_boards.chunks(cols) {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
                     for entry in row {
                         let cfg = &entry.config;
                         let is_selected = cfg.board.name == selected_board_name;
@@ -855,89 +937,97 @@ max_velocity_rad: 200.0
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_default();
 
-                        Frame::new()
-                            .fill(bg_card)
-                            .stroke(Stroke::new(
-                                if is_selected { 1.5 } else { 1.0 },
-                                if is_selected { theme.primary() } else { border_subtle },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(14))
-                            .show(ui, |ui| {
-                                ui.set_width((card_w - 30.0).max(180.0));
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(&cfg.board.name).size(14.5).strong().color(text_main));
-                                        ui.label(
-                                            RichText::new(&cfg.board.mcu)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(accent_cyan),
-                                        );
-                                        if is_selected {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.label(RichText::new("Active").size(11.5).strong().color(theme.success()));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(card_w);
+                                Frame::new()
+                                    .fill(bg_card)
+                                    .stroke(Stroke::new(
+                                        if is_selected { 1.5 } else { 1.0 },
+                                        if is_selected { theme.primary() } else { border_subtle },
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&cfg.board.name).size(14.0).strong().color(text_main));
+                                                if is_selected {
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        ui.label(RichText::new("Active").size(11.5).strong().color(theme.success()));
+                                                    });
+                                                }
                                             });
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(&cfg.board.description).size(12.0).color(text_muted));
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{motor_count}M / {sensor_count}S  ·  {driver_str}  ·  {sensor_str}  ·  Max {:.0}V",
-                                            cfg.safety.max_voltage_v
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(text_muted),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        let select_label = if is_selected {
-                                            "Open Board & Flash"
-                                        } else {
-                                            "Load This Board"
-                                        };
-                                        let open_btn = egui::Button::new(
-                                            RichText::new(select_label)
-                                                .size(12.5)
-                                                .strong()
-                                                .color(if is_selected { theme.primary_content() } else { text_main }),
-                                        )
-                                        .fill(if is_selected { theme.primary() } else { theme.base_100() })
-                                        .stroke(Stroke::new(1.0, if is_selected { theme.primary() } else { border_subtle }))
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([132.0, 32.0], open_btn).clicked() {
-                                            if is_selected {
-                                                action = Some(HomeAction::LaunchSetup {
-                                                    board_id: Some(cfg.board.name.clone()),
-                                                });
-                                            } else {
-                                                action = Some(HomeAction::SelectBoard {
-                                                    board_name: cfg.board.name.clone(),
-                                                });
-                                            }
-                                        }
+                                            ui.label(
+                                                RichText::new(&cfg.board.mcu)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(accent_cyan),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new(&cfg.board.description).size(12.0).color(text_muted));
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{motor_count}M / {sensor_count}S  ·  {driver_str}  ·  {sensor_str}  ·  Max {:.0}V",
+                                                    cfg.safety.max_voltage_v
+                                                ))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(text_muted),
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let select_label = if is_selected {
+                                                    "Open Board & Flash"
+                                                } else {
+                                                    "Load This Board"
+                                                };
+                                                let open_btn = egui::Button::new(
+                                                    RichText::new(select_label)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if is_selected { theme.primary_content() } else { text_main }),
+                                                )
+                                                .fill(if is_selected { theme.primary() } else { theme.base_100() })
+                                                .stroke(Stroke::new(1.0, if is_selected { theme.primary() } else { border_subtle }))
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui.add_sized([132.0, 32.0], open_btn).clicked() {
+                                                    if is_selected {
+                                                        action = Some(HomeAction::LaunchSetup {
+                                                            board_id: Some(cfg.board.name.clone()),
+                                                        });
+                                                    } else {
+                                                        action = Some(HomeAction::SelectBoard {
+                                                            board_name: cfg.board.name.clone(),
+                                                        });
+                                                    }
+                                                }
 
-                                        if entry.path.is_some() || entry.raw_cfg.is_some() {
-                                            let edit_btn = egui::Button::new(
-                                                RichText::new("Edit .cfg").size(12.0).color(text_muted),
-                                            )
-                                            .fill(theme.base_100())
-                                            .stroke(Stroke::new(1.0, border_subtle))
-                                            .corner_radius(CornerRadius::same(6));
-                                            if ui.add_sized([76.0, 32.0], edit_btn).clicked() {
-                                                action = Some(HomeAction::OpenBoardCfg {
-                                                    cfg_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
-                                                    raw_cfg: entry.raw_cfg.clone(),
-                                                    board_name: cfg.board.name.clone(),
-                                                });
-                                            }
-                                        }
+                                                if entry.path.is_some() || entry.raw_cfg.is_some() {
+                                                    let edit_btn = egui::Button::new(
+                                                        RichText::new("Edit .cfg").size(12.0).color(text_muted),
+                                                    )
+                                                    .fill(theme.base_100())
+                                                    .stroke(Stroke::new(1.0, border_subtle))
+                                                    .corner_radius(CornerRadius::same(6));
+                                                    if ui.add_sized([76.0, 32.0], edit_btn).clicked() {
+                                                        action = Some(HomeAction::OpenBoardCfg {
+                                                            cfg_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
+                                                            raw_cfg: entry.raw_cfg.clone(),
+                                                            board_name: cfg.board.name.clone(),
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        });
                                     });
-                                });
-                            });
+                            },
+                        );
                     }
                 });
                 ui.add_space(8.0);

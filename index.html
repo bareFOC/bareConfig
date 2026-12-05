@@ -9,6 +9,9 @@
     <meta property="og:description" content="Unified 4-stage Rust and egui configuration, calibration, and diagnostics workbench for BareFOC brushless motor controllers." />
     <link data-trunk rel="rust" data-bin="bareconfig" />
     <style>
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
         html, body {
             margin: 0;
             padding: 0;
@@ -20,6 +23,8 @@
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
         }
         #bareconfig_canvas {
+            position: fixed;
+            inset: 0;
             width: 100%;
             height: 100%;
             display: block;

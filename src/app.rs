@@ -781,7 +781,8 @@ impl App for BareconfigApp {
 
         let node_ready = self.is_connected && self.barefoc_node_verified;
         let viewport_w = ctx.content_rect().width();
-        let narrow_viewport = viewport_w < 920.0;
+        let narrow_viewport = viewport_w < 960.0;
+        let sidebar_w = if viewport_w < 1180.0 { 202.0 } else { 220.0 };
         let show_sidebar = self.mode != AppMode::Connect && (!narrow_viewport || self.sidebar_drawer_open);
 
         // =====================================================================
@@ -792,11 +793,13 @@ impl App for BareconfigApp {
                 Frame::new()
                     .fill(self.theme.base_200())
                     .stroke(Stroke::new(1.0, self.theme.base_300()))
-                    .inner_margin(Margin::symmetric(12, 6)),
+                    .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
                 ui.set_min_height(32.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
                     // Narrow-viewport sidebar toggle
                     if self.mode != AppMode::Connect && narrow_viewport {
                         let toggle_btn = egui::Button::new(
@@ -809,7 +812,7 @@ impl App for BareconfigApp {
                         })
                         .stroke(Stroke::new(1.0, self.theme.base_300()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([54.0, 30.0], toggle_btn).clicked() {
+                        if ui.add_sized([50.0, 30.0], toggle_btn).clicked() {
                             self.sidebar_drawer_open = !self.sidebar_drawer_open;
                         }
                     }
@@ -834,33 +837,40 @@ impl App for BareconfigApp {
                         self.mode = AppMode::Connect;
                     }
 
-                    let active_board_label = if self.setup.selected_bsp_name.is_empty() {
-                        "custom".to_string()
-                    } else {
-                        self.setup.selected_bsp_name.clone()
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "· {active_board_label} ({}M/{}S)",
-                            self.studio.calibration.motors.len(),
-                            self.studio.calibration.sensors.len()
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(self.theme.text_muted()),
-                    );
+                    if viewport_w >= 640.0 {
+                        let raw_board = if self.setup.selected_bsp_name.is_empty() {
+                            "custom"
+                        } else {
+                            self.setup.selected_bsp_name.as_str()
+                        };
+                        let short_board = if viewport_w < 860.0 && raw_board.len() > 12 {
+                            format!("{}…", &raw_board[..11])
+                        } else {
+                            raw_board.to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "· {short_board} ({}M/{}S)",
+                                self.studio.calibration.motors.len(),
+                                self.studio.calibration.sensors.len()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(self.theme.text_muted()),
+                        );
+                    }
 
-                    // Zone 2: Live Telemetry (compact, tabular, shown in Stages 2-4 when connected)
-                    if self.mode != AppMode::Connect && node_ready && viewport_w >= 820.0 {
+                    // Zone 2: Live Telemetry (progressive disclosure so right-side controls never clip)
+                    if self.mode != AppMode::Connect && node_ready && viewport_w >= 1000.0 {
                         ui.separator();
 
-                        let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         let painter = ui.painter();
                         let c = dial_rect.center();
-                        painter.circle_stroke(c, 9.5, Stroke::new(1.3, self.theme.base_300()));
+                        painter.circle_stroke(c, 8.5, Stroke::new(1.3, self.theme.base_300()));
                         let tip = Pos2::new(
-                            c.x + 8.5 * self.studio.hero_angle_rad.cos(),
-                            c.y + 8.5 * self.studio.hero_angle_rad.sin(),
+                            c.x + 7.5 * self.studio.hero_angle_rad.cos(),
+                            c.y + 7.5 * self.studio.hero_angle_rad.sin(),
                         );
                         painter.line_segment([c, tip], Stroke::new(2.0, self.theme.accent_barefoc()));
 
@@ -869,18 +879,18 @@ impl App for BareconfigApp {
                         ui.label(
                             RichText::new(format!("{deg:5.1}°"))
                                 .monospace()
-                                .size(12.0)
+                                .size(11.5)
                                 .strong()
                                 .color(self.theme.base_content()),
                         );
                         ui.label(
-                            RichText::new(format!("{rpm:5.0} RPM"))
+                            RichText::new(format!("{rpm:4.0} RPM"))
                                 .monospace()
-                                .size(11.5)
+                                .size(11.0)
                                 .color(self.theme.base_content()),
                         );
 
-                        if viewport_w >= 1060.0 {
+                        if viewport_w >= 1220.0 {
                             ui.label(
                                 RichText::new(format!(
                                     "· Iq {:+.2}A · {:.1}V · {:.0}°C",
@@ -889,7 +899,7 @@ impl App for BareconfigApp {
                                     self.studio.hero_temp_c
                                 ))
                                 .monospace()
-                                .size(11.5)
+                                .size(11.0)
                                 .color(self.theme.text_muted()),
                             );
                         }
@@ -897,15 +907,17 @@ impl App for BareconfigApp {
 
                     // Zone 3 (Right-aligned): Utilities + Connection + ARMED + E-STOP
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
                         // Theme cycle
                         let theme_img = egui::Image::new(icons::icon(self.theme_pref.icon_name()))
-                            .fit_to_exact_size(Vec2::splat(16.0))
+                            .fit_to_exact_size(Vec2::splat(15.0))
                             .tint(self.theme.base_content());
                         let theme_btn = egui::Button::image(theme_img)
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, self.theme.base_300()))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::splat(30.0));
+                            .min_size(Vec2::splat(28.0));
                         if ui
                             .add(theme_btn)
                             .on_hover_text(self.theme_pref.tooltip())
@@ -918,53 +930,66 @@ impl App for BareconfigApp {
                         }
 
                         // GitHub link
-                        let gh_img = egui::Image::new(icons::icon("github"))
-                            .fit_to_exact_size(Vec2::splat(16.0))
-                            .tint(self.theme.base_content());
-                        let gh_btn = egui::Button::image(gh_img)
-                            .fill(self.theme.base_100())
-                            .stroke(Stroke::new(1.0, self.theme.base_300()))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::splat(30.0));
-                        if ui
-                            .add(gh_btn)
-                            .on_hover_text("Open bareFOC/bareConfig on GitHub")
-                            .clicked()
-                        {
-                            ctx.open_url(egui::OpenUrl::new_tab("https://github.com/bareFOC/bareConfig"));
+                        if viewport_w >= 540.0 {
+                            let gh_img = egui::Image::new(icons::icon("github"))
+                                .fit_to_exact_size(Vec2::splat(15.0))
+                                .tint(self.theme.base_content());
+                            let gh_btn = egui::Button::image(gh_img)
+                                .fill(self.theme.base_100())
+                                .stroke(Stroke::new(1.0, self.theme.base_300()))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(gh_btn)
+                                .on_hover_text("Open bareFOC/bareConfig on GitHub")
+                                .clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab("https://github.com/bareFOC/bareConfig"));
+                            }
                         }
 
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let mcp_btn = egui::Button::new(
-                                RichText::new("MCP").size(12.0).strong().color(self.theme.base_content()),
+                                RichText::new("MCP").size(11.5).strong().color(self.theme.base_content()),
                             )
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, self.theme.base_300()))
                             .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([48.0, 30.0], mcp_btn).clicked() {
+                            if ui.add_sized([44.0, 28.0], mcp_btn).clicked() {
                                 self.mcp_popover_open = !self.mcp_popover_open;
                             }
                         }
 
-                        // Connection control
-                        let (conn_label, conn_col) = if self.is_connected {
-                            let short = if self.connection_info.len() > 16 {
-                                "Connected"
+                        // Connection control (compact label so it never pushes right edge)
+                        let (conn_label, conn_col, conn_hover) = if self.is_connected {
+                            let lbl = if viewport_w < 780.0 {
+                                "Disconnect".to_string()
+                            } else if self.connection_info.to_ascii_lowercase().contains("sim") {
+                                "Sim #1 · Disconnect".to_string()
                             } else {
-                                self.connection_info.as_str()
+                                "Online · Disconnect".to_string()
                             };
-                            (format!("{short} · Disconnect"), self.theme.success())
+                            (
+                                lbl,
+                                self.theme.success(),
+                                format!("Connected: {} (click to disconnect)", self.connection_info),
+                            )
                         } else {
-                            ("Connect Sim".to_string(), self.theme.info())
+                            (
+                                "Connect Sim".to_string(),
+                                self.theme.info(),
+                                "Start Offline Simulation".to_string(),
+                            )
                         };
                         let conn_btn = egui::Button::new(
                             RichText::new(conn_label).size(11.5).strong().color(conn_col),
                         )
                         .fill(self.theme.base_100())
                         .stroke(Stroke::new(1.0, self.theme.base_300()))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([112.0, 30.0], conn_btn).clicked() {
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(84.0, 28.0));
+                        if ui.add(conn_btn).on_hover_text(conn_hover).clicked() {
                             if self.is_connected {
                                 self.studio.stop_all_open_loop(&self.worker);
                                 self.worker.send(WorkerCommand::Disconnect);
@@ -984,7 +1009,7 @@ impl App for BareconfigApp {
                             .fill(self.theme.error())
                             .stroke(Stroke::new(1.0, self.theme.error()))
                             .corner_radius(CornerRadius::same(5));
-                            if ui.add_sized([74.0, 30.0], estop_btn).clicked() {
+                            if ui.add_sized([68.0, 28.0], estop_btn).clicked() {
                                 self.studio.trigger_emergency_stop(&self.worker);
                             }
 
@@ -1007,7 +1032,7 @@ impl App for BareconfigApp {
                                 },
                             ))
                             .corner_radius(CornerRadius::same(5));
-                            if ui.add_sized([78.0, 30.0], arm_btn).clicked() {
+                            if ui.add_sized([74.0, 28.0], arm_btn).clicked() {
                                 self.studio.toggle_armed(&self.worker);
                             }
                         }
@@ -1064,7 +1089,7 @@ impl App for BareconfigApp {
         // =====================================================================
         if show_sidebar {
             Panel::left("global_sidebar")
-                .exact_size(220.0)
+                .exact_size(sidebar_w)
                 .resizable(false)
                 .frame(
                     Frame::new()
@@ -1080,8 +1105,9 @@ impl App for BareconfigApp {
         // =====================================================================
         // MAIN CENTRAL VIEWPORT
         // =====================================================================
+        let central_pad = if narrow_viewport { 10 } else { 14 };
         CentralPanel::default()
-            .frame(Frame::new().fill(self.theme.base_100()).inner_margin(Margin::same(14)))
+            .frame(Frame::new().fill(self.theme.base_100()).inner_margin(Margin::same(central_pad)))
             .show(ui, |ui| match self.mode {
                 AppMode::Connect => {
                     let (aligned_motor_count, enabled_motor_count) =

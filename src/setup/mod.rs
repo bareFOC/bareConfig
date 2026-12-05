@@ -250,6 +250,8 @@ impl SetupState {
         };
         let mode_icon = if is_bareboot { "bolt" } else { "cpu" };
 
+        let avail_w = ui.available_width().max(260.0);
+
         // Optional Skip-to-Calibrate Readiness Banner when controller is already verified
         if node_verified {
             Frame::new()
@@ -258,37 +260,64 @@ impl SetupState {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        icons::render_icon(ui, "check-circle", 18.0, theme.success());
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
+                    let inner_w = (avail_w - 30.0).max(200.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    let render_skip_btn = |ui: &mut Ui, action: &mut SetupAction| {
+                        let skip_btn = egui::Button::new(
+                            RichText::new("Continue to Board Setup")
+                                .size(12.5)
+                                .strong()
+                                .color(theme.primary_content()),
+                        )
+                        .fill(theme.primary())
+                        .stroke(Stroke::new(1.0, theme.primary()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([178.0, 32.0], skip_btn).clicked() {
+                            *action = SetupAction::ContinueToCalibrate;
+                        }
+                    };
+                    if inner_w >= 660.0 {
+                        ui.horizontal(|ui| {
+                            icons::render_icon(ui, "check-circle", 18.0, theme.success());
+                            ui.add_space(4.0);
+                            ui.allocate_ui(egui::Vec2::new((inner_w - 220.0).max(160.0), 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Board firmware is online and verified")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(theme.success()),
+                                    );
+                                    ui.label(
+                                        RichText::new("Already flashed? Continue to Board Setup to configure drivers, map sensors, and auto-align.")
+                                            .size(11.5)
+                                            .color(text_muted),
+                                    );
+                                });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                render_skip_btn(ui, &mut action);
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            icons::render_icon(ui, "check-circle", 18.0, theme.success());
                             ui.label(
                                 RichText::new("Board firmware is online and verified")
                                     .size(13.5)
                                     .strong()
                                     .color(theme.success()),
                             );
-                            ui.label(
-                                RichText::new("Already flashed? Continue to Step 3 to configure motor drivers, map sensors, and auto-align—or update firmware below.")
-                                    .size(12.0)
-                                    .color(text_muted),
-                            );
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let skip_btn = egui::Button::new(
-                                RichText::new("Continue to 3. Board Setup")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(theme.primary_content()),
-                            )
-                            .fill(theme.primary())
-                            .stroke(Stroke::new(1.0, theme.primary()))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([198.0, 34.0], skip_btn).clicked() {
-                                action = SetupAction::ContinueToCalibrate;
-                            }
-                        });
-                    });
+                        ui.label(
+                            RichText::new("Already flashed? Continue to Board Setup or update firmware below.")
+                                .size(11.5)
+                                .color(text_muted),
+                        );
+                        ui.add_space(6.0);
+                        render_skip_btn(ui, &mut action);
+                    }
                 });
             ui.add_space(8.0);
         }
@@ -300,6 +329,9 @@ impl SetupState {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
+                let inner_w = (avail_w - 26.0).max(200.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal_wrapped(|ui| {
                     icons::render_icon(ui, mode_icon, 16.0, mode_color);
                     ui.label(RichText::new(mode_label).size(13.0).strong().color(mode_color));
@@ -310,7 +342,7 @@ impl SetupState {
                         } else {
                             self.selected_bsp_name.clone()
                         })
-                        .width(195.0)
+                        .width(175.0)
                         .show_ui(ui, |ui| {
                             for entry in discovered_boards {
                                 let name = &entry.config.board.name;
@@ -367,20 +399,6 @@ impl SetupState {
                             .color(text_muted),
                         );
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let page_title = match self.active_page {
-                            SetupPage::Flash => "Firmware & Flash",
-                            SetupPage::OverviewBus => "Pins & Host Bus",
-                            SetupPage::CfgConfig => "Config (.cfg)",
-                        };
-                        ui.label(
-                            RichText::new(page_title)
-                                .size(12.0)
-                                .strong()
-                                .color(text_muted),
-                        );
-                    });
                 });
             });
 
