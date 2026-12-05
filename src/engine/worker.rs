@@ -340,6 +340,8 @@ struct WasmSimWorker {
     sim_motor_open_loop: [bool; 4],
     sim_motor_voltage: [f32; 4],
     sim_active_slot: usize,
+    #[allow(dead_code)]
+    sim_sensor_map: [u8; 4],
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -360,8 +362,10 @@ impl WasmSimWorker {
         sim_table[registers::REG_PWM_FREQUENCY_HZ as usize..registers::REG_PWM_FREQUENCY_HZ as usize + 4]
             .copy_from_slice(&24_000u32.to_le_bytes());
         sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
-        sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
-            .copy_from_slice(&[0, 1, 2, 3]);
+        let sm_idx = registers::REG_SENSOR_MAP as usize;
+        if sm_idx + 4 <= sim_table.len() {
+            sim_table[sm_idx..sm_idx + 4].copy_from_slice(&[0, 1, 2, 3]);
+        }
 
         sim_table[registers::REG_CURRENT_LIMIT as usize..registers::REG_CURRENT_LIMIT as usize + 4]
             .copy_from_slice(&2.5f32.to_le_bytes());
@@ -407,6 +411,7 @@ impl WasmSimWorker {
             sim_motor_open_loop: [false; 4],
             sim_motor_voltage: [0.0; 4],
             sim_active_slot: 0,
+            sim_sensor_map: [0, 1, 2, 3],
         }
     }
 
@@ -816,8 +821,11 @@ impl WasmSimWorker {
                 ..
             } => {
                 self.sim_table[registers::REG_COUPLING_MASK as usize] = coupling_mask;
-                self.sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
-                    .copy_from_slice(&sensor_map);
+                self.sim_sensor_map = sensor_map;
+                let sm_idx = registers::REG_SENSOR_MAP as usize;
+                if sm_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[sm_idx..sm_idx + 4].copy_from_slice(&sensor_map);
+                }
                 let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
                 let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
                 let home_idx = registers::REG_HOMING_OFFSET as usize;
@@ -994,6 +1002,8 @@ struct WorkerState {
     sim_motor_vel_mode: [bool; 4],
     sim_motor_open_loop: [bool; 4],
     sim_active_slot: usize,
+    #[allow(dead_code)]
+    sim_sensor_map: [u8; 4],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1044,6 +1054,7 @@ impl WorkerState {
             sim_motor_vel_mode: [true; 4],
             sim_motor_open_loop: [false; 4],
             sim_active_slot: 0,
+            sim_sensor_map: [0, 1, 2, 3],
         }
     }
 
@@ -1700,8 +1711,11 @@ impl WorkerState {
                     let _ = client.transport_mut().write(node_id, registers::REG_HOMING_OFFSET, &homing_offset.to_le_bytes());
                 } else {
                     self.sim_table[registers::REG_COUPLING_MASK as usize] = coupling_mask;
-                    self.sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
-                        .copy_from_slice(&sensor_map);
+                    self.sim_sensor_map = sensor_map;
+                    let sm_idx = registers::REG_SENSOR_MAP as usize;
+                    if sm_idx + 4 <= self.sim_table.len() {
+                        self.sim_table[sm_idx..sm_idx + 4].copy_from_slice(&sensor_map);
+                    }
                     let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
                     let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
                     let home_idx = registers::REG_HOMING_OFFSET as usize;
