@@ -1,10 +1,9 @@
 //! Stage 3 (Board Setup) & Stage 4 (Joints & Drive Studio).
 //!
-//! Overhauled full-width architecture:
-//! - Crisp 40px single-row live telemetry & E-STOP ribbon (zero wrapping collisions)
-//! - Stage 4 horizontal workspace bar: Primary (`Joints & Kinematics`, `Drive Cockpit`) on left,
-//!   Diagnostics (`Oscilloscope`, `PID Tuning`, `Vector`, `Registers`, `Sniffer`) on right
-//! - Full-width 2-pane Drive Cockpit with 220px live rotary dial / draggable 2-DOF Pitch-Roll pad
+//! Clean sidebar-driven workspace (no redundant telemetry ribbon or duplicate sub-nav):
+//! - Global Top Bar owns live telemetry, connection controls, ARMED, and E-STOP.
+//! - Global Left Sidebar owns navigation across Board Setup, Joints & Drive, and Board Tools.
+//! - 100% dynamic across 1..N motors, 1..M sensors, and 1..K joints hydrated from any `.cfg`.
 
 pub mod calibration;
 pub mod col1_diagram;
@@ -19,6 +18,7 @@ use std::f32::consts::PI;
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
 
 use crate::bsp::schema::BarefocBoardConfig;
+use crate::engine::registers;
 use crate::engine::worker::{DiscoveredNode, SnifferPacket, TelemetryData, WorkerCommand, WorkerHandles};
 use crate::theme::ThemeMode;
 
@@ -30,13 +30,13 @@ pub use col3_vector_scope::VectorScopeState;
 pub use joints::{JointConfig, JointDof, JointSetupAction, JointSetupState};
 pub use traffic_sniffer::SnifferState;
 
-/// Sub-workspaces inside Stage 4 (`4. Joints & Drive`).
+/// Workspaces inside Stage 4 (`Joints & Drive`) and `Board Tools`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotorWorkspace {
     JointSetup,
+    LoopTuning,
     Drive,
     Oscilloscope,
-    LoopTuning,
     VectorScope,
     ControlTable,
     BusSniffer,
@@ -65,7 +65,7 @@ pub struct StudioState {
     pub joints: JointSetupState,
     pub sniffer: SnifferState,
 
-    // Live telemetry ribbon
+    // Live telemetry mirrored into the unified Top Bar & dynamic visualizers
     pub is_armed: bool,
     pub hero_angle_rad: f32,
     pub hero_velocity_rad_s: f32,
@@ -73,10 +73,18 @@ pub struct StudioState {
     pub hero_id: f32,
     pub hero_bus_voltage: f32,
     pub hero_temp_c: f32,
-    pub motor_positions: [f32; 4],
-    pub motor_velocities: [f32; 4],
+    pub motor_positions: Vec<f32>,
+    pub motor_velocities: Vec<f32>,
 
-    // Drive Cockpit state
+    // Runtime safety & control limits (hydrated from .cfg defaults & safety)
+    pub voltage_limit_v: f32,
+    pub max_voltage_v: f32,
+    pub max_current_a: f32,
+    pub max_velocity_rad_s: f32,
+    pub tuning_save_status: String,
+
+    // Drive & Live Scope state
+    pub show_docked_scope: bool,
     pub drive_mode: DriveMode,
     pub two_dof_tab: TwoDofDriveTab,
     pub drive_target_vel: f32,
@@ -107,8 +115,14 @@ impl Default for StudioState {
             hero_id: 0.0,
             hero_bus_voltage: 12.0,
             hero_temp_c: 34.0,
-            motor_positions: [0.0; 4],
-            motor_velocities: [0.0; 4],
+            motor_positions: vec![0.0; 2],
+            motor_velocities: vec![0.0; 2],
+            voltage_limit_v: 12.0,
+            max_voltage_v: 24.0,
+            max_current_a: 5.0,
+            max_velocity_rad_s: 200.0,
+            tuning_save_status: String::new(),
+            show_docked_scope: true,
             drive_mode: DriveMode::Velocity,
             two_dof_tab: TwoDofDriveTab::CoupledPose,
             drive_target_vel: 0.0,
@@ -124,6 +138,49 @@ impl Default for StudioState {
 }
 
 impl StudioState {
+    /// Dynamically hydrates Board Setup (motors & sensors), Joints & Kinematics,
+    /// Control Loop PID/safety defaults, and the offline simulator from any parsed `.cfg`.
+    pub fn sync_from_board_config(&mut self, cfg: &BarefocBoardConfig, worker: &WorkerHandles) {
+        self.stop_all_open_loop(worker);
+        self.calibration.sync_from_board_config(cfg);
+        self.joints.sync_from_board_config(cfg, &self.calibration);
+
+        let motor_count = self.calibration.motors.len().max(1);
+        let sensor_count = self.calibration.sensors.len().max(1);
+        self.motor_positions.resize(motor_count, 0.0);
+        self.motor_velocities.resize(motor_count, 0.0);
+
+        // Hydrate PID gains and runtime limits from [defaults] and [safety]
+        self.diagram.pos_p = cfg.defaults.pid_angle_p;
+        self.diagram.pos_i = cfg.defaults.pid_angle_i;
+        self.diagram.pos_d = cfg.defaults.pid_angle_d;
+        self.diagram.vel_p = cfg.defaults.pid_velocity_p;
+        self.diagram.vel_i = cfg.defaults.pid_velocity_i;
+        self.diagram.vel_d = cfg.defaults.pid_velocity_d;
+        self.diagram.vel_ramp = cfg.defaults.pid_velocity_output_ramp;
+        self.diagram.vel_limit = cfg.defaults.velocity_limit;
+        self.diagram.current_limit = cfg.defaults.current_limit;
+
+        self.voltage_limit_v = cfg.defaults.voltage_limit;
+        self.max_voltage_v = cfg.safety.max_voltage_v.max(6.0);
+        self.max_current_a = cfg.safety.max_current_a.max(0.5);
+        self.max_velocity_rad_s = cfg.safety.max_velocity_rad_s.max(10.0);
+
+        // Resize simulator / worker channel geometry to match the loaded board
+        worker.send(WorkerCommand::ConfigureSimBoard {
+            motor_count,
+            sensor_count,
+        });
+    }
+
+    pub fn motor_pos(&self, slot: usize) -> f32 {
+        self.motor_positions.get(slot).copied().unwrap_or(0.0)
+    }
+
+    pub fn motor_vel(&self, slot: usize) -> f32 {
+        self.motor_velocities.get(slot).copied().unwrap_or(0.0)
+    }
+
     pub fn update_telemetry(&mut self, data: &TelemetryData) {
         self.hero_angle_rad = data.present_position;
         self.hero_velocity_rad_s = data.present_velocity;
@@ -131,8 +188,41 @@ impl StudioState {
         self.hero_id = data.foc_id;
         self.hero_bus_voltage = data.bus_voltage;
         self.hero_temp_c = data.temp_mosfet;
-        self.motor_positions = data.motor_positions;
-        self.motor_velocities = data.motor_velocities;
+
+        if !data.dyn_motor_positions.is_empty() {
+            let needed = data.dyn_motor_positions.len().max(self.calibration.motors.len());
+            if self.motor_positions.len() < needed {
+                self.motor_positions.resize(needed, 0.0);
+            }
+            for (i, &val) in data.dyn_motor_positions.iter().enumerate() {
+                self.motor_positions[i] = val;
+            }
+        } else {
+            if self.motor_positions.len() < 4 {
+                self.motor_positions.resize(4, 0.0);
+            }
+            for i in 0..4 {
+                self.motor_positions[i] = data.motor_positions[i];
+            }
+        }
+
+        if !data.dyn_motor_velocities.is_empty() {
+            let needed = data.dyn_motor_velocities.len().max(self.calibration.motors.len());
+            if self.motor_velocities.len() < needed {
+                self.motor_velocities.resize(needed, 0.0);
+            }
+            for (i, &val) in data.dyn_motor_velocities.iter().enumerate() {
+                self.motor_velocities[i] = val;
+            }
+        } else {
+            if self.motor_velocities.len() < 4 {
+                self.motor_velocities.resize(4, 0.0);
+            }
+            for i in 0..4 {
+                self.motor_velocities[i] = data.motor_velocities[i];
+            }
+        }
+
         self.oscilloscope.push_sample(data);
         self.vector_scope.update_from_telemetry(data);
         self.calibration.update_from_telemetry(data);
@@ -144,13 +234,28 @@ impl StudioState {
         self.sniffer.push_packet(pkt);
     }
 
+    pub fn stop_all_open_loop(&mut self, worker: &WorkerHandles) {
+        self.stop_drive_open_loop(worker);
+        self.calibration.stop_open_loop(worker);
+        self.joints.stop_inline_nudge(worker);
+    }
+
+    pub fn toggle_armed(&mut self, worker: &WorkerHandles) {
+        self.is_armed = !self.is_armed;
+        if !self.is_armed {
+            self.drive_target_vel = 0.0;
+            self.stop_all_open_loop(worker);
+        }
+        worker.send(WorkerCommand::SetTorqueEnable {
+            node_id: 1,
+            enable: self.is_armed,
+        });
+    }
+
     pub fn trigger_emergency_stop(&mut self, worker: &WorkerHandles) {
         self.is_armed = false;
         self.drive_target_vel = 0.0;
-        self.drive_open_loop_active = false;
-        self.drive_2dof_nudge_motor = None;
-        self.calibration.stop_open_loop(worker);
-        self.joints.stop_inline_nudge(worker);
+        self.stop_all_open_loop(worker);
         worker.send(WorkerCommand::SetGoalVelocity {
             node_id: 1,
             velocity: 0.0,
@@ -172,7 +277,8 @@ impl StudioState {
         }
         if self.drive_open_loop_active {
             self.drive_open_loop_active = false;
-            let slot = self.joints.active_joint().motor_a.min(3);
+            let max_slot = self.calibration.motors.len().saturating_sub(1);
+            let slot = self.joints.active_joint().motor_a.min(max_slot);
             worker.send(WorkerCommand::DriveOpenLoop {
                 node_id: 1,
                 motor_slot: slot,
@@ -182,143 +288,23 @@ impl StudioState {
         }
     }
 
-    /// Crisp 40px single-row live telemetry & safety bar (never wraps onto a second row).
-    pub fn render_telemetry_ribbon(
-        &mut self,
-        ui: &mut Ui,
-        worker: &WorkerHandles,
-        theme: &ThemeMode,
-    ) {
-        let surface = theme.base_200();
-        let border = theme.base_300();
-        let text_main = theme.base_content();
-        let text_muted = theme.text_muted();
-        let accent = theme.accent_barefoc();
-        let error_col = theme.error();
-        let success_col = theme.success();
-
-        let width = ui.available_width().max(320.0);
-        Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_min_width((width - 24.0).max(200.0));
-                ui.horizontal(|ui| {
-                    // Compact live shaft indicator
-                    let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                    let painter = ui.painter();
-                    let c = dial_rect.center();
-                    painter.circle_stroke(c, 10.0, Stroke::new(1.4, border));
-                    let tip = Pos2::new(
-                        c.x + 9.0 * self.hero_angle_rad.cos(),
-                        c.y + 9.0 * self.hero_angle_rad.sin(),
-                    );
-                    painter.line_segment([c, tip], Stroke::new(2.0, accent));
-
-                    let deg = self.hero_angle_rad.to_degrees().rem_euclid(360.0);
-                    let rpm = (self.hero_velocity_rad_s * 60.0) / (2.0 * PI);
-
-                    ui.label(
-                        RichText::new(format!("{deg:5.1}°"))
-                            .monospace()
-                            .size(12.5)
-                            .strong()
-                            .color(text_main),
-                    );
-                    ui.label(RichText::new("·").size(12.0).color(text_muted));
-                    ui.label(
-                        RichText::new(format!("{rpm:5.0} RPM"))
-                            .monospace()
-                            .size(12.0)
-                            .color(text_main),
-                    );
-
-                    if width >= 720.0 {
-                        ui.label(RichText::new("·").size(12.0).color(text_muted));
-                        ui.label(
-                            RichText::new(format!("Iq {:+.2} A", self.hero_iq))
-                                .monospace()
-                                .size(12.0)
-                                .color(text_main),
-                        );
-                        ui.label(RichText::new("·").size(12.0).color(text_muted));
-                        ui.label(
-                            RichText::new(format!("{:.1} V · {:.0}°C", self.hero_bus_voltage, self.hero_temp_c))
-                                .monospace()
-                                .size(12.0)
-                                .color(text_muted),
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let estop_btn = egui::Button::new(
-                            RichText::new("E-STOP")
-                                .size(12.0)
-                                .strong()
-                                .color(theme.error_content()),
-                        )
-                        .fill(error_col)
-                        .stroke(Stroke::new(1.0, error_col))
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add_sized([82.0, 28.0], estop_btn).clicked() {
-                            self.trigger_emergency_stop(worker);
-                        }
-
-                        let arm_lbl = if self.is_armed { "ARMED" } else { "DISARMED" };
-                        let arm_col = if self.is_armed { success_col } else { text_muted };
-                        let arm_btn = egui::Button::new(RichText::new(arm_lbl).size(11.5).strong().color(arm_col))
-                            .fill(theme.base_100())
-                            .stroke(Stroke::new(1.0, if self.is_armed { success_col } else { border }))
-                            .corner_radius(CornerRadius::same(5));
-                        if ui.add_sized([84.0, 28.0], arm_btn).clicked() {
-                            self.is_armed = !self.is_armed;
-                            if !self.is_armed {
-                                self.drive_target_vel = 0.0;
-                                self.stop_drive_open_loop(worker);
-                                self.calibration.stop_open_loop(worker);
-                                self.joints.stop_inline_nudge(worker);
-                            }
-                            worker.send(WorkerCommand::SetTorqueEnable {
-                                node_id: 1,
-                                enable: self.is_armed,
-                            });
-                        }
-                    });
-                });
-            });
-    }
-
-    /// Renders Stage 3: Board Setup.
+    /// Renders Stage 3: Board Setup full-height (telemetry & E-STOP live in Global Top Bar).
     pub fn render_calibrate_stage(
         &mut self,
         ui: &mut Ui,
         worker: &WorkerHandles,
         theme: &ThemeMode,
     ) -> CalibrationAction {
-        let mut action = CalibrationAction::None;
-        let full_rect = ui.available_rect_before_wrap();
-        let ribbon_h = 42.0;
-        let gap = 10.0;
-
-        let ribbon_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), ribbon_h));
-        let stage_rect = Rect::from_min_size(
-            Pos2::new(full_rect.left(), ribbon_rect.bottom() + gap),
-            Vec2::new(full_rect.width(), (full_rect.height() - ribbon_h - gap).max(200.0)),
-        );
-        ui.allocate_rect(full_rect, egui::Sense::hover());
-
-        ui.scope_builder(UiBuilder::new().max_rect(ribbon_rect), |ui| {
-            self.render_telemetry_ribbon(ui, worker, theme);
-        });
-        ui.scope_builder(UiBuilder::new().max_rect(stage_rect), |ui| {
-            action = calibration::render_calibration(&mut self.calibration, ui, worker, theme);
-        });
-        action
+        calibration::render_calibration(
+            &mut self.calibration,
+            &mut self.vector_scope,
+            ui,
+            worker,
+            theme,
+        )
     }
 
-    /// Renders Stage 4: Joints & Drive Studio with clean horizontal sub-navigation (no cramped sidebar).
+    /// Renders Stage 4 (`Joints & Drive`) or `Board Tools` full-height (navigation lives in Global Sidebar).
     pub fn render(
         &mut self,
         ui: &mut Ui,
@@ -326,101 +312,7 @@ impl StudioState {
         worker: &WorkerHandles,
         theme: &ThemeMode,
     ) {
-        let full_rect = ui.available_rect_before_wrap();
-        let ribbon_h = 42.0;
-        let subnav_h = 38.0;
-        let gap = 10.0;
-
-        let ribbon_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), ribbon_h));
-        let subnav_rect = Rect::from_min_size(
-            Pos2::new(full_rect.left(), ribbon_rect.bottom() + gap),
-            Vec2::new(full_rect.width(), subnav_h),
-        );
-        let body_top = subnav_rect.bottom() + gap;
-        let body_rect = Rect::from_min_size(
-            Pos2::new(full_rect.left(), body_top),
-            Vec2::new(full_rect.width(), (full_rect.bottom() - body_top).max(200.0)),
-        );
-        ui.allocate_rect(full_rect, egui::Sense::hover());
-
-        ui.scope_builder(UiBuilder::new().max_rect(ribbon_rect), |ui| {
-            self.render_telemetry_ribbon(ui, worker, theme);
-        });
-
-        ui.scope_builder(UiBuilder::new().max_rect(subnav_rect), |ui| {
-            self.render_stage4_subnav(ui, worker, theme);
-        });
-
-        ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-            self.render_active_workspace(ui, worker, theme);
-        });
-    }
-
-    fn render_stage4_subnav(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
-        let surface = theme.base_200();
-        let border = theme.base_300();
-        let text_main = theme.base_content();
-        let text_muted = theme.text_muted();
-        let accent = theme.accent_barefoc();
-
-        let primary_tabs: &[(MotorWorkspace, &str)] = &[
-            (MotorWorkspace::JointSetup, "Joints & Kinematics"),
-            (MotorWorkspace::Drive, "Drive Cockpit"),
-        ];
-        let diag_tabs: &[(MotorWorkspace, &str)] = &[
-            (MotorWorkspace::Oscilloscope, "Scope"),
-            (MotorWorkspace::LoopTuning, "PID Tuning"),
-            (MotorWorkspace::VectorScope, "Vector"),
-            (MotorWorkspace::ControlTable, "Registers"),
-            (MotorWorkspace::BusSniffer, "Sniffer"),
-        ];
-
-        ui.horizontal(|ui| {
-            // Left: Primary Actuator tabs
-            for &(ws, label) in primary_tabs {
-                let active = self.active_workspace == ws;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(13.0)
-                        .strong()
-                        .color(if active { theme.primary_content() } else { text_main }),
-                )
-                .fill(if active { theme.primary() } else { surface })
-                .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(136.0, 34.0));
-                if ui.add(btn).clicked() && !active {
-                    self.joints.stop_inline_nudge(worker);
-                    self.stop_drive_open_loop(worker);
-                    self.active_workspace = ws;
-                }
-            }
-
-            // Right: Compact Diagnostic tabs (order reversed inside right_to_left)
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for &(ws, label) in diag_tabs.iter().rev() {
-                    let active = self.active_workspace == ws;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(12.0)
-                            .strong()
-                            .color(if active { accent } else { text_muted }),
-                    )
-                    .fill(if active { surface } else { egui::Color32::TRANSPARENT })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { accent } else { egui::Color32::TRANSPARENT },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(66.0, 30.0));
-                    if ui.add(btn).clicked() && !active {
-                        self.joints.stop_inline_nudge(worker);
-                        self.stop_drive_open_loop(worker);
-                        self.active_workspace = ws;
-                    }
-                }
-            });
-        });
+        self.render_active_workspace(ui, worker, theme);
     }
 
     fn render_active_workspace(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
@@ -438,14 +330,14 @@ impl StudioState {
                     self.active_workspace = MotorWorkspace::Drive;
                 }
             }
+            MotorWorkspace::LoopTuning => {
+                self.render_control_and_tuning(ui, worker, theme);
+            }
             MotorWorkspace::Drive => {
-                self.render_drive_cockpit(ui, worker, theme);
+                self.render_drive_and_scope(ui, worker, theme);
             }
             MotorWorkspace::Oscilloscope => {
                 col2_oscilloscope::render_oscilloscope(&mut self.oscilloscope, ui, worker, theme);
-            }
-            MotorWorkspace::LoopTuning => {
-                col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme);
             }
             MotorWorkspace::VectorScope => {
                 col3_vector_scope::render_vector_scopes(&mut self.vector_scope, ui, theme);
@@ -459,7 +351,250 @@ impl StudioState {
         }
     }
 
-    fn render_drive_cockpit(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
+    /// Stage 4 -> Control & Tuning: Cascaded PID + Safety Limits + Save to Board & INI.
+    fn render_control_and_tuning(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
+        let surface = theme.base_200();
+        let border = theme.base_300();
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
+        let accent = theme.accent_barefoc();
+
+        let active_joint_name = self.joints.active_joint().name.clone();
+        let active_motor = self.joints.active_joint().motor_a;
+        let board_name = if self.calibration.assign_board_name.trim().is_empty() {
+            "barefoc".to_string()
+        } else {
+            self.calibration.assign_board_name.clone()
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("control_tuning_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Header Strip
+                Frame::new()
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Control System & Loop Tuning · {active_joint_name} (M{active_motor})"))
+                                        .size(15.0)
+                                        .strong()
+                                        .color(text_main),
+                                );
+                                ui.label(
+                                    RichText::new("Tune cascaded Position, Velocity, and FOC Current loops live in RAM, then persist to board flash & INI.")
+                                        .size(12.0)
+                                        .color(text_muted),
+                                );
+                            });
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let save_btn = egui::Button::new(
+                                    RichText::new("Save to Board & Profile")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme.primary_content()),
+                                )
+                                .fill(theme.primary())
+                                .stroke(Stroke::new(1.0, theme.primary()))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized([172.0, 34.0], save_btn).clicked() {
+                                    worker.send(WorkerCommand::WriteRegister {
+                                        node_id: 1,
+                                        address: registers::REG_VOLTAGE_LIMIT,
+                                        data: self.voltage_limit_v.to_le_bytes().to_vec(),
+                                    });
+                                    worker.send(WorkerCommand::WriteRegister {
+                                        node_id: 1,
+                                        address: registers::REG_CURRENT_LIMIT,
+                                        data: self.diagram.current_limit.to_le_bytes().to_vec(),
+                                    });
+                                    worker.send(WorkerCommand::WriteRegister {
+                                        node_id: 1,
+                                        address: registers::REG_VELOCITY_LIMIT,
+                                        data: self.diagram.vel_limit.to_le_bytes().to_vec(),
+                                    });
+                                    worker.send(WorkerCommand::CommitSector15Nvm { node_id: 1 });
+                                    let ini_path = bare_bsp::runtime_profile_filename(&board_name, "default");
+                                    worker.send(WorkerCommand::BackupRuntimeProfileIni {
+                                        node_id: 1,
+                                        board_name: board_name.clone(),
+                                        profile_name: "default".to_string(),
+                                        ini_path: Some(ini_path),
+                                    });
+                                    self.tuning_save_status =
+                                        "Saved PID gains & safety limits to board flash + runtime INI".to_string();
+                                }
+
+                                let drive_btn = egui::Button::new(
+                                    RichText::new("Test in Drive & Scope")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(accent),
+                                )
+                                .fill(theme.base_100())
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized([148.0, 34.0], drive_btn).clicked() {
+                                    self.active_workspace = MotorWorkspace::Drive;
+                                    self.show_docked_scope = true;
+                                }
+                            });
+                        });
+
+                        if !self.tuning_save_status.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&self.tuning_save_status)
+                                    .size(11.5)
+                                    .color(theme.success()),
+                            );
+                        }
+                    });
+
+                ui.add_space(12.0);
+
+                let avail_w = ui.available_width().max(320.0);
+                let two_col = avail_w >= 860.0;
+
+                if two_col {
+                    let gap = 12.0;
+                    let left_w = ((avail_w - gap) * 0.62).max(400.0);
+                    let right_w = (avail_w - gap - left_w).max(260.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(Vec2::new(left_w, 0.0), |ui| {
+                            Frame::new()
+                                .fill(surface)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme);
+                                });
+                        });
+                        ui.add_space(gap);
+                        ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
+                            self.render_safety_limits_card(ui, worker, theme);
+                        });
+                    });
+                } else {
+                    Frame::new()
+                        .fill(surface)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme);
+                        });
+                    ui.add_space(12.0);
+                    self.render_safety_limits_card(ui, worker, theme);
+                }
+            });
+    }
+
+    fn render_safety_limits_card(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
+        let surface = theme.base_200();
+        let border = theme.base_300();
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
+
+        Frame::new()
+            .fill(surface)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Actuator Limits & Protection")
+                        .size(15.0)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.label(
+                    RichText::new("Runtime ceilings clamped inside the board's [safety] envelope.")
+                        .size(12.0)
+                        .color(text_muted),
+                );
+                ui.add_space(12.0);
+
+                let v_max = self.max_voltage_v.max(6.0);
+                let i_max = self.max_current_a.max(0.5);
+                let vel_max = self.max_velocity_rad_s.max(20.0);
+
+                ui.label(RichText::new("Phase Voltage Limit (V)").size(12.5).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.voltage_limit_v, 1.0..=v_max).suffix(" V"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: 1,
+                        address: registers::REG_VOLTAGE_LIMIT,
+                        data: self.voltage_limit_v.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Phase Current Limit (A)").size(12.5).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.diagram.current_limit, 0.2..=i_max).suffix(" A"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: 1,
+                        address: registers::REG_CURRENT_LIMIT,
+                        data: self.diagram.current_limit.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Velocity Ceiling (rad/s)").size(12.5).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.diagram.vel_limit, 5.0..=vel_max).suffix(" rad/s"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: 1,
+                        address: registers::REG_VELOCITY_LIMIT,
+                        data: self.diagram.vel_limit.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Profile Acceleration Ramp (rad/s²)").size(12.5).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.diagram.vel_ramp, 10.0..=1000.0).suffix(" rad/s²"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: 1,
+                        address: registers::REG_PROFILE_ACCELERATION,
+                        data: self.diagram.vel_ramp.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Board [safety] hard ceiling: {:.1} V  ·  {:.1} A  ·  {:.0} rad/s",
+                        self.max_voltage_v, self.max_current_a, self.max_velocity_rad_s
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(text_muted),
+                );
+            });
+    }
+
+    /// Stage 4 -> Drive & Live Scope: Joint switcher + 2-pane Drive Cockpit + docked collapsible Oscilloscope.
+    fn render_drive_and_scope(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
         let surface = theme.base_200();
         let border = theme.base_300();
         let text_main = theme.base_content();
@@ -468,17 +603,36 @@ impl StudioState {
 
         let total_rect = ui.available_rect_before_wrap();
         let rail_h = 38.0;
-        let gap = 12.0;
+        let gap = 10.0;
+        let can_dock_scope = self.show_docked_scope && total_rect.height() >= 540.0;
+        let scope_h = if can_dock_scope {
+            (total_rect.height() * 0.36).clamp(210.0, 290.0)
+        } else {
+            0.0
+        };
 
         let rail_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), rail_h));
         let body_top = rail_rect.bottom() + gap;
+        let body_bottom = if can_dock_scope {
+            total_rect.bottom() - scope_h - gap
+        } else {
+            total_rect.bottom()
+        };
         let body_rect = Rect::from_min_size(
             Pos2::new(total_rect.left(), body_top),
-            Vec2::new(total_rect.width(), (total_rect.bottom() - body_top).max(200.0)),
+            Vec2::new(total_rect.width(), (body_bottom - body_top).max(200.0)),
         );
+        let scope_rect = if can_dock_scope {
+            Some(Rect::from_min_size(
+                Pos2::new(total_rect.left(), body_rect.bottom() + gap),
+                Vec2::new(total_rect.width(), scope_h),
+            ))
+        } else {
+            None
+        };
         ui.allocate_rect(total_rect, egui::Sense::hover());
 
-        // Top Joint Switcher Strip
+        // Top Joint Switcher Strip + Live Scope Toggle
         ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
             ui.horizontal(|ui| {
                 for idx in 0..self.joints.joints.len() {
@@ -502,11 +656,29 @@ impl StudioState {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let scope_lbl = if self.show_docked_scope {
+                        "Hide Live Scope"
+                    } else {
+                        "Show Live Scope"
+                    };
+                    let scope_btn = egui::Button::new(
+                        RichText::new(scope_lbl)
+                            .size(12.0)
+                            .strong()
+                            .color(if self.show_docked_scope { accent } else { text_main }),
+                    )
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, if self.show_docked_scope { accent } else { border }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([122.0, 32.0], scope_btn).clicked() {
+                        self.show_docked_scope = !self.show_docked_scope;
+                    }
+
                     let edit_btn = egui::Button::new(RichText::new("Edit Kinematics").size(12.0).color(text_main))
                         .fill(surface)
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([124.0, 32.0], edit_btn).clicked() {
+                    if ui.add_sized([118.0, 32.0], edit_btn).clicked() {
                         self.stop_drive_open_loop(worker);
                         self.active_workspace = MotorWorkspace::JointSetup;
                     }
@@ -519,7 +691,7 @@ impl StudioState {
 
         if two_pane {
             let col_gap = 14.0;
-            let left_w = ((body_rect.width() - col_gap) * 0.42).clamp(290.0, 440.0);
+            let left_w = ((body_rect.width() - col_gap) * 0.42).clamp(280.0, 440.0);
             let right_w = (body_rect.width() - col_gap - left_w).max(300.0);
             let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(left_w, body_rect.height()));
             let right_rect = Rect::from_min_size(
@@ -532,14 +704,39 @@ impl StudioState {
                     .fill(surface)
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(20))
+                    .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new((left_w - 40.0).max(160.0), (body_rect.height() - 40.0).max(160.0)));
-                        if active_joint.dof == JointDof::TwoDof {
-                            self.render_2dof_visualizer(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
-                        } else {
-                            self.render_1dof_visualizer(&active_joint, ui, theme, border, text_main, text_muted, accent);
-                        }
+                        ui.set_min_size(Vec2::new(
+                            (left_w - 32.0).max(160.0),
+                            (body_rect.height() - 32.0).max(160.0),
+                        ));
+                        egui::ScrollArea::vertical()
+                            .id_salt("drive_left_vis_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if active_joint.dof == JointDof::TwoDof {
+                                    self.render_2dof_visualizer(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
+                                } else {
+                                    self.render_1dof_visualizer(
+                                        &active_joint,
+                                        ui,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
+                                }
+                            });
                     });
             });
 
@@ -548,17 +745,38 @@ impl StudioState {
                     .fill(surface)
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(20))
+                    .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new((right_w - 40.0).max(160.0), (body_rect.height() - 40.0).max(160.0)));
+                        ui.set_min_size(Vec2::new(
+                            (right_w - 32.0).max(160.0),
+                            (body_rect.height() - 32.0).max(160.0),
+                        ));
                         egui::ScrollArea::vertical()
                             .id_salt("drive_right_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if active_joint.dof == JointDof::TwoDof {
-                                    self.render_2dof_command_deck(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
+                                    self.render_2dof_command_deck(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 } else {
-                                    self.render_1dof_command_deck(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
+                                    self.render_1dof_command_deck(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 }
                             });
                     });
@@ -573,27 +791,80 @@ impl StudioState {
                             .fill(surface)
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(16))
+                            .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 if active_joint.dof == JointDof::TwoDof {
-                                    self.render_2dof_visualizer(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
+                                    self.render_2dof_visualizer(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 } else {
-                                    self.render_1dof_visualizer(&active_joint, ui, theme, border, text_main, text_muted, accent);
+                                    self.render_1dof_visualizer(
+                                        &active_joint,
+                                        ui,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 }
                             });
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         Frame::new()
                             .fill(surface)
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(16))
+                            .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 if active_joint.dof == JointDof::TwoDof {
-                                    self.render_2dof_command_deck(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
+                                    self.render_2dof_command_deck(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 } else {
-                                    self.render_1dof_command_deck(&active_joint, ui, worker, theme, border, text_main, text_muted, accent);
+                                    self.render_1dof_command_deck(
+                                        &active_joint,
+                                        ui,
+                                        worker,
+                                        theme,
+                                        border,
+                                        text_main,
+                                        text_muted,
+                                        accent,
+                                    );
                                 }
                             });
+                    });
+            });
+        }
+
+        // Docked Live Oscilloscope & Step Benchmark Drawer
+        if let Some(s_rect) = scope_rect {
+            ui.scope_builder(UiBuilder::new().max_rect(s_rect), |ui| {
+                Frame::new()
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (s_rect.width() - 24.0).max(200.0),
+                            (s_rect.height() - 16.0).max(140.0),
+                        ));
+                        col2_oscilloscope::render_oscilloscope(&mut self.oscilloscope, ui, worker, theme);
                     });
             });
         }
@@ -612,7 +883,12 @@ impl StudioState {
     ) {
         let (joint_pos, _) = joint.forward_kinematics(&self.motor_positions);
         let ratio = joint.gear_ratio.max(0.05);
-        let joint_vel = self.motor_velocities[joint.motor_a.min(3)] / ratio;
+        let m_pos = self.motor_pos(joint.motor_a);
+        let joint_vel = self.motor_vel(joint.motor_a) / ratio;
+        let output_angle = joint
+            .output_sensor
+            .and_then(|s| self.calibration.sensors.get(s))
+            .map(|ch| ch.angle_rad);
 
         ui.vertical_centered(|ui| {
             ui.label(
@@ -621,61 +897,69 @@ impl StudioState {
                     .strong()
                     .color(text_main),
             );
-            ui.label(
-                RichText::new(format!("Motor {} · Ratio {:.1}:1", joint.motor_a, ratio))
-                    .monospace()
-                    .size(11.5)
-                    .color(text_muted),
-            );
-            ui.add_space(16.0);
+            let dual_lbl = match joint.output_sensor {
+                Some(s) => format!("M{} · Ratio {:.1}:1 · Dual-Enc S{s}", joint.motor_a, ratio),
+                None => format!("Motor {} · Ratio {:.1}:1", joint.motor_a, ratio),
+            };
+            ui.label(RichText::new(dual_lbl).monospace().size(11.5).color(text_muted));
+            ui.add_space(10.0);
 
-            let dial_size = 216.0;
+            let dial_size = if self.show_docked_scope { 168.0 } else { 212.0 };
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(dial_size), egui::Sense::hover());
             let painter = ui.painter();
             let c = rect.center();
-            let r = 98.0;
+            let r = dial_size * 0.45;
 
             painter.circle_filled(c, r, theme.base_100());
             painter.circle_stroke(c, r, Stroke::new(1.5, border));
             painter.circle_stroke(c, r * 0.65, Stroke::new(1.0, border));
 
-            // 12 radial ticks
             for i in 0..12 {
                 let a = (i as f32) * (PI / 6.0);
-                let inner = if i % 3 == 0 { r - 11.0 } else { r - 6.0 };
+                let inner = if i % 3 == 0 { r - 10.0 } else { r - 5.0 };
                 painter.line_segment(
-                    [Pos2::new(c.x + inner * a.cos(), c.y + inner * a.sin()), Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())],
+                    [
+                        Pos2::new(c.x + inner * a.cos(), c.y + inner * a.sin()),
+                        Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()),
+                    ],
                     Stroke::new(if i % 3 == 0 { 1.6 } else { 1.0 }, border),
                 );
             }
 
             // Soft travel limit ticks
             for lim in [joint.soft_limit_min_deg.to_radians(), joint.soft_limit_max_deg.to_radians()] {
-                let p0 = Pos2::new(c.x + (r - 12.0) * lim.cos(), c.y + (r - 12.0) * lim.sin());
+                let p0 = Pos2::new(c.x + (r - 11.0) * lim.cos(), c.y + (r - 11.0) * lim.sin());
                 let p1 = Pos2::new(c.x + (r + 3.0) * lim.cos(), c.y + (r + 3.0) * lim.sin());
-                painter.line_segment([p0, p1], Stroke::new(2.2, theme.warning()));
+                painter.line_segment([p0, p1], Stroke::new(2.0, theme.warning()));
             }
 
             // Target marker when in Position mode
             if self.drive_mode == DriveMode::Position {
                 let t_pt = Pos2::new(
-                    c.x + (r - 12.0) * self.drive_target_pos.cos(),
-                    c.y + (r - 12.0) * self.drive_target_pos.sin(),
+                    c.x + (r - 10.0) * self.drive_target_pos.cos(),
+                    c.y + (r - 10.0) * self.drive_target_pos.sin(),
                 );
-                painter.circle_stroke(t_pt, 6.0, Stroke::new(2.0, theme.warning()));
+                painter.circle_stroke(t_pt, 5.5, Stroke::new(2.0, theme.warning()));
             }
 
-            // Live shaft vector
-            let tip = Pos2::new(c.x + (r - 10.0) * joint_pos.cos(), c.y + (r - 10.0) * joint_pos.sin());
-            painter.line_segment([c, tip], Stroke::new(3.2, accent));
-            painter.circle_filled(c, 5.5, text_main);
+            // Optional external output sensor needle (Dual-Encoder)
+            if let Some(out_a) = output_angle {
+                let out_tip = Pos2::new(c.x + (r - 6.0) * out_a.cos(), c.y + (r - 6.0) * out_a.sin());
+                painter.line_segment([c, out_tip], Stroke::new(2.4, theme.success()));
+                painter.circle_filled(out_tip, 4.0, theme.success());
+            }
 
-            ui.add_space(16.0);
+            // Computed joint vector
+            let tip = Pos2::new(c.x + (r - 12.0) * joint_pos.cos(), c.y + (r - 12.0) * joint_pos.sin());
+            painter.line_segment([c, tip], Stroke::new(3.0, accent));
+            painter.circle_filled(c, 5.0, text_main);
+
+            ui.add_space(10.0);
             let deg = joint_pos.to_degrees().rem_euclid(360.0);
             ui.label(
                 RichText::new(format!("{deg:5.1}°"))
                     .monospace()
-                    .size(26.0)
+                    .size(22.0)
                     .strong()
                     .color(text_main),
             );
@@ -683,12 +967,31 @@ impl StudioState {
                 RichText::new(format!(
                     "{:+.2} rad/s  ·  Motor {:+.1}°",
                     joint_vel,
-                    self.motor_positions[joint.motor_a.min(3)].to_degrees()
+                    m_pos.to_degrees()
                 ))
                 .monospace()
-                .size(12.0)
+                .size(11.5)
                 .color(accent),
             );
+            if let Some(out_a) = output_angle {
+                let mut diff = (out_a - joint_pos).to_degrees();
+                while diff > 180.0 {
+                    diff -= 360.0;
+                }
+                while diff < -180.0 {
+                    diff += 360.0;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Ext Output {:5.1}°  ·  Deflection {:+.2}°",
+                        out_a.to_degrees().rem_euclid(360.0),
+                        diff
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme.success()),
+                );
+            }
         });
     }
 
@@ -719,12 +1022,12 @@ impl StudioState {
                     .size(11.5)
                     .color(text_muted),
             );
-            ui.add_space(14.0);
+            ui.add_space(10.0);
 
-            let pad_size = 216.0;
+            let pad_size = if self.show_docked_scope { 168.0 } else { 212.0 };
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(pad_size), egui::Sense::click_and_drag());
             let c = rect.center();
-            let r = 98.0;
+            let r = pad_size * 0.45;
 
             if resp.dragged() || resp.clicked() {
                 if let Some(pointer) = resp.interact_pointer_pos() {
@@ -743,24 +1046,33 @@ impl StudioState {
             painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], Stroke::new(1.0, border));
             painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], Stroke::new(1.0, border));
 
-            // Axis micro-labels
-            painter.text(Pos2::new(c.x, c.y - r + 8.0), egui::Align2::CENTER_TOP, "+PITCH", egui::FontId::monospace(9.5), text_muted);
-            painter.text(Pos2::new(c.x + r - 8.0, c.y - 4.0), egui::Align2::RIGHT_BOTTOM, "+ROLL", egui::FontId::monospace(9.5), text_muted);
+            painter.text(
+                Pos2::new(c.x, c.y - r + 6.0),
+                egui::Align2::CENTER_TOP,
+                "+PITCH",
+                egui::FontId::monospace(9.5),
+                text_muted,
+            );
+            painter.text(
+                Pos2::new(c.x + r - 6.0, c.y - 4.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "+ROLL",
+                egui::FontId::monospace(9.5),
+                text_muted,
+            );
 
-            // Target ring
             let tx = (self.drive_roll_deg / max_deg).clamp(-1.0, 1.0);
             let ty = -(self.drive_pitch_deg / max_deg).clamp(-1.0, 1.0);
             let target_pt = Pos2::new(c.x + tx * (r - 8.0), c.y + ty * (r - 8.0));
-            painter.circle_stroke(target_pt, 7.5, Stroke::new(2.0, theme.warning()));
+            painter.circle_stroke(target_pt, 6.5, Stroke::new(2.0, theme.warning()));
 
-            // Measured vector
             let mx = (meas_roll.to_degrees() / max_deg).clamp(-1.0, 1.0);
             let my = -(meas_pitch.to_degrees() / max_deg).clamp(-1.0, 1.0);
             let meas_pt = Pos2::new(c.x + mx * (r - 8.0), c.y + my * (r - 8.0));
-            painter.line_segment([c, meas_pt], Stroke::new(2.6, accent));
-            painter.circle_filled(meas_pt, 6.0, accent);
+            painter.line_segment([c, meas_pt], Stroke::new(2.4, accent));
+            painter.circle_filled(meas_pt, 5.5, accent);
 
-            ui.add_space(14.0);
+            ui.add_space(10.0);
             ui.label(
                 RichText::new(format!(
                     "Pitch {:+.1}°   ·   Roll {:+.1}°",
@@ -768,7 +1080,7 @@ impl StudioState {
                     meas_roll.to_degrees()
                 ))
                 .monospace()
-                .size(16.0)
+                .size(15.0)
                 .strong()
                 .color(text_main),
             );
@@ -776,12 +1088,12 @@ impl StudioState {
                 RichText::new(format!(
                     "M{}: {:+.1}°   ·   M{}: {:+.1}°",
                     joint.motor_a,
-                    self.motor_positions[joint.motor_a.min(3)].to_degrees(),
+                    self.motor_pos(joint.motor_a).to_degrees(),
                     joint.motor_b,
-                    self.motor_positions[joint.motor_b.min(3)].to_degrees()
+                    self.motor_pos(joint.motor_b).to_degrees()
                 ))
                 .monospace()
-                .size(12.0)
+                .size(11.5)
                 .color(text_muted),
             );
         });
@@ -799,12 +1111,12 @@ impl StudioState {
         text_muted: egui::Color32,
         accent: egui::Color32,
     ) {
-        let motor_slot = joint.motor_a.min(3);
+        let max_slot = self.calibration.motors.len().saturating_sub(1);
+        let motor_slot = joint.motor_a.min(max_slot);
         let ratio = joint.gear_ratio.max(0.05);
         let pane_w = ui.available_width().max(260.0);
 
-        // Mode Switcher Row
-        let mode_w = ((pane_w - 16.0) / 3.0).clamp(90.0, 165.0);
+        let mode_w = ((pane_w - 16.0) / 3.0).clamp(88.0, 165.0);
         ui.horizontal(|ui| {
             for (mode, label) in [
                 (DriveMode::Velocity, "Velocity"),
@@ -821,22 +1133,22 @@ impl StudioState {
                 .fill(if active { theme.primary() } else { theme.base_100() })
                 .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
                 .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([mode_w, 36.0], btn).clicked() && !active {
+                if ui.add_sized([mode_w, 34.0], btn).clicked() && !active {
                     self.stop_drive_open_loop(worker);
                     self.drive_mode = mode;
                 }
             }
         });
 
-        ui.add_space(16.0);
+        ui.add_space(12.0);
         ui.separator();
-        ui.add_space(16.0);
+        ui.add_space(12.0);
 
         match self.drive_mode {
             DriveMode::Velocity => {
-                ui.label(RichText::new("Target Joint Velocity").size(14.0).strong().color(text_main));
-                ui.add_space(8.0);
-                ui.spacing_mut().slider_width = (pane_w - 110.0).max(160.0);
+                ui.label(RichText::new("Target Joint Velocity").size(13.5).strong().color(text_main));
+                ui.add_space(6.0);
+                ui.spacing_mut().slider_width = (pane_w - 110.0).max(150.0);
                 if ui
                     .add(egui::Slider::new(&mut self.drive_target_vel, -60.0..=60.0).suffix(" rad/s"))
                     .changed()
@@ -854,8 +1166,8 @@ impl StudioState {
                     });
                 }
 
-                ui.add_space(14.0);
-                let btn_w = ((pane_w - 32.0) / 5.0).max(58.0);
+                ui.add_space(12.0);
+                let btn_w = ((pane_w - 32.0) / 5.0).max(54.0);
                 ui.horizontal(|ui| {
                     for (label, vel) in [
                         ("-30", -30.0f32),
@@ -874,7 +1186,7 @@ impl StudioState {
                         .fill(if is_stop { theme.error() } else { theme.base_100() })
                         .stroke(Stroke::new(1.0, if is_stop { theme.error() } else { border }))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([btn_w, 36.0], btn).clicked() {
+                        if ui.add_sized([btn_w, 34.0], btn).clicked() {
                             self.drive_target_vel = vel;
                             if !is_stop && !self.is_armed {
                                 self.is_armed = true;
@@ -894,9 +1206,9 @@ impl StudioState {
             DriveMode::Position => {
                 let min_rad = joint.soft_limit_min_deg.to_radians().min(-0.5);
                 let max_rad = joint.soft_limit_max_deg.to_radians().max(0.5);
-                ui.label(RichText::new("Target Joint Position").size(14.0).strong().color(text_main));
-                ui.add_space(8.0);
-                ui.spacing_mut().slider_width = (pane_w - 110.0).max(160.0);
+                ui.label(RichText::new("Target Joint Position").size(13.5).strong().color(text_main));
+                ui.add_space(6.0);
+                ui.spacing_mut().slider_width = (pane_w - 110.0).max(150.0);
                 if ui
                     .add(egui::Slider::new(&mut self.drive_target_pos, min_rad..=max_rad).suffix(" rad"))
                     .changed()
@@ -915,8 +1227,8 @@ impl StudioState {
                     });
                 }
 
-                ui.add_space(14.0);
-                let btn_w = ((pane_w - 32.0) / 5.0).max(60.0);
+                ui.add_space(12.0);
+                let btn_w = ((pane_w - 32.0) / 5.0).max(58.0);
                 ui.horizontal(|ui| {
                     for (label, delta_opt) in [
                         ("-90°", Some(-PI / 2.0)),
@@ -925,11 +1237,11 @@ impl StudioState {
                         ("+45°", Some(PI / 4.0)),
                         ("+90°", Some(PI / 2.0)),
                     ] {
-                        let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(text_main))
+                        let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(text_main))
                             .fill(theme.base_100())
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([btn_w, 36.0], btn).clicked() {
+                        if ui.add_sized([btn_w, 34.0], btn).clicked() {
                             self.drive_target_pos = match delta_opt {
                                 Some(d) => (self.drive_target_pos + d).clamp(min_rad, max_rad),
                                 None => 0.0,
@@ -950,7 +1262,7 @@ impl StudioState {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 let (cur_joint, _) = joint.forward_kinematics(&self.motor_positions);
                 let err = self.drive_target_pos - cur_joint;
                 ui.label(
@@ -960,67 +1272,71 @@ impl StudioState {
                         err.to_degrees()
                     ))
                     .monospace()
-                    .size(12.0)
+                    .size(11.5)
                     .color(text_muted),
                 );
             }
             DriveMode::OpenLoop => {
                 ui.label(
                     RichText::new(format!("Open-Loop Test Spin (Motor {motor_slot})"))
-                        .size(14.0)
+                        .size(13.5)
                         .strong()
                         .color(text_main),
                 );
                 ui.label(
                     RichText::new("Spins directly by voltage without encoder feedback. Release button to stop.")
-                        .size(12.0)
+                        .size(11.5)
                         .color(text_muted),
                 );
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 egui::Grid::new("drive_ol_grid")
                     .num_columns(2)
-                    .spacing([14.0, 10.0])
+                    .spacing([14.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Voltage").size(12.5).color(text_muted));
+                        ui.label(RichText::new("Voltage").size(12.0).color(text_muted));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().slider_width = (pane_w - 190.0).max(120.0);
+                            ui.spacing_mut().slider_width = (pane_w - 190.0).max(110.0);
                             ui.add(egui::Slider::new(&mut self.drive_open_loop_v, 0.5..=6.0).step_by(0.1).suffix(" V"));
                         });
                         ui.end_row();
-                        ui.label(RichText::new("Speed").size(12.5).color(text_muted));
+                        ui.label(RichText::new("Speed").size(12.0).color(text_muted));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().slider_width = (pane_w - 190.0).max(120.0);
-                            ui.add(egui::Slider::new(&mut self.drive_open_loop_vel, 0.5..=15.0).step_by(0.5).suffix(" rad/s"));
+                            ui.spacing_mut().slider_width = (pane_w - 190.0).max(110.0);
+                            ui.add(
+                                egui::Slider::new(&mut self.drive_open_loop_vel, 0.5..=15.0)
+                                    .step_by(0.5)
+                                    .suffix(" rad/s"),
+                            );
                         });
                         ui.end_row();
                     });
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 let mut held_dir: i8 = 0;
-                let stop_w = 88.0;
-                let dir_w = ((pane_w - stop_w - 16.0) / 2.0).max(96.0);
+                let stop_w = 84.0;
+                let dir_w = ((pane_w - stop_w - 16.0) / 2.0).max(90.0);
                 ui.horizontal(|ui| {
-                    let ccw = egui::Button::new(RichText::new("Hold CCW").size(13.0).strong().color(text_main))
+                    let ccw = egui::Button::new(RichText::new("Hold CCW").size(12.5).strong().color(text_main))
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([dir_w, 40.0], ccw).is_pointer_button_down_on() {
+                    if ui.add_sized([dir_w, 36.0], ccw).is_pointer_button_down_on() {
                         held_dir = -1;
                     }
-                    let stop = egui::Button::new(RichText::new("STOP").size(13.0).strong().color(theme.error()))
+                    let stop = egui::Button::new(RichText::new("STOP").size(12.5).strong().color(theme.error()))
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, theme.error()))
                         .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([stop_w, 40.0], stop).clicked() {
+                    if ui.add_sized([stop_w, 36.0], stop).clicked() {
                         held_dir = 0;
                         self.stop_drive_open_loop(worker);
                     }
-                    let cw = egui::Button::new(RichText::new("Hold CW").size(13.0).strong().color(text_main))
+                    let cw = egui::Button::new(RichText::new("Hold CW").size(12.5).strong().color(text_main))
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([dir_w, 40.0], cw).is_pointer_button_down_on() {
+                    if ui.add_sized([dir_w, 36.0], cw).is_pointer_button_down_on() {
                         held_dir = 1;
                     }
                 });
@@ -1039,9 +1355,9 @@ impl StudioState {
             }
         }
 
-        ui.add_space(18.0);
-        ui.separator();
         ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
         self.render_diagnostic_shortcuts(ui, theme, border, accent, text_muted);
     }
 
@@ -1068,23 +1384,23 @@ impl StudioState {
                 let active = self.two_dof_tab == tab;
                 let btn = egui::Button::new(
                     RichText::new(label)
-                        .size(13.0)
+                        .size(12.5)
                         .strong()
                         .color(if active { theme.primary_content() } else { text_main }),
                 )
                 .fill(if active { theme.primary() } else { theme.base_100() })
                 .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
                 .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([tab_w, 36.0], btn).clicked() && !active {
+                if ui.add_sized([tab_w, 34.0], btn).clicked() && !active {
                     self.stop_drive_open_loop(worker);
                     self.two_dof_tab = tab;
                 }
             }
         });
 
-        ui.add_space(16.0);
+        ui.add_space(12.0);
         ui.separator();
-        ui.add_space(16.0);
+        ui.add_space(12.0);
 
         match self.two_dof_tab {
             TwoDofDriveTab::CoupledPose => {
@@ -1092,15 +1408,15 @@ impl StudioState {
                 let max_d = joint.soft_limit_max_deg.max(10.0);
                 let mut changed = false;
 
-                ui.spacing_mut().slider_width = (pane_w - 110.0).max(160.0);
-                ui.label(RichText::new("Target Pitch").size(13.0).strong().color(text_main));
+                ui.spacing_mut().slider_width = (pane_w - 110.0).max(150.0);
+                ui.label(RichText::new("Target Pitch").size(12.5).strong().color(text_main));
                 ui.add_space(4.0);
                 if ui.add(egui::Slider::new(&mut self.drive_pitch_deg, min_d..=max_d).suffix("°")).changed() {
                     changed = true;
                 }
 
-                ui.add_space(12.0);
-                ui.label(RichText::new("Target Roll").size(13.0).strong().color(text_main));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Target Roll").size(12.5).strong().color(text_main));
                 ui.add_space(4.0);
                 if ui.add(egui::Slider::new(&mut self.drive_roll_deg, min_d..=max_d).suffix("°")).changed() {
                     changed = true;
@@ -1110,8 +1426,8 @@ impl StudioState {
                     self.send_2dof_joint_target(joint, worker);
                 }
 
-                ui.add_space(14.0);
-                let pose_w = ((pane_w - 32.0) / 5.0).max(62.0);
+                ui.add_space(10.0);
+                let pose_w = ((pane_w - 32.0) / 5.0).max(58.0);
                 ui.horizontal(|ui| {
                     for (label, p, r) in [
                         ("Center", 0.0f32, 0.0f32),
@@ -1124,7 +1440,7 @@ impl StudioState {
                             .fill(theme.base_100())
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([pose_w, 34.0], btn).clicked() {
+                        if ui.add_sized([pose_w, 32.0], btn).clicked() {
                             self.drive_pitch_deg = joints::clamp_joint_deg(p, joint);
                             self.drive_roll_deg = joints::clamp_joint_deg(r, joint);
                             self.send_2dof_joint_target(joint, worker);
@@ -1132,7 +1448,7 @@ impl StudioState {
                     }
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 let resolved = joint.inverse_kinematics(self.drive_pitch_deg.to_radians(), self.drive_roll_deg.to_radians());
                 if resolved.len() == 2 {
                     ui.label(
@@ -1145,7 +1461,7 @@ impl StudioState {
                             joint.coupling_bit()
                         ))
                         .monospace()
-                        .size(11.5)
+                        .size(11.0)
                         .color(accent),
                     );
                 }
@@ -1153,55 +1469,56 @@ impl StudioState {
             TwoDofDriveTab::OpenLoopNudge => {
                 ui.label(
                     RichText::new("Independent Open-Loop Motor Nudge")
-                        .size(14.0)
+                        .size(13.5)
                         .strong()
                         .color(text_main),
                 );
                 ui.label(
                     RichText::new("Hold either motor button to test individual cable/bevel direction without closed-loop coupling.")
-                        .size(12.0)
+                        .size(11.5)
                         .color(text_muted),
                 );
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
+                let max_slot = self.calibration.motors.len().saturating_sub(1);
                 let mut held: Option<usize> = None;
-                let ma = joint.motor_a.min(3);
-                let mb = joint.motor_b.min(3);
-                let btn_w = ((pane_w - 104.0) / 2.0).max(100.0);
+                let ma = joint.motor_a.min(max_slot);
+                let mb = joint.motor_b.min(max_slot);
+                let btn_w = ((pane_w - 104.0) / 2.0).max(96.0);
                 ui.horizontal(|ui| {
                     let a_active = self.drive_2dof_nudge_motor == Some(ma);
                     let btn_a = egui::Button::new(
                         RichText::new(format!("Hold Nudge M{ma}"))
-                            .size(13.0)
+                            .size(12.5)
                             .strong()
                             .color(if a_active { theme.primary_content() } else { text_main }),
                     )
                     .fill(if a_active { accent } else { theme.base_100() })
                     .stroke(Stroke::new(1.0, if a_active { accent } else { border }))
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([btn_w, 40.0], btn_a).is_pointer_button_down_on() {
+                    if ui.add_sized([btn_w, 38.0], btn_a).is_pointer_button_down_on() {
                         held = Some(ma);
                     }
 
                     let b_active = self.drive_2dof_nudge_motor == Some(mb);
                     let btn_b = egui::Button::new(
                         RichText::new(format!("Hold Nudge M{mb}"))
-                            .size(13.0)
+                            .size(12.5)
                             .strong()
                             .color(if b_active { theme.primary_content() } else { text_main }),
                     )
                     .fill(if b_active { accent } else { theme.base_100() })
                     .stroke(Stroke::new(1.0, if b_active { accent } else { border }))
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([btn_w, 40.0], btn_b).is_pointer_button_down_on() {
+                    if ui.add_sized([btn_w, 38.0], btn_b).is_pointer_button_down_on() {
                         held = Some(mb);
                     }
 
-                    let stop = egui::Button::new(RichText::new("STOP").size(13.0).strong().color(theme.error()))
+                    let stop = egui::Button::new(RichText::new("STOP").size(12.5).strong().color(theme.error()))
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, theme.error()))
                         .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([84.0, 40.0], stop).clicked() {
+                    if ui.add_sized([80.0, 38.0], stop).clicked() {
                         held = None;
                         self.stop_drive_open_loop(worker);
                     }
@@ -1224,9 +1541,9 @@ impl StudioState {
             }
         }
 
-        ui.add_space(18.0);
-        ui.separator();
         ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
         self.render_diagnostic_shortcuts(ui, theme, border, accent, text_muted);
     }
 
@@ -1256,20 +1573,32 @@ impl StudioState {
         text_muted: egui::Color32,
     ) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Tune & inspect:").size(12.0).color(text_muted));
-            let scope_btn = egui::Button::new(RichText::new("Oscilloscope").size(12.0).color(accent))
+            ui.label(RichText::new("Quick jump:").size(12.0).color(text_muted));
+            let pid_btn = egui::Button::new(RichText::new("Control & PID Tuning").size(12.0).color(accent))
                 .fill(theme.base_100())
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(5));
-            if ui.add_sized([102.0, 28.0], scope_btn).clicked() {
-                self.active_workspace = MotorWorkspace::Oscilloscope;
-            }
-            let pid_btn = egui::Button::new(RichText::new("PID Tuning").size(12.0).color(accent))
-                .fill(theme.base_100())
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(5));
-            if ui.add_sized([92.0, 28.0], pid_btn).clicked() {
+            if ui.add_sized([142.0, 28.0], pid_btn).clicked() {
                 self.active_workspace = MotorWorkspace::LoopTuning;
+            }
+            let scope_btn = egui::Button::new(
+                RichText::new(if self.show_docked_scope {
+                    "Full-Screen Scope"
+                } else {
+                    "Dock Live Scope"
+                })
+                .size(12.0)
+                .color(accent),
+            )
+            .fill(theme.base_100())
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(5));
+            if ui.add_sized([124.0, 28.0], scope_btn).clicked() {
+                if self.show_docked_scope {
+                    self.active_workspace = MotorWorkspace::Oscilloscope;
+                } else {
+                    self.show_docked_scope = true;
+                }
             }
         });
     }

@@ -37,6 +37,7 @@ pub enum ProjectKind {
 pub enum SetupAction {
     None,
     ContinueToCalibrate,
+    BoardConfigUpdated,
 }
 
 /// Auto-detect whether a configuration is BareFOC (`barefoc.cfg`) or BareBOOT (`bareboot.cfg`).
@@ -238,7 +239,6 @@ impl SetupState {
         let mut action = SetupAction::None;
         let bg_card = theme.base_200();
         let border_color = theme.base_300();
-        let text_main = theme.base_content();
         let text_muted = theme.text_muted();
 
         let is_bareboot = self.project_kind == ProjectKind::Bareboot;
@@ -293,7 +293,7 @@ impl SetupState {
             ui.add_space(8.0);
         }
 
-        // Compact Target + Sub-View Header Strip
+        // Compact Target Header Strip (sub-pages live in Global Left Sidebar)
         Frame::new()
             .fill(bg_card)
             .stroke(Stroke::new(1.0, border_color))
@@ -310,7 +310,7 @@ impl SetupState {
                         } else {
                             self.selected_bsp_name.clone()
                         })
-                        .width(185.0)
+                        .width(195.0)
                         .show_ui(ui, |ui| {
                             for entry in discovered_boards {
                                 let name = &entry.config.board.name;
@@ -330,16 +330,26 @@ impl SetupState {
                                         );
                                     }
                                     self.sync_from_cfg();
+                                    action = SetupAction::BoardConfigUpdated;
                                 }
                             }
                         });
 
                     if let Some(cfg) = &self.parsed_barefoc {
+                        let motor_count: usize = cfg
+                            .motor_driver_slots()
+                            .iter()
+                            .map(|(_, md)| md.channel_count().max(1))
+                            .sum::<usize>()
+                            .max(1);
+                        let sensor_count = cfg.sensor.len().max(1);
                         ui.label(
                             RichText::new(format!(
-                                "{}  ·  {} KB Flash",
+                                "{}  ·  {} KB Flash  ·  {}M / {}S",
                                 cfg.board.mcu,
-                                cfg.memory.flash_size / 1024
+                                cfg.memory.flash_size / 1024,
+                                motor_count,
+                                sensor_count
                             ))
                             .monospace()
                             .size(11.5)
@@ -359,32 +369,27 @@ impl SetupState {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let nav_items: &[(SetupPage, &str)] = &[
-                            (SetupPage::CfgConfig, "Config Editor"),
-                            (SetupPage::OverviewBus, "Pinout & Bus"),
-                            (SetupPage::Flash, "Flash Firmware"),
-                        ];
-                        for (page, title) in nav_items {
-                            let is_active = self.active_page == *page;
-                            let btn = egui::Button::new(
-                                RichText::new(*title)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(if is_active { theme.primary_content() } else { text_main }),
-                            )
-                            .fill(if is_active { theme.primary() } else { theme.base_100() })
-                            .stroke(Stroke::new(1.0, if is_active { theme.primary() } else { border_color }))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([116.0, 32.0], btn).clicked() {
-                                self.active_page = *page;
-                            }
-                        }
+                        let page_title = match self.active_page {
+                            SetupPage::Flash => "Firmware & Flash",
+                            SetupPage::OverviewBus => "Pins & Host Bus",
+                            SetupPage::CfgConfig => "Config (.cfg)",
+                        };
+                        ui.label(
+                            RichText::new(page_title)
+                                .size(12.0)
+                                .strong()
+                                .color(text_muted),
+                        );
                     });
                 });
             });
 
         ui.add_space(10.0);
-        self.render_active_page(ui, available_boards, discovered_boards, worker, theme);
+        if self.render_active_page(ui, available_boards, discovered_boards, worker, theme)
+            && action == SetupAction::None
+        {
+            action = SetupAction::BoardConfigUpdated;
+        }
 
         action
     }
@@ -396,7 +401,8 @@ impl SetupState {
         discovered_boards: &[DiscoveredBoard],
         worker: &WorkerHandles,
         theme: &ThemeMode,
-    ) {
+    ) -> bool {
+        let mut cfg_updated = false;
         match self.active_page {
             SetupPage::Flash => {
                 self.render_unified_flash(ui, discovered_boards, worker, theme);
@@ -415,6 +421,7 @@ impl SetupState {
                 );
                 if self.cfg_editor.content != prev_content || self.cfg_editor.file_path != prev_path {
                     self.sync_from_cfg();
+                    cfg_updated = true;
                 }
                 if self.cfg_editor.runtime_saved {
                     self.cfg_editor.runtime_saved = false;
@@ -430,6 +437,7 @@ impl SetupState {
                 }
             }
         }
+        cfg_updated
     }
 
     fn render_overview_and_bus(

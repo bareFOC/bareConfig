@@ -1,14 +1,27 @@
-//! Stage 1: Unified Connect & Board Selection View for bareConfig.
+//! Stage 1: Full-Width Home Dashboard for bareConfig Workbench.
 //!
-//! Provides a calm, opinionated entry point with two unmistakable starting paths
-//! (Offline Simulation vs. Physical Hardware), clean board preset cards, and
-//! progressive disclosure for manual bus parameters and custom board creation.
+//! Provides an approachable, board-agnostic home hub (no sidebar):
+//! - Live Workbench Readiness & Quick-Jump Strip (Board & Flash, Board Setup, Joints & Drive)
+//! - Side-by-side Offline Simulation vs. Physical Hardware connection cards
+//! - Dynamic Any-Board Library with `Import / Paste .cfg`, `+ Custom Board` (1–4 motors), and GitHub Sync
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use crate::bsp::discovery::DiscoveredBoard;
+use crate::bsp::schema::parse_barefoc_cfg;
 use crate::engine::transports::{AdapterKind, DetectedAdapter};
 use crate::icons;
 use crate::theme::ThemeMode;
+
+/// Dynamic hardware & workflow readiness summary rendered on the Home Dashboard.
+pub struct HomeDashboardSummary<'a> {
+    pub board_name: &'a str,
+    pub mcu: &'a str,
+    pub motor_count: usize,
+    pub enabled_motor_count: usize,
+    pub aligned_motor_count: usize,
+    pub sensor_count: usize,
+    pub joint_count: usize,
+}
 
 pub enum HomeAction {
     None,
@@ -17,6 +30,7 @@ pub enum HomeAction {
     StartSimulation,
     Connect { transport: usize, port: String, baud: u32 },
     SelectBoard { board_name: String },
+    ImportCfg { name: String, raw_cfg: String },
     OpenBarefocProject { cfg_path: String },
     OpenBarebootTarget { cfg_path: String },
     OpenBoardCfg {
@@ -26,6 +40,7 @@ pub enum HomeAction {
     },
     LaunchSetup { board_id: Option<String> },
     LaunchCalibrate,
+    LaunchJoints,
     LaunchStudio,
     NewProject {
         is_bareboot: bool,
@@ -42,15 +57,22 @@ pub struct HomeState {
     pub selected_transport: usize,
     pub show_manual_bus: bool,
 
+    // Custom Board Wizard
     pub new_project_modal_open: bool,
     pub new_project_is_bareboot: bool,
     pub new_project_name: String,
     pub new_project_chip: String,
+    pub new_project_motor_count: usize,
     pub new_project_driver: String,
     pub new_project_sensor: String,
     pub new_project_bus: String,
     /// Static 7-bit BareBoot I2C address (`0x08..=0x77`) written to the `BBADDR01` slot.
     pub new_project_static_addr: u8,
+
+    // Import / Paste .cfg Modal (Any-Board Support)
+    pub import_cfg_modal_open: bool,
+    pub import_cfg_text: String,
+    pub import_cfg_error: String,
 }
 
 impl Default for HomeState {
@@ -65,16 +87,21 @@ impl Default for HomeState {
             new_project_is_bareboot: false,
             new_project_name: "my_custom_actuator".to_string(),
             new_project_chip: "stm32h503kbu6".to_string(),
+            new_project_motor_count: 1,
             new_project_driver: "drv8311".to_string(),
             new_project_sensor: "mt6701_ssi".to_string(),
             new_project_bus: "uart".to_string(),
             new_project_static_addr: 0x20,
+
+            import_cfg_modal_open: false,
+            import_cfg_text: String::new(),
+            import_cfg_error: String::new(),
         }
     }
 }
 
 impl HomeState {
-    /// Generates a valid starter `barefoc.cfg` or `bareboot.cfg` from the New Project modal fields.
+    /// Generates a valid starter `barefoc.cfg` (supporting 1–4 motors) or `bareboot.cfg`.
     pub fn generate_starter_cfg(&self) -> String {
         let name = if self.new_project_name.trim().is_empty() {
             "custom_board"
@@ -113,10 +140,19 @@ impl HomeState {
                 "[board]\nname: {name}\nfamily: {family}\nmcu: {mcu}\nsystem_clock_hz: 250000000\n\n{comm}\n[bootloader]\nboot_window_ms: 250\n"
             )
         } else {
-            format!(
+            let count = self.new_project_motor_count.clamp(1, 4);
+            let pwm_sets = [
+                ("PB5, PA9, PA8", "PB1, PB0, PA7", "PB15"),
+                ("PC6, PC7, PC8", "PC0, PC1, PC2", "PC3"),
+                ("PA0, PA1, PA2", "PA3, PA4, PA5", "PA6"),
+                ("PD12, PD13, PD14", "PD0, PD1, PD2", "PD3"),
+            ];
+            let cs_pins = ["!PA11", "!PB12", "!PC13", "!PD4"];
+
+            let mut out = format!(
                 r#"[board]
 name: {name}
-description: Custom BareFOC Board ({mcu})
+description: Custom {count}-Motor BareFOC Board ({mcu})
 mcu: {mcu}
 
 [communication uart1]
@@ -130,26 +166,39 @@ bitrate: 250000
 max_voltage: 24.0
 max_current: 5.0
 max_velocity_rad: 200.0
+"#
+            );
 
-[motor_driver]
-type: {}
-pwm_pin: PB5, PA9, PA8
-en_pin: PB1, PB0, PA7
-sleep_pin: PB15
+            for i in 0..count {
+                let (pwm, en, slp) = pwm_sets[i];
+                let drv_section = if count == 1 {
+                    "[motor_driver]".to_string()
+                } else {
+                    format!("[motor_driver m{i}]")
+                };
+                out.push_str(&format!(
+                    "\n{drv_section}\ntype: {}\npwm_pin: {pwm}\nen_pin: {en}\nsleep_pin: {slp}\n",
+                    self.new_project_driver
+                ));
+            }
 
-[sensor motor]
-type: {}
-bus: SPI2
-clk_pin: PA12
-data_pin: PA15
-cs_pin: !PA11
-"#,
-                self.new_project_driver, self.new_project_sensor
-            )
+            for i in 0..count {
+                let sens_section = if count == 1 {
+                    "[sensor motor]".to_string()
+                } else {
+                    format!("[sensor m{i}]")
+                };
+                let cs = cs_pins[i];
+                out.push_str(&format!(
+                    "\n{sens_section}\ntype: {}\nbus: SPI2\nclk_pin: PA12\ndata_pin: PA15\ncs_pin: {cs}\n",
+                    self.new_project_sensor
+                ));
+            }
+            out
         }
     }
 
-    /// Renders Stage 1: Connect Your Motor Controller.
+    /// Renders the full-width Home Dashboard (no left sidebar).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -157,7 +206,7 @@ cs_pin: !PA11
         theme: &ThemeMode,
         discovered_boards: &[DiscoveredBoard],
         detected_adapters: &[DetectedAdapter],
-        selected_board_name: &str,
+        summary: &HomeDashboardSummary<'_>,
         is_connected: bool,
         node_verified: bool,
         connection_info: &str,
@@ -171,90 +220,63 @@ cs_pin: !PA11
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    // Stage Header
+                    // Header
                     ui.horizontal_wrapped(|ui| {
-                        icons::render_icon(ui, "link", 22.0, theme.primary());
+                        icons::render_icon(ui, "cpu", 22.0, theme.primary());
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Connect Your Motor Controller")
+                            RichText::new("bareConfig Workbench")
                                 .size(20.0)
                                 .strong()
                                 .color(text_main),
                         );
+                        ui.add_space(8.0);
+                        let status_text = if is_connected && node_verified {
+                            format!("Online · {connection_info}")
+                        } else if is_connected {
+                            format!("Connecting · {connection_info}")
+                        } else {
+                            "Offline".to_string()
+                        };
+                        let status_col = if is_connected && node_verified {
+                            theme.success()
+                        } else if is_connected {
+                            theme.warning()
+                        } else {
+                            text_muted
+                        };
+                        ui.label(
+                            RichText::new(status_text)
+                                .monospace()
+                                .size(12.0)
+                                .strong()
+                                .color(status_col),
+                        );
                     });
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Start immediately with Offline Simulation or connect your physical BareFOC board, then select your board preset.")
+                        RichText::new("Connect any BareFOC board or start Offline Simulation, load any `.cfg`, configure drivers & sensors, then build and drive joints.")
                             .size(13.0)
                             .color(text_muted),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
 
-                    // Next-step readiness banner when already connected & verified
-                    if is_connected && node_verified {
-                        Frame::new()
-                            .fill(theme.base_200())
-                            .stroke(Stroke::new(1.0, theme.success()))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    icons::render_icon(ui, "check-circle", 18.0, theme.success());
-                                    ui.add_space(4.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("Connected & verified ({connection_info})"))
-                                                .size(13.5)
-                                                .strong()
-                                                .color(theme.success()),
-                                        );
-                                        ui.label(
-                                            RichText::new("Your actuator is responding. Continue to Board Setup to map drivers & sensors, or jump into Joints & Drive.")
-                                                .size(12.0)
-                                                .color(text_muted),
-                                        );
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let cal_btn = egui::Button::new(
-                                            RichText::new("Continue to 3. Board Setup")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(theme.primary_content()),
-                                        )
-                                        .fill(theme.primary())
-                                        .stroke(Stroke::new(1.0, theme.primary()))
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([200.0, 36.0], cal_btn).clicked() {
-                                            action = HomeAction::LaunchCalibrate;
-                                        }
-
-                                        let flash_btn = egui::Button::new(
-                                            RichText::new("2. Board & Flash").size(12.5).color(text_main),
-                                        )
-                                        .fill(theme.base_100())
-                                        .stroke(Stroke::new(1.0, theme.base_300()))
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([132.0, 36.0], flash_btn).clicked() {
-                                            action = HomeAction::LaunchSetup { board_id: None };
-                                        }
-                                    });
-                                });
-                            });
-                        ui.add_space(12.0);
+                    // Section 1: Workbench Readiness & Quick-Jump Strip
+                    if let Some(a) = self.render_readiness_strip(ui, theme, summary, is_connected && node_verified) {
+                        action = a;
                     }
 
-                    // Section 1: Two Clear Connection Cards
+                    ui.add_space(14.0);
+
+                    // Section 2: Connection Cards (Simulation vs Physical Hardware)
                     let avail_w = ui.available_width().max(300.0);
                     let two_col = avail_w >= 740.0;
+                    let sim_active = is_connected && connection_info.to_ascii_lowercase().contains("sim");
                     if two_col {
                         let col_w = ((avail_w - 12.0) / 2.0).max(260.0);
                         ui.horizontal_top(|ui| {
                             ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
-                                if let Some(a) = self.render_simulation_card(
-                                    ui,
-                                    theme,
-                                    is_connected && connection_info.to_ascii_lowercase().contains("sim"),
-                                ) {
+                                if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary) {
                                     action = a;
                                 }
                             });
@@ -266,11 +288,7 @@ cs_pin: !PA11
                             });
                         });
                     } else {
-                        if let Some(a) = self.render_simulation_card(
-                            ui,
-                            theme,
-                            is_connected && connection_info.to_ascii_lowercase().contains("sim"),
-                        ) {
+                        if let Some(a) = self.render_simulation_card(ui, theme, sim_active, summary) {
                             action = a;
                         }
                         ui.add_space(10.0);
@@ -279,14 +297,14 @@ cs_pin: !PA11
                         }
                     }
 
-                    ui.add_space(16.0);
+                    ui.add_space(18.0);
 
-                    // Section 2: Board Presets Grid
+                    // Section 3: Any-Board Library
                     if let Some(a) = self.render_boards_grid(
                         ui,
                         theme,
                         discovered_boards,
-                        selected_board_name,
+                        summary.board_name,
                         github_syncing,
                     ) {
                         action = a;
@@ -297,6 +315,195 @@ cs_pin: !PA11
         if let Some(a) = self.render_new_project_modal(ui, theme) {
             action = a;
         }
+        if let Some(a) = self.render_import_cfg_modal(ui, theme) {
+            action = a;
+        }
+
+        action
+    }
+
+    fn render_readiness_strip(
+        &self,
+        ui: &mut Ui,
+        theme: &ThemeMode,
+        summary: &HomeDashboardSummary<'_>,
+        node_ready: bool,
+    ) -> Option<HomeAction> {
+        let mut action = None;
+        let bg_card = theme.base_200();
+        let border = theme.base_300();
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
+        let accent = theme.accent_barefoc();
+
+        let avail_w = ui.available_width().max(300.0);
+        let three_col = avail_w >= 820.0;
+        let col_w = if three_col {
+            ((avail_w - 24.0) / 3.0).max(240.0)
+        } else {
+            avail_w
+        };
+
+        let render_card_1 = |ui: &mut Ui, action: &mut Option<HomeAction>| {
+            Frame::new()
+                .fill(bg_card)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        icons::render_icon(ui, "bolt", 16.0, accent);
+                        ui.label(RichText::new("Board & Flash").size(14.0).strong().color(text_main));
+                    });
+                    ui.add_space(4.0);
+                    let b_name = if summary.board_name.is_empty() {
+                        "No board loaded"
+                    } else {
+                        summary.board_name
+                    };
+                    ui.label(
+                        RichText::new(format!("{b_name} · {}", summary.mcu))
+                            .monospace()
+                            .size(12.0)
+                            .color(accent),
+                    );
+                    ui.label(
+                        RichText::new("Inspect pins, host bus, `.cfg`, and flash firmware.")
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                    ui.add_space(10.0);
+                    let btn = egui::Button::new(RichText::new("Open Board & Flash").size(12.0).strong().color(text_main))
+                        .fill(theme.base_100())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([156.0, 32.0], btn).clicked() {
+                        *action = Some(HomeAction::LaunchSetup { board_id: None });
+                    }
+                });
+        };
+
+        let render_card_2 = |ui: &mut Ui, action: &mut Option<HomeAction>| {
+            let all_aligned = summary.enabled_motor_count > 0
+                && summary.aligned_motor_count >= summary.enabled_motor_count;
+            let stroke_col = if node_ready && all_aligned {
+                theme.success()
+            } else if node_ready {
+                theme.primary()
+            } else {
+                border
+            };
+            Frame::new()
+                .fill(bg_card)
+                .stroke(Stroke::new(1.0, stroke_col))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        icons::render_icon(ui, "settings", 16.0, if all_aligned { theme.success() } else { theme.primary() });
+                        ui.label(RichText::new("Board Setup").size(14.0).strong().color(text_main));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Motor{} · {} Sensor{} · {}/{} Aligned",
+                            summary.motor_count,
+                            if summary.motor_count == 1 { "" } else { "s" },
+                            summary.sensor_count,
+                            if summary.sensor_count == 1 { "" } else { "s" },
+                            summary.aligned_motor_count,
+                            summary.enabled_motor_count
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(if all_aligned { theme.success() } else { text_main }),
+                    );
+                    ui.label(
+                        RichText::new("Enable drivers, configure sensors, open-loop test & diagnostics.")
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                    ui.add_space(10.0);
+                    let btn = egui::Button::new(
+                        RichText::new("Open Board Setup")
+                            .size(12.0)
+                            .strong()
+                            .color(if node_ready { theme.primary_content() } else { text_main }),
+                    )
+                    .fill(if node_ready { theme.primary() } else { theme.base_100() })
+                    .stroke(Stroke::new(1.0, if node_ready { theme.primary() } else { border }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([156.0, 32.0], btn).clicked() {
+                        *action = Some(HomeAction::LaunchCalibrate);
+                    }
+                });
+        };
+
+        let render_card_3 = |ui: &mut Ui, action: &mut Option<HomeAction>| {
+            Frame::new()
+                .fill(bg_card)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width((col_w - 30.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        icons::render_icon(ui, "compass", 16.0, accent);
+                        ui.label(RichText::new("Joints & Drive").size(14.0).strong().color(text_main));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Actuator Joint{} · PID & Live Scope",
+                            summary.joint_count,
+                            if summary.joint_count == 1 { "" } else { "s" }
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(text_main),
+                    );
+                    ui.label(
+                        RichText::new("Build 1/2-DOF kinematics, dual-encoders, tune PID & drive.")
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let joints_btn = egui::Button::new(RichText::new("Joints").size(12.0).strong().color(text_main))
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([82.0, 32.0], joints_btn).clicked() {
+                            *action = Some(HomeAction::LaunchJoints);
+                        }
+                        let drive_btn = egui::Button::new(RichText::new("Drive & Scope").size(12.0).strong().color(accent))
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([112.0, 32.0], drive_btn).clicked() {
+                            *action = Some(HomeAction::LaunchStudio);
+                        }
+                    });
+                });
+        };
+
+        if three_col {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_1(ui, &mut action));
+                ui.add_space(12.0);
+                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_2(ui, &mut action));
+                ui.add_space(12.0);
+                ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| render_card_3(ui, &mut action));
+            });
+        } else {
+            render_card_1(ui, &mut action);
+            ui.add_space(8.0);
+            render_card_2(ui, &mut action);
+            ui.add_space(8.0);
+            render_card_3(ui, &mut action);
+        }
 
         action
     }
@@ -306,6 +513,7 @@ cs_pin: !PA11
         ui: &mut Ui,
         theme: &ThemeMode,
         sim_active: bool,
+        summary: &HomeDashboardSummary<'_>,
     ) -> Option<HomeAction> {
         let mut action = None;
         let text_main = theme.base_content();
@@ -324,7 +532,7 @@ cs_pin: !PA11
                 ui.horizontal(|ui| {
                     icons::render_icon(ui, "play", 18.0, theme.primary());
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Try Offline Simulation").size(15.0).strong().color(text_main));
+                    ui.label(RichText::new("Offline Simulation").size(15.0).strong().color(text_main));
                     if sim_active {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new("Active").size(12.0).strong().color(theme.success()));
@@ -333,9 +541,16 @@ cs_pin: !PA11
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Explore calibration, safe jog, velocity/position drive, oscilloscope, and PID tuning immediately with a virtual BareFOC actuator.")
-                        .size(12.5)
-                        .color(text_muted),
+                    RichText::new(format!(
+                        "Dynamically simulates {} ({} motor{} & {} sensor{}), open-loop nudge, dual-encoder deflection, FOC vectors, and live scope.",
+                        if summary.board_name.is_empty() { "your active board" } else { summary.board_name },
+                        summary.motor_count,
+                        if summary.motor_count == 1 { "" } else { "s" },
+                        summary.sensor_count,
+                        if summary.sensor_count == 1 { "" } else { "s" },
+                    ))
+                    .size(12.5)
+                    .color(text_muted),
                 );
                 ui.add_space(12.0);
 
@@ -354,19 +569,19 @@ cs_pin: !PA11
                     .fill(if sim_active { theme.base_100() } else { theme.primary() })
                     .stroke(Stroke::new(1.0, if sim_active { theme.base_300() } else { theme.primary() }))
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([180.0, 36.0], btn).clicked() {
+                    if ui.add_sized([176.0, 34.0], btn).clicked() {
                         action = Some(HomeAction::StartSimulation);
                     }
 
                     if sim_active {
-                        let drive_btn = egui::Button::new(
-                            RichText::new("Open Joints & Drive").size(12.5).color(text_main),
+                        let setup_btn = egui::Button::new(
+                            RichText::new("Go to Board Setup").size(12.5).color(text_main),
                         )
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, theme.base_300()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([155.0, 36.0], drive_btn).clicked() {
-                            action = Some(HomeAction::LaunchStudio);
+                        if ui.add_sized([148.0, 34.0], setup_btn).clicked() {
+                            action = Some(HomeAction::LaunchCalibrate);
                         }
                     }
                 });
@@ -411,7 +626,7 @@ cs_pin: !PA11
                 ui.add_space(6.0);
                 if detected_adapters.is_empty() {
                     #[cfg(target_arch = "wasm32")]
-                    let empty_hint = "Browser mode runs Offline Simulation out of the box. For native USB Serial, I2C/I3C, SocketCAN, or SWD probes, run the desktop binary or open Manual Bus Settings below.";
+                    let empty_hint = "Browser mode runs Offline Simulation out of the box. For native USB Serial, I2C/I3C, SocketCAN, or SWD probes, run the desktop binary or open Manual Bus Settings.";
                     #[cfg(not(target_arch = "wasm32"))]
                     let empty_hint = "No USB Serial, CAN, I2C, or SWD probes detected yet. Plug in your adapter and click Refresh, or expand Manual Bus Settings.";
 
@@ -548,7 +763,7 @@ cs_pin: !PA11
                 icons::render_icon(ui, "cpu", 18.0, accent_cyan);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Board Presets")
+                    RichText::new("Board Library (Any `.cfg` Supported)")
                         .size(16.0)
                         .strong()
                         .color(text_main),
@@ -580,18 +795,30 @@ cs_pin: !PA11
                     if ui.add(new_btn).clicked() {
                         self.new_project_modal_open = true;
                     }
+
+                    let import_btn = egui::Button::new(
+                        RichText::new("Import / Paste .cfg").size(12.0).strong().color(accent_cyan),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, accent_cyan))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(134.0, 32.0));
+                    if ui.add(import_btn).clicked() {
+                        self.import_cfg_error.clear();
+                        self.import_cfg_modal_open = true;
+                    }
                 });
             });
 
             ui.label(
-                RichText::new("Pick the hardware profile matching your board. Its MCU, pinout, and safety limits automatically configure Stage 2.")
+                RichText::new("Select a discovered board, import any custom `barefoc.cfg`, or generate a 1–4 motor board. The entire workbench adapts dynamically to its motor channels, sensors, and joints.")
                     .size(12.5)
                     .color(text_muted),
             );
             ui.add_space(10.0);
 
             if discovered_boards.is_empty() {
-                ui.label(RichText::new("Loading board presets...").size(13.0).color(text_muted));
+                ui.label(RichText::new("Loading board library...").size(13.0).color(text_muted));
                 return;
             }
 
@@ -605,6 +832,13 @@ cs_pin: !PA11
                     for entry in row {
                         let cfg = &entry.config;
                         let is_selected = cfg.board.name == selected_board_name;
+                        let motor_count: usize = cfg
+                            .motor_driver_slots()
+                            .iter()
+                            .map(|(_, md)| md.channel_count().max(1))
+                            .sum::<usize>()
+                            .max(1);
+                        let sensor_count = cfg.sensor.len().max(1);
                         let driver_str = cfg
                             .motor_driver
                             .values()
@@ -613,8 +847,8 @@ cs_pin: !PA11
                             .unwrap_or("none");
                         let sensor_str = cfg
                             .primary_sensor()
-                            .and_then(|(_, s)| s.sensor_type.as_deref())
-                            .unwrap_or("none");
+                            .and_then(|(_, s)| s.sensor_type.as_deref().or(s.default.as_deref()))
+                            .unwrap_or("runtime");
                         let path_str = entry
                             .path
                             .as_ref()
@@ -642,7 +876,7 @@ cs_pin: !PA11
                                         );
                                         if is_selected {
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.label(RichText::new("Selected").size(11.5).strong().color(theme.success()));
+                                                ui.label(RichText::new("Active").size(11.5).strong().color(theme.success()));
                                             });
                                         }
                                     });
@@ -651,8 +885,7 @@ cs_pin: !PA11
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "{driver_str}  ·  {sensor_str}  ·  {} PP  ·  Max {:.0}V",
-                                            cfg.defaults.pole_pairs,
+                                            "{motor_count}M / {sensor_count}S  ·  {driver_str}  ·  {sensor_str}  ·  Max {:.0}V",
                                             cfg.safety.max_voltage_v
                                         ))
                                         .monospace()
@@ -662,9 +895,9 @@ cs_pin: !PA11
                                     ui.add_space(10.0);
                                     ui.horizontal_wrapped(|ui| {
                                         let select_label = if is_selected {
-                                            "Configure & Flash"
+                                            "Open Board & Flash"
                                         } else {
-                                            "Use This Board"
+                                            "Load This Board"
                                         };
                                         let open_btn = egui::Button::new(
                                             RichText::new(select_label)
@@ -675,7 +908,7 @@ cs_pin: !PA11
                                         .fill(if is_selected { theme.primary() } else { theme.base_100() })
                                         .stroke(Stroke::new(1.0, if is_selected { theme.primary() } else { border_subtle }))
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([124.0, 32.0], open_btn).clicked() {
+                                        if ui.add_sized([132.0, 32.0], open_btn).clicked() {
                                             if is_selected {
                                                 action = Some(HomeAction::LaunchSetup {
                                                     board_id: Some(cfg.board.name.clone()),
@@ -694,7 +927,7 @@ cs_pin: !PA11
                                             .fill(theme.base_100())
                                             .stroke(Stroke::new(1.0, border_subtle))
                                             .corner_radius(CornerRadius::same(6));
-                                            if ui.add_sized([78.0, 32.0], edit_btn).clicked() {
+                                            if ui.add_sized([76.0, 32.0], edit_btn).clicked() {
                                                 action = Some(HomeAction::OpenBoardCfg {
                                                     cfg_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
                                                     raw_cfg: entry.raw_cfg.clone(),
@@ -714,6 +947,134 @@ cs_pin: !PA11
         action
     }
 
+    fn render_import_cfg_modal(&mut self, ui: &mut Ui, theme: &ThemeMode) -> Option<HomeAction> {
+        if !self.import_cfg_modal_open {
+            return None;
+        }
+        let mut action = None;
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
+        let border = theme.base_300();
+
+        egui::Window::new("Import / Paste Any barefoc.cfg")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    RichText::new("Paste any board's `barefoc.cfg` below. The workbench will parse its motors, sensors, kinematics, and safety limits automatically.")
+                        .size(12.5)
+                        .color(text_muted),
+                );
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("import_cfg_scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.import_cfg_text)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(14)
+                                .hint_text("[board]\nname: my_quad_driver\nmcu: stm32g431cb\n..."),
+                        );
+                    });
+
+                ui.add_space(8.0);
+
+                // Live validation preview
+                let parsed = if self.import_cfg_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(parse_barefoc_cfg(&self.import_cfg_text))
+                };
+
+                match &parsed {
+                    Some(Ok(cfg)) => {
+                        let m_count: usize = cfg
+                            .motor_driver_slots()
+                            .iter()
+                            .map(|(_, md)| md.channel_count().max(1))
+                            .sum::<usize>()
+                            .max(1);
+                        let s_count = cfg.sensor.len();
+                        let j_count = cfg.kinematics.len();
+                        ui.label(
+                            RichText::new(format!(
+                                "Valid config: {} ({}) · {} motor(s) · {} sensor(s) · {} joint(s)",
+                                cfg.board.name, cfg.board.mcu, m_count, s_count, j_count
+                            ))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme.success()),
+                        );
+                    }
+                    Some(Err(err)) => {
+                        ui.label(
+                            RichText::new(format!("Parse error: {err}"))
+                                .size(11.5)
+                                .color(theme.error()),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Waiting for barefoc.cfg content...")
+                                .size(11.5)
+                                .color(text_muted),
+                        );
+                    }
+                }
+
+                if !self.import_cfg_error.is_empty() {
+                    ui.label(RichText::new(&self.import_cfg_error).size(11.5).color(theme.error()));
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add_sized([84.0, 34.0], egui::Button::new("Cancel")).clicked() {
+                        self.import_cfg_modal_open = false;
+                    }
+
+                    let sample_btn = egui::Button::new(RichText::new("Load 2-Motor Sample").size(12.0).color(text_main))
+                        .fill(theme.base_100())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([148.0, 34.0], sample_btn).clicked() {
+                        let mut tmp = Self::default();
+                        tmp.new_project_name = "dual_wrist_g4".to_string();
+                        tmp.new_project_chip = "stm32g431cb".to_string();
+                        tmp.new_project_motor_count = 2;
+                        self.import_cfg_text = tmp.generate_starter_cfg();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_load = matches!(&parsed, Some(Ok(_)));
+                        let load_btn = egui::Button::new(
+                            RichText::new("Load Board into Workbench")
+                                .strong()
+                                .color(theme.primary_content()),
+                        )
+                        .fill(theme.primary())
+                        .stroke(Stroke::new(1.0, theme.primary()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(can_load, load_btn).clicked() {
+                            if let Some(Ok(cfg)) = parsed {
+                                self.import_cfg_modal_open = false;
+                                action = Some(HomeAction::ImportCfg {
+                                    name: cfg.board.name,
+                                    raw_cfg: self.import_cfg_text.clone(),
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+
+        action
+    }
+
     fn render_new_project_modal(&mut self, ui: &mut Ui, theme: &ThemeMode) -> Option<HomeAction> {
         if !self.new_project_modal_open {
             return None;
@@ -727,7 +1088,7 @@ cs_pin: !PA11
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
+                ui.set_width(380.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Project Type:").color(text_muted));
                     ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (Motor)");
@@ -767,7 +1128,14 @@ cs_pin: !PA11
                                 ui.label(RichText::new("Static Address:").color(text_muted));
                                 ui.horizontal(|ui| {
                                     let mut addr = self.new_project_static_addr as i32;
-                                    if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut addr)
+                                                .range(0x08..=0x77)
+                                                .hexadecimal(2, false, true),
+                                        )
+                                        .changed()
+                                    {
                                         self.new_project_static_addr = addr as u8;
                                     }
                                     ui.label(RichText::new("7-bit I2C address").size(11.0).color(text_muted));
@@ -775,6 +1143,14 @@ cs_pin: !PA11
                                 ui.end_row();
                             }
                         } else {
+                            ui.label(RichText::new("Motor Channels:").color(text_muted));
+                            ui.horizontal(|ui| {
+                                for n in 1..=4usize {
+                                    ui.selectable_value(&mut self.new_project_motor_count, n, format!("{n}"));
+                                }
+                            });
+                            ui.end_row();
+
                             ui.label(RichText::new("Gate Driver:").color(text_muted));
                             egui::ComboBox::from_id_salt("modal_gate_drv_select")
                                 .selected_text(&self.new_project_driver)
@@ -789,7 +1165,15 @@ cs_pin: !PA11
                             egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
                                 .selected_text(&self.new_project_sensor)
                                 .show_ui(ui, |ui| {
-                                    for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf", "sensorless_ortega", "sensorless_hfi"] {
+                                    for sens in [
+                                        "mt6701_ssi",
+                                        "as5600_i2c",
+                                        "as5048a_spi",
+                                        "hall",
+                                        "sensorless_bemf",
+                                        "sensorless_ortega",
+                                        "sensorless_hfi",
+                                    ] {
                                         ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
                                     }
                                 });
@@ -836,16 +1220,24 @@ mod tests {
     fn test_home_default_state() {
         let state = HomeState::default();
         assert_eq!(state.selected_baud, 250000);
+        assert_eq!(state.new_project_motor_count, 1);
         assert!(!state.new_project_modal_open);
+        assert!(!state.import_cfg_modal_open);
         assert!(!state.new_project_is_bareboot);
         assert!(!state.show_manual_bus);
     }
 
     #[test]
-    fn test_new_project_starter_cfg_generation() {
+    fn test_new_project_starter_cfg_generation_multi_motor() {
         let mut state = HomeState::default();
-        let foc_cfg = state.generate_starter_cfg();
-        assert!(crate::bsp::schema::parse_barefoc_cfg(&foc_cfg).is_ok());
+        for n in [1usize, 2, 4] {
+            state.new_project_motor_count = n;
+            let foc_cfg = state.generate_starter_cfg();
+            let parsed = crate::bsp::schema::parse_barefoc_cfg(&foc_cfg)
+                .expect("generated BareFOC cfg must parse");
+            assert_eq!(parsed.motor_driver_slots().len(), n);
+            assert_eq!(parsed.sensor.len(), n);
+        }
 
         state.new_project_is_bareboot = true;
         let boot_cfg = state.generate_starter_cfg();

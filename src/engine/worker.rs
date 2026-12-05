@@ -117,6 +117,24 @@ pub enum WorkerCommand {
         targets_rad: Vec<f32>,
         velocity_mode: bool,
     },
+    /// Dynamically configures the simulation engine to match the active board's motor & sensor counts.
+    ConfigureSimBoard {
+        motor_count: usize,
+        sensor_count: usize,
+    },
+    /// Enables or disables a specific motor driver channel.
+    SetMotorEnabled {
+        node_id: u8,
+        motor_slot: usize,
+        enabled: bool,
+    },
+    /// Configures an external/runtime-configurable sensor port's IC type and bus address / CS.
+    ConfigureSensorPort {
+        node_id: u8,
+        sensor_slot: usize,
+        sensor_type: u8,
+        bus_addr_or_cs: u8,
+    },
     Shutdown,
 }
 
@@ -146,6 +164,16 @@ pub struct TelemetryData {
     pub sensor_mag_fields: [f32; 4],
     pub motor_positions: [f32; 4],
     pub motor_velocities: [f32; 4],
+    /// Dynamic 1..N channel telemetry matching the active board.
+    pub dyn_sensor_angles: Vec<f32>,
+    pub dyn_sensor_mag_fields: Vec<f32>,
+    pub dyn_sensor_crc_errors: Vec<u16>,
+    pub dyn_motor_positions: Vec<f32>,
+    pub dyn_motor_velocities: Vec<f32>,
+    pub dyn_motor_iq: Vec<f32>,
+    pub dyn_motor_id: Vec<f32>,
+    pub active_motor_count: usize,
+    pub active_sensor_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,13 +360,16 @@ struct WasmSimWorker {
     sim_target_pos: f32,
     sim_target_vel: f32,
     sim_velocity_mode: bool,
-    sim_motor_pos: [f32; 4],
-    sim_motor_vel: [f32; 4],
-    sim_motor_target_pos: [f32; 4],
-    sim_motor_target_vel: [f32; 4],
-    sim_motor_vel_mode: [bool; 4],
-    sim_motor_open_loop: [bool; 4],
-    sim_motor_voltage: [f32; 4],
+    sim_motor_pos: Vec<f32>,
+    sim_motor_vel: Vec<f32>,
+    sim_motor_target_pos: Vec<f32>,
+    sim_motor_target_vel: Vec<f32>,
+    sim_motor_vel_mode: Vec<bool>,
+    sim_motor_open_loop: Vec<bool>,
+    sim_motor_voltage: Vec<f32>,
+    sim_motor_enabled: Vec<bool>,
+    sim_motor_count: usize,
+    sim_sensor_count: usize,
     sim_active_slot: usize,
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
@@ -403,15 +434,40 @@ impl WasmSimWorker {
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
             sim_velocity_mode: true,
-            sim_motor_pos: [0.0, 0.42, -0.35, 0.90],
-            sim_motor_vel: [0.0; 4],
-            sim_motor_target_pos: [0.0, 0.42, -0.35, 0.90],
-            sim_motor_target_vel: [0.0; 4],
-            sim_motor_vel_mode: [true; 4],
-            sim_motor_open_loop: [false; 4],
-            sim_motor_voltage: [0.0; 4],
+            sim_motor_pos: vec![0.0, 0.42, -0.35, 0.90, 0.15, -0.25, 0.60, -0.50],
+            sim_motor_vel: vec![0.0; 8],
+            sim_motor_target_pos: vec![0.0, 0.42, -0.35, 0.90, 0.15, -0.25, 0.60, -0.50],
+            sim_motor_target_vel: vec![0.0; 8],
+            sim_motor_vel_mode: vec![true; 8],
+            sim_motor_open_loop: vec![false; 8],
+            sim_motor_voltage: vec![0.0; 8],
+            sim_motor_enabled: vec![true; 8],
+            sim_motor_count: 1,
+            sim_sensor_count: 1,
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
+        }
+    }
+
+    fn ensure_sim_capacity(&mut self, motor_count: usize, sensor_count: usize) {
+        let m = motor_count.clamp(1, 16);
+        let s = sensor_count.clamp(1, 16);
+        self.sim_motor_count = m;
+        self.sim_sensor_count = s;
+        while self.sim_motor_pos.len() < m {
+            let idx = self.sim_motor_pos.len();
+            let seed = ((idx as f32) * 0.37).sin() * 0.6;
+            self.sim_motor_pos.push(seed);
+            self.sim_motor_vel.push(0.0);
+            self.sim_motor_target_pos.push(seed);
+            self.sim_motor_target_vel.push(0.0);
+            self.sim_motor_vel_mode.push(true);
+            self.sim_motor_open_loop.push(false);
+            self.sim_motor_voltage.push(0.0);
+            self.sim_motor_enabled.push(true);
+        }
+        if self.sim_active_slot >= m {
+            self.sim_active_slot = 0;
         }
     }
 
@@ -520,9 +576,15 @@ impl WasmSimWorker {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
                 if !enable {
                     self.sim_target_vel = 0.0;
-                    self.sim_motor_target_vel = [0.0; 4];
-                    self.sim_motor_open_loop = [false; 4];
-                    self.sim_motor_voltage = [0.0; 4];
+                    for v in &mut self.sim_motor_target_vel {
+                        *v = 0.0;
+                    }
+                    for ol in &mut self.sim_motor_open_loop {
+                        *ol = false;
+                    }
+                    for volt in &mut self.sim_motor_voltage {
+                        *volt = 0.0;
+                    }
                 }
                 let msg = if enable { "Motor armed" } else { "Motor disarmed (coast)" };
                 let _ = self.event_tx.send(UiEvent::Status(msg.to_string()));
@@ -729,9 +791,13 @@ impl WasmSimWorker {
                 velocity_rad_s,
                 ..
             } => {
-                let slot = motor_slot.min(3);
+                if motor_slot >= self.sim_motor_pos.len() {
+                    self.ensure_sim_capacity(motor_slot + 1, self.sim_sensor_count);
+                }
+                let slot = motor_slot;
                 self.sim_active_slot = slot;
-                let active = velocity_rad_s.abs() > 1e-4 && voltage.abs() > 1e-4;
+                let enabled = self.sim_motor_enabled.get(slot).copied().unwrap_or(true);
+                let active = enabled && velocity_rad_s.abs() > 1e-4 && voltage.abs() > 1e-4;
                 self.sim_motor_open_loop[slot] = active;
                 self.sim_motor_voltage[slot] = if active { voltage } else { 0.0 };
                 self.sim_motor_vel_mode[slot] = true;
@@ -850,7 +916,13 @@ impl WasmSimWorker {
             } => {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
                 for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
-                    let idx = (*slot).min(3);
+                    let idx = *slot;
+                    if idx >= self.sim_motor_pos.len() {
+                        self.ensure_sim_capacity(idx + 1, self.sim_sensor_count);
+                    }
+                    if !self.sim_motor_enabled.get(idx).copied().unwrap_or(true) {
+                        continue;
+                    }
                     self.sim_active_slot = idx;
                     self.sim_motor_open_loop[idx] = false;
                     self.sim_motor_vel_mode[idx] = velocity_mode;
@@ -861,7 +933,7 @@ impl WasmSimWorker {
                     }
                 }
                 if let Some(&first_slot) = motor_slots.first() {
-                    let s = first_slot.min(3);
+                    let s = first_slot.min(self.sim_motor_pos.len().saturating_sub(1));
                     self.sim_velocity_mode = velocity_mode;
                     if velocity_mode {
                         self.sim_target_vel = self.sim_motor_target_vel[s];
@@ -869,6 +941,66 @@ impl WasmSimWorker {
                         self.sim_target_pos = self.sim_motor_target_pos[s];
                     }
                 }
+            }
+            WorkerCommand::ConfigureSimBoard {
+                motor_count,
+                sensor_count,
+            } => {
+                self.ensure_sim_capacity(motor_count, sensor_count);
+            }
+            WorkerCommand::SetMotorEnabled {
+                motor_slot,
+                enabled,
+                ..
+            } => {
+                if motor_slot >= self.sim_motor_enabled.len() {
+                    self.ensure_sim_capacity(motor_slot + 1, self.sim_sensor_count);
+                }
+                self.sim_motor_enabled[motor_slot] = enabled;
+                if !enabled {
+                    self.sim_motor_open_loop[motor_slot] = false;
+                    self.sim_motor_target_vel[motor_slot] = 0.0;
+                    self.sim_motor_voltage[motor_slot] = 0.0;
+                }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[motor_slot as u8, u8::from(enabled)],
+                    &format!("MOTOR_ENABLE M{motor_slot}={enabled}"),
+                );
+            }
+            WorkerCommand::ConfigureSensorPort {
+                node_id,
+                sensor_slot,
+                sensor_type,
+                bus_addr_or_cs,
+            } => {
+                if sensor_slot >= self.sim_sensor_count {
+                    self.ensure_sim_capacity(self.sim_motor_count, sensor_slot + 1);
+                }
+                if let Some(off) = registers::reg_sensor_type(sensor_slot) {
+                    self.sim_table[off] = sensor_type;
+                }
+                if let Some(off) = registers::reg_sensor_bus_addr(sensor_slot) {
+                    self.sim_table[off] = bus_addr_or_cs;
+                }
+                let ty_name = registers::SensorType::try_from(sensor_type)
+                    .map(|t| format!("{t:?}"))
+                    .unwrap_or_else(|_| format!("Sensor({sensor_type})"));
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[sensor_slot as u8, sensor_type, bus_addr_or_cs],
+                    &format!("SENSOR_PORT S{sensor_slot}: {ty_name} @ 0x{bus_addr_or_cs:02X}"),
+                );
+                let _ = self.event_tx.send(UiEvent::SensorAssigned {
+                    node_id,
+                    motor_slot: sensor_slot,
+                    sensor_type: ty_name.clone(),
+                    bus_addr_or_cs,
+                    ini_path: String::new(),
+                    message: format!("Configured S{sensor_slot} as {ty_name} (0x{bus_addr_or_cs:02X})."),
+                });
             }
             WorkerCommand::Shutdown => {}
         }
@@ -889,8 +1021,11 @@ impl WasmSimWorker {
         self.telemetry_accum_s = 0.0;
 
         let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
-        for slot in 0..4 {
-            if is_armed || self.sim_motor_open_loop[slot] {
+        let m_count = self.sim_motor_count.max(1).min(self.sim_motor_pos.len());
+        let s_count = self.sim_sensor_count.max(1);
+        for slot in 0..m_count {
+            let enabled = self.sim_motor_enabled.get(slot).copied().unwrap_or(true);
+            if enabled && (is_armed || self.sim_motor_open_loop[slot]) {
                 if self.sim_motor_vel_mode[slot] {
                     let alpha = (step_dt * 10.0).min(1.0);
                     self.sim_motor_vel[slot] +=
@@ -913,7 +1048,7 @@ impl WasmSimWorker {
             }
         }
 
-        let active = self.sim_active_slot.min(3);
+        let active = self.sim_active_slot.min(m_count - 1);
         self.sim_pos = self.sim_motor_pos[active];
         self.sim_vel = self.sim_motor_vel[active];
         self.sim_target_pos = self.sim_motor_target_pos[active];
@@ -948,9 +1083,60 @@ impl WasmSimWorker {
         let phase_v = v_mod * (theta_e - 2.09439).cos() * 12.0;
         let phase_w = v_mod * (theta_e + 2.09439).cos() * 12.0;
 
-        // Physical sensor angles follow the physical shaft of each motor slot
-        let sensor_angles = self.sim_motor_pos;
-        let sensor_mag_fields = [44.2, 41.8, 39.5, 43.0];
+        let mut dyn_motor_positions = Vec::with_capacity(m_count);
+        let mut dyn_motor_velocities = Vec::with_capacity(m_count);
+        let mut dyn_motor_iq = Vec::with_capacity(m_count);
+        let mut dyn_motor_id = Vec::with_capacity(m_count);
+        for slot in 0..m_count {
+            let p = self.sim_motor_pos[slot];
+            let v = self.sim_motor_vel[slot];
+            let en = self.sim_motor_enabled.get(slot).copied().unwrap_or(true);
+            let miq = if en && (is_armed || self.sim_motor_open_loop[slot]) {
+                (v * 0.025 + (self.sim_motor_target_vel[slot] - v) * 0.04).clamp(-3.0, 3.0)
+            } else {
+                0.0
+            };
+            dyn_motor_positions.push(p);
+            dyn_motor_velocities.push(v);
+            dyn_motor_iq.push(miq);
+            dyn_motor_id.push(if en && is_armed { 0.02 } else { 0.0 });
+        }
+
+        let mut dyn_sensor_angles = Vec::with_capacity(s_count);
+        let mut dyn_sensor_mag_fields = Vec::with_capacity(s_count);
+        let mut dyn_sensor_crc_errors = Vec::with_capacity(s_count);
+        for s in 0..s_count {
+            let angle = if s < m_count {
+                self.sim_motor_pos[s]
+            } else {
+                // External output sensor tracks corresponding motor through a gentle geared compliance
+                let parent_m = (s - m_count) % m_count;
+                let deflection = ((self.elapsed_s * 1.8) as f32).sin() * 0.012 * self.sim_motor_vel[parent_m].clamp(-3.0, 3.0);
+                self.sim_motor_pos[parent_m] / 3.0 + deflection
+            };
+            dyn_sensor_angles.push(angle);
+            dyn_sensor_mag_fields.push(43.5 - (s as f32 * 1.4).rem_euclid(7.0));
+            dyn_sensor_crc_errors.push(0);
+        }
+
+        let mut sensor_angles = [0.0f32; 4];
+        let mut sensor_mag_fields = [42.0f32; 4];
+        let mut motor_positions = [0.0f32; 4];
+        let mut motor_velocities = [0.0f32; 4];
+        for i in 0..4 {
+            if let Some(&v) = dyn_sensor_angles.get(i) {
+                sensor_angles[i] = v;
+            }
+            if let Some(&v) = dyn_sensor_mag_fields.get(i) {
+                sensor_mag_fields[i] = v;
+            }
+            if let Some(&v) = dyn_motor_positions.get(i) {
+                motor_positions[i] = v;
+            }
+            if let Some(&v) = dyn_motor_velocities.get(i) {
+                motor_velocities[i] = v;
+            }
+        }
 
         let sample = TelemetryData {
             timestamp_s: self.elapsed_s,
@@ -975,8 +1161,17 @@ impl WasmSimWorker {
             sensor_crc_errors: 0,
             sensor_angles,
             sensor_mag_fields,
-            motor_positions: self.sim_motor_pos,
-            motor_velocities: self.sim_motor_vel,
+            motor_positions,
+            motor_velocities,
+            dyn_sensor_angles,
+            dyn_sensor_mag_fields,
+            dyn_sensor_crc_errors,
+            dyn_motor_positions,
+            dyn_motor_velocities,
+            dyn_motor_iq,
+            dyn_motor_id,
+            active_motor_count: m_count,
+            active_sensor_count: s_count,
         };
         let _ = self.event_tx.send(UiEvent::Telemetry(sample));
     }
@@ -995,12 +1190,15 @@ struct WorkerState {
     sim_target_pos: f32,
     sim_target_vel: f32,
     sim_velocity_mode: bool,
-    sim_motor_pos: [f32; 4],
-    sim_motor_vel: [f32; 4],
-    sim_motor_target_pos: [f32; 4],
-    sim_motor_target_vel: [f32; 4],
-    sim_motor_vel_mode: [bool; 4],
-    sim_motor_open_loop: [bool; 4],
+    sim_motor_pos: Vec<f32>,
+    sim_motor_vel: Vec<f32>,
+    sim_motor_target_pos: Vec<f32>,
+    sim_motor_target_vel: Vec<f32>,
+    sim_motor_vel_mode: Vec<bool>,
+    sim_motor_open_loop: Vec<bool>,
+    sim_motor_enabled: Vec<bool>,
+    sim_motor_count: usize,
+    sim_sensor_count: usize,
     sim_active_slot: usize,
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
@@ -1047,14 +1245,38 @@ impl WorkerState {
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
             sim_velocity_mode: false,
-            sim_motor_pos: [0.0, 0.42, -0.35, 0.90],
-            sim_motor_vel: [0.0; 4],
-            sim_motor_target_pos: [0.0, 0.42, -0.35, 0.90],
-            sim_motor_target_vel: [0.0; 4],
-            sim_motor_vel_mode: [true; 4],
-            sim_motor_open_loop: [false; 4],
+            sim_motor_pos: vec![0.0, 0.42, -0.35, 0.90, 0.15, -0.25, 0.60, -0.50],
+            sim_motor_vel: vec![0.0; 8],
+            sim_motor_target_pos: vec![0.0, 0.42, -0.35, 0.90, 0.15, -0.25, 0.60, -0.50],
+            sim_motor_target_vel: vec![0.0; 8],
+            sim_motor_vel_mode: vec![true; 8],
+            sim_motor_open_loop: vec![false; 8],
+            sim_motor_enabled: vec![true; 8],
+            sim_motor_count: 1,
+            sim_sensor_count: 1,
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
+        }
+    }
+
+    fn ensure_sim_capacity(&mut self, motor_count: usize, sensor_count: usize) {
+        let m = motor_count.clamp(1, 16);
+        let s = sensor_count.clamp(1, 16);
+        self.sim_motor_count = m;
+        self.sim_sensor_count = s;
+        while self.sim_motor_pos.len() < m {
+            let idx = self.sim_motor_pos.len();
+            let seed = ((idx as f32) * 0.37).sin() * 0.6;
+            self.sim_motor_pos.push(seed);
+            self.sim_motor_vel.push(0.0);
+            self.sim_motor_target_pos.push(seed);
+            self.sim_motor_target_vel.push(0.0);
+            self.sim_motor_vel_mode.push(true);
+            self.sim_motor_open_loop.push(false);
+            self.sim_motor_enabled.push(true);
+        }
+        if self.sim_active_slot >= m {
+            self.sim_active_slot = 0;
         }
     }
 
@@ -1753,7 +1975,13 @@ impl WorkerState {
                 } else {
                     self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
                     for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
-                        let idx = (*slot).min(3);
+                        let idx = *slot;
+                        if idx >= self.sim_motor_pos.len() {
+                            self.ensure_sim_capacity(idx + 1, self.sim_sensor_count);
+                        }
+                        if !self.sim_motor_enabled.get(idx).copied().unwrap_or(true) {
+                            continue;
+                        }
                         self.sim_active_slot = idx;
                         self.sim_motor_open_loop[idx] = false;
                         self.sim_motor_vel_mode[idx] = velocity_mode;
@@ -1764,6 +1992,53 @@ impl WorkerState {
                         }
                     }
                 }
+            }
+            WorkerCommand::ConfigureSimBoard {
+                motor_count,
+                sensor_count,
+            } => {
+                self.ensure_sim_capacity(motor_count, sensor_count);
+            }
+            WorkerCommand::SetMotorEnabled {
+                motor_slot,
+                enabled,
+                ..
+            } => {
+                if motor_slot >= self.sim_motor_enabled.len() {
+                    self.ensure_sim_capacity(motor_slot + 1, self.sim_sensor_count);
+                }
+                self.sim_motor_enabled[motor_slot] = enabled;
+                if !enabled {
+                    self.sim_motor_open_loop[motor_slot] = false;
+                    self.sim_motor_target_vel[motor_slot] = 0.0;
+                }
+            }
+            WorkerCommand::ConfigureSensorPort {
+                node_id,
+                sensor_slot,
+                sensor_type,
+                bus_addr_or_cs,
+            } => {
+                if sensor_slot >= self.sim_sensor_count {
+                    self.ensure_sim_capacity(self.sim_motor_count, sensor_slot + 1);
+                }
+                if let Some(off) = registers::reg_sensor_type(sensor_slot) {
+                    let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[sensor_type]);
+                }
+                if let Some(off) = registers::reg_sensor_bus_addr(sensor_slot) {
+                    let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[bus_addr_or_cs]);
+                }
+                let ty_name = registers::SensorType::try_from(sensor_type)
+                    .map(|t| format!("{t:?}"))
+                    .unwrap_or_else(|_| format!("Sensor({sensor_type})"));
+                let _ = self.event_tx.send(UiEvent::SensorAssigned {
+                    node_id,
+                    motor_slot: sensor_slot,
+                    sensor_type: ty_name.clone(),
+                    bus_addr_or_cs,
+                    ini_path: String::new(),
+                    message: format!("Configured S{sensor_slot} as {ty_name} (0x{bus_addr_or_cs:02X})."),
+                });
             }
             WorkerCommand::Shutdown => {}
         }
@@ -2025,14 +2300,26 @@ impl WorkerState {
                 sensor_mag_fields: [42.0, 0.0, 0.0, 0.0],
                 motor_positions: [pos, 0.0, 0.0, 0.0],
                 motor_velocities: [vel, 0.0, 0.0, 0.0],
+                dyn_sensor_angles: vec![pos],
+                dyn_sensor_mag_fields: vec![42.0],
+                dyn_sensor_crc_errors: vec![0],
+                dyn_motor_positions: vec![pos],
+                dyn_motor_velocities: vec![vel],
+                dyn_motor_iq: vec![cur],
+                dyn_motor_id: vec![0.0],
+                active_motor_count: 1,
+                active_sensor_count: 1,
             };
             let _ = self.event_tx.send(UiEvent::Telemetry(sample));
             return;
         }
 
         let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
-        for slot in 0..4 {
-            if is_armed || self.sim_motor_open_loop[slot] {
+        let m_count = self.sim_motor_count.max(1).min(self.sim_motor_pos.len());
+        let s_count = self.sim_sensor_count.max(1);
+        for slot in 0..m_count {
+            let enabled = self.sim_motor_enabled.get(slot).copied().unwrap_or(true);
+            if enabled && (is_armed || self.sim_motor_open_loop[slot]) {
                 if self.sim_motor_vel_mode[slot] {
                     self.sim_motor_vel[slot] +=
                         (self.sim_motor_target_vel[slot] - self.sim_motor_vel[slot]) * 0.2;
@@ -2048,7 +2335,7 @@ impl WorkerState {
                 self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * 0.016;
             }
         }
-        let active = self.sim_active_slot.min(3);
+        let active = self.sim_active_slot.min(m_count - 1);
         self.sim_pos = self.sim_motor_pos[active];
         self.sim_vel = self.sim_motor_vel[active];
 
@@ -2073,6 +2360,45 @@ impl WorkerState {
         let phase_v = v_mod * (theta_e - 2.09439).cos() * 12.0;
         let phase_w = v_mod * (theta_e + 2.09439).cos() * 12.0;
 
+        let dyn_motor_positions = self.sim_motor_pos[..m_count].to_vec();
+        let dyn_motor_velocities = self.sim_motor_vel[..m_count].to_vec();
+        let dyn_motor_iq: Vec<f32> = (0..m_count)
+            .map(|slot| if is_armed { (self.sim_motor_vel[slot] * 0.02).clamp(-3.0, 3.0) } else { 0.0 })
+            .collect();
+        let dyn_motor_id = vec![id; m_count];
+        let mut dyn_sensor_angles = Vec::with_capacity(s_count);
+        let mut dyn_sensor_mag_fields = Vec::with_capacity(s_count);
+        let dyn_sensor_crc_errors = vec![0u16; s_count];
+        for s in 0..s_count {
+            let angle = if s < m_count {
+                self.sim_motor_pos[s]
+            } else {
+                let parent_m = (s - m_count) % m_count;
+                self.sim_motor_pos[parent_m] / 3.0
+            };
+            dyn_sensor_angles.push(angle);
+            dyn_sensor_mag_fields.push(43.5 - (s as f32 * 1.4).rem_euclid(7.0));
+        }
+
+        let mut sensor_angles = [0.0f32; 4];
+        let mut sensor_mag_fields = [42.0f32; 4];
+        let mut motor_positions = [0.0f32; 4];
+        let mut motor_velocities = [0.0f32; 4];
+        for i in 0..4 {
+            if let Some(&v) = dyn_sensor_angles.get(i) {
+                sensor_angles[i] = v;
+            }
+            if let Some(&v) = dyn_sensor_mag_fields.get(i) {
+                sensor_mag_fields[i] = v;
+            }
+            if let Some(&v) = dyn_motor_positions.get(i) {
+                motor_positions[i] = v;
+            }
+            if let Some(&v) = dyn_motor_velocities.get(i) {
+                motor_velocities[i] = v;
+            }
+        }
+
         let sample = TelemetryData {
             timestamp_s: elapsed,
             node_id: 1,
@@ -2094,10 +2420,19 @@ impl WorkerState {
             mag_field_magnitude: 42.5,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
-            sensor_angles: self.sim_motor_pos,
-            sensor_mag_fields: [44.2, 41.8, 39.5, 43.0],
-            motor_positions: self.sim_motor_pos,
-            motor_velocities: self.sim_motor_vel,
+            sensor_angles,
+            sensor_mag_fields,
+            motor_positions,
+            motor_velocities,
+            dyn_sensor_angles,
+            dyn_sensor_mag_fields,
+            dyn_sensor_crc_errors,
+            dyn_motor_positions,
+            dyn_motor_velocities,
+            dyn_motor_iq,
+            dyn_motor_id,
+            active_motor_count: m_count,
+            active_sensor_count: s_count,
         };
 
         let _ = self.event_tx.send(UiEvent::Telemetry(sample));

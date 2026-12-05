@@ -1,19 +1,26 @@
 //! Main Application for bareConfig Workbench.
 //!
-//! Provides a single unified, opinionated 4-stage workflow:
-//! `1. Connect` -> `2. Board & Flash` -> `3. Board Setup` -> `4. Joints & Drive`
-//! with zero hidden tabs, persistent connection controls, desktop MCP settings,
-//! and DaisyUI `fantasy` / `forest` theme cycling.
+//! Architecture:
+//! - Unified single-row 44px Top Bar: Brand (returns Home), active board badge, live telemetry,
+//!   ARMED / E-STOP safety controls, connection toggle, and theme/GitHub utilities.
+//! - Stage 1 (`AppMode::Connect`): Full-width Home Dashboard (no sidebar) with readiness cards,
+//!   Simulation vs. Physical Hardware connection, and dynamic Any-Board Library (`Import / Paste .cfg`).
+//! - Stages 2–4 (`BoardFlash`, `Calibrate`, `DriveTune`): Global 220px Left Navigation Sidebar
+//!   (navigation only, with narrow-viewport drawer fallback) + full-height main viewport.
 
+use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver};
 use eframe::App;
-use egui::{CentralPanel, CornerRadius, Frame, Margin, Panel, RichText, Stroke, Ui};
+use egui::{
+    Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
+    Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 use crate::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
 use crate::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
 use crate::engine::transports::{auto_detect_adapters, DetectedAdapter};
 use crate::engine::worker::{TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
-use crate::home::{HomeAction, HomeState};
+use crate::home::{HomeAction, HomeDashboardSummary, HomeState};
 use crate::icons;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mcp::McpServer;
@@ -49,6 +56,9 @@ pub struct BareconfigApp {
     pub github_fetch_rx: Option<Receiver<Result<Vec<DiscoveredBoard>, String>>>,
     pub github_syncing: bool,
 
+    // Responsive sidebar state for narrow viewports (< 920px)
+    pub sidebar_drawer_open: bool,
+
     // Unified connection state
     pub transport_choice: usize, // 0 = Simulation, 1 = Serial, 2 = I2C, 3 = I3C, 4 = CAN, 5 = probe-rs
     pub serial_port: String,
@@ -67,7 +77,7 @@ impl Default for BareconfigApp {
         let needs_github_sync = discovered_boards.is_empty();
 
         // Seed built-in Miniata preset immediately when running in WASM / standalone
-        // so Stage 1 is immediately populated while GitHub examples sync in the background.
+        // so Home Dashboard is immediately populated while GitHub examples sync in background.
         if discovered_boards.is_empty() {
             if let Ok(cfg) = parse_barefoc_cfg(crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE) {
                 discovered_boards.push(DiscoveredBoard {
@@ -111,7 +121,9 @@ impl Default for BareconfigApp {
         };
 
         let mut studio = StudioState::default();
-        if !setup.selected_bsp_name.is_empty() {
+        if let Some(cfg) = &setup.parsed_barefoc {
+            studio.sync_from_board_config(cfg, &worker);
+        } else if !setup.selected_bsp_name.is_empty() {
             studio.calibration.assign_board_name = setup.selected_bsp_name.clone();
         }
 
@@ -133,6 +145,7 @@ impl Default for BareconfigApp {
             detected_adapters,
             github_fetch_rx,
             github_syncing,
+            sidebar_drawer_open: false,
 
             transport_choice: 0,
             serial_port: "/dev/ttyACM0".to_string(),
@@ -146,6 +159,39 @@ impl Default for BareconfigApp {
 }
 
 impl BareconfigApp {
+    fn sync_studio_from_active_cfg(&mut self) {
+        if let Some(cfg) = self.setup.parsed_barefoc.clone() {
+            self.studio.sync_from_board_config(&cfg, &self.worker);
+        }
+    }
+
+    fn register_and_load_cfg(&mut self, display_path: &str, raw_cfg: String) {
+        self.setup.cfg_editor.load_raw(display_path, raw_cfg.clone());
+        self.setup.sync_from_cfg();
+        if let Some(cfg) = self.setup.parsed_barefoc.clone() {
+            let entry = DiscoveredBoard {
+                config: cfg.clone(),
+                path: None,
+                raw_cfg: Some(raw_cfg),
+            };
+            if let Some(pos) = self
+                .discovered_boards
+                .iter()
+                .position(|b| b.config.board.name == cfg.board.name)
+            {
+                self.discovered_boards[pos] = entry;
+            } else {
+                self.discovered_boards.push(entry);
+            }
+            self.available_boards = self
+                .discovered_boards
+                .iter()
+                .map(|d| d.config.clone())
+                .collect();
+            self.studio.sync_from_board_config(&cfg, &self.worker);
+        }
+    }
+
     fn select_board_by_name(&mut self, board_id: &str) {
         if let Some(entry) = self
             .discovered_boards
@@ -154,7 +200,6 @@ impl BareconfigApp {
             .cloned()
         {
             self.setup.selected_bsp_name = entry.config.board.name.clone();
-            self.studio.calibration.assign_board_name = entry.config.board.name.clone();
             if let Some(path) = &entry.path {
                 let _ = self.setup.cfg_editor.load_file(&path.to_string_lossy());
             } else if let Some(raw) = &entry.raw_cfg {
@@ -164,6 +209,7 @@ impl BareconfigApp {
                 );
             }
             self.setup.sync_from_cfg();
+            self.sync_studio_from_active_cfg();
         }
     }
 
@@ -172,6 +218,10 @@ impl BareconfigApp {
         self.barefoc_node_verified = false;
         self.worker
             .send(WorkerCommand::Connect(TransportConfig::Simulated { node_id: 1 }));
+        self.worker.send(WorkerCommand::ConfigureSimBoard {
+            motor_count: self.studio.calibration.motors.len().max(1),
+            sensor_count: self.studio.calibration.sensors.len().max(1),
+        });
     }
 
     fn render_disconnected_prompt(&mut self, ui: &mut Ui, stage_title: &str) {
@@ -199,7 +249,7 @@ impl BareconfigApp {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("No active BareFOC actuator is connected right now. Start Offline Simulation to explore immediately, or connect physical hardware in Step 1.")
+                            RichText::new("No active BareFOC actuator is connected right now. Start Offline Simulation to explore immediately, or connect physical hardware on the Home Dashboard.")
                                 .size(13.0)
                                 .color(text_muted),
                         );
@@ -219,7 +269,7 @@ impl BareconfigApp {
                             }
 
                             let connect_btn = egui::Button::new(
-                                RichText::new("Go to 1. Connect").size(13.0).color(text_main),
+                                RichText::new("Home Dashboard").size(13.0).color(text_main),
                             )
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, border_color))
@@ -231,6 +281,302 @@ impl BareconfigApp {
                     });
                 });
         });
+    }
+
+    /// Renders a single clickable sidebar navigation row with clean icon, label, active indicator,
+    /// and optional dynamic right-aligned badge.
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_nav_row(
+        ui: &mut Ui,
+        theme: &ThemeMode,
+        icon_name: &str,
+        label: &str,
+        badge: Option<&str>,
+        active: bool,
+    ) -> bool {
+        let width = ui.available_width().max(150.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+        let painter = ui.painter();
+
+        let fill = if active {
+            theme.primary().gamma_multiply(0.18)
+        } else if resp.hovered() {
+            theme.base_300().gamma_multiply(0.55)
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(6), fill);
+        }
+
+        if active {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
+                Vec2::new(3.0, rect.height() - 10.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(2), theme.primary());
+        }
+
+        let fg = if active {
+            theme.base_content()
+        } else if resp.hovered() {
+            theme.base_content()
+        } else {
+            theme.text_muted()
+        };
+        let icon_col = if active { theme.primary() } else { fg };
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(15.0),
+        );
+        egui::Image::new(icons::icon(icon_name))
+            .tint(icon_col)
+            .paint_at(ui, icon_rect);
+
+        painter.text(
+            Pos2::new(rect.left() + 33.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            fg,
+        );
+
+        if let Some(tag) = badge {
+            painter.text(
+                Pos2::new(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                tag,
+                FontId::monospace(10.5),
+                if active { theme.primary() } else { theme.text_muted() },
+            );
+        }
+
+        resp.clicked()
+    }
+
+    fn render_sidebar_contents(&mut self, ui: &mut Ui, narrow_viewport: bool) {
+        let text_muted = self.theme.text_muted();
+        let border = self.theme.base_300();
+
+        let (aligned_count, enabled_count) = self.studio.calibration.aligned_enabled_counts();
+        let setup_badge = format!("{aligned_count}/{enabled_count}");
+        let joints_badge = format!("{}J", self.studio.joints.joints.len());
+
+        egui::ScrollArea::vertical()
+            .id_salt("global_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Home Dashboard Return Row
+                if Self::sidebar_nav_row(ui, &self.theme, "monitor", "Home Dashboard", None, false) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::Connect;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Section 1: BOARD & FLASH
+                ui.label(
+                    RichText::new("BOARD & FLASH")
+                        .size(10.5)
+                        .strong()
+                        .color(text_muted),
+                );
+                ui.add_space(4.0);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "bolt",
+                    "Firmware & Flash",
+                    None,
+                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::Flash,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::Flash;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "cpu",
+                    "Pins & Host Bus",
+                    None,
+                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::OverviewBus,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::OverviewBus;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "code",
+                    "Config (.cfg)",
+                    None,
+                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::CfgConfig,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::CfgConfig;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+
+                ui.add_space(12.0);
+
+                // Section 2: BOARD SETUP
+                ui.label(
+                    RichText::new("BOARD SETUP")
+                        .size(10.5)
+                        .strong()
+                        .color(text_muted),
+                );
+                ui.add_space(4.0);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "settings",
+                    "Motors & Hardware",
+                    Some(&setup_badge),
+                    self.mode == AppMode::Calibrate,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::Calibrate;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+
+                ui.add_space(12.0);
+
+                // Section 3: JOINTS & DRIVE
+                ui.label(
+                    RichText::new("JOINTS & DRIVE")
+                        .size(10.5)
+                        .strong()
+                        .color(text_muted),
+                );
+                ui.add_space(4.0);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "compass",
+                    "Joints & Kinematics",
+                    Some(&joints_badge),
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::JointSetup,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::JointSetup;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "tuning-square",
+                    "Control & Tuning",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::LoopTuning,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::LoopTuning;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "chart-square",
+                    "Drive & Live Scope",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && matches!(
+                            self.studio.active_workspace,
+                            MotorWorkspace::Drive | MotorWorkspace::Oscilloscope
+                        ),
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::Drive;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(ui.min_rect().left(), ui.cursor().top()),
+                        Pos2::new(ui.min_rect().right(), ui.cursor().top()),
+                    ],
+                    Stroke::new(1.0, border),
+                );
+                ui.add_space(10.0);
+
+                // Section 4: BOARD TOOLS (Quiet utility links)
+                ui.label(
+                    RichText::new("BOARD TOOLS")
+                        .size(10.5)
+                        .strong()
+                        .color(text_muted),
+                );
+                ui.add_space(4.0);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "clipboard-list",
+                    "Control Table",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::ControlTable,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::ControlTable;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "document-text",
+                    "Bus Sniffer",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::BusSniffer,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::BusSniffer;
+                    if narrow_viewport {
+                        self.sidebar_drawer_open = false;
+                    }
+                }
+            });
     }
 }
 
@@ -287,6 +633,7 @@ impl App for BareconfigApp {
                                 );
                             }
                             self.setup.sync_from_cfg();
+                            self.sync_studio_from_active_cfg();
                         }
                     }
                 }
@@ -383,7 +730,8 @@ impl App for BareconfigApp {
                 UiEvent::RuntimeProfileBackedUp { message, .. } => {
                     self.setup.app_flasher.logs.push(format!("[ini-backup] {message}"));
                     self.studio.calibration.save_status = message.clone();
-                    self.studio.joints.save_status = message;
+                    self.studio.joints.save_status = message.clone();
+                    self.studio.tuning_save_status = message;
                 }
                 UiEvent::RuntimeProfileRestored { message, .. } => {
                     self.setup.app_flasher.logs.push(format!("[ini-restore] {message}"));
@@ -402,79 +750,132 @@ impl App for BareconfigApp {
         }
 
         let node_ready = self.is_connected && self.barefoc_node_verified;
-        let cal_done =
-            self.studio.calibration.any_motor_calibrated() && self.studio.calibration.nvm_committed;
+        let viewport_w = ctx.content_rect().width();
+        let narrow_viewport = viewport_w < 920.0;
+        let show_sidebar = self.mode != AppMode::Connect && (!narrow_viewport || self.sidebar_drawer_open);
 
         // =====================================================================
-        // UNIFIED 4-STAGE TOP BAR (ZERO HIDDEN TABS)
+        // UNIFIED SINGLE-ROW 44px TOP BAR (Brand + Live Telemetry + E-STOP + Conn)
         // =====================================================================
         Panel::top("top_nav_bar")
             .frame(
                 Frame::new()
                     .fill(self.theme.base_200())
                     .stroke(Stroke::new(1.0, self.theme.base_300()))
-                    .inner_margin(Margin::symmetric(12, 8)),
+                    .inner_margin(Margin::symmetric(12, 6)),
             )
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // Zone 1: Brand
-                    icons::render_icon(ui, "cpu", 18.0, self.theme.primary());
-                    ui.label(
-                        RichText::new("bareConfig")
-                            .strong()
-                            .size(15.0)
-                            .color(self.theme.base_content()),
-                    );
-
-                    ui.separator();
-
-                    // Zone 2: Sequential 4-Stage Navigation (Always Visible)
-                    let stages: &[(AppMode, &str, bool)] = &[
-                        (AppMode::Connect, "1. Connect", self.is_connected),
-                        (AppMode::BoardFlash, "2. Board & Flash", node_ready),
-                        (AppMode::Calibrate, "3. Board Setup", cal_done),
-                        (AppMode::DriveTune, "4. Joints & Drive", false),
-                    ];
-
-                    for (stage_mode, label, completed) in stages {
-                        let active = self.mode == *stage_mode;
-                        let fill = if active {
-                            self.theme.primary()
+                ui.set_min_height(32.0);
+                ui.horizontal(|ui| {
+                    // Narrow-viewport sidebar toggle
+                    if self.mode != AppMode::Connect && narrow_viewport {
+                        let toggle_btn = egui::Button::new(
+                            RichText::new("Menu").size(12.0).strong().color(self.theme.base_content()),
+                        )
+                        .fill(if self.sidebar_drawer_open {
+                            self.theme.base_300()
                         } else {
                             self.theme.base_100()
-                        };
-                        let fg = if active {
-                            self.theme.primary_content()
-                        } else if *completed {
-                            self.theme.success()
-                        } else {
-                            self.theme.base_content()
-                        };
-                        let border = if active {
-                            self.theme.primary()
-                        } else {
-                            self.theme.base_300()
-                        };
-                        let btn = egui::Button::new(RichText::new(*label).size(12.5).strong().color(fg))
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(106.0, 34.0));
-                        if ui.add(btn).clicked() {
-                            self.mode = *stage_mode;
+                        })
+                        .stroke(Stroke::new(1.0, self.theme.base_300()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([54.0, 30.0], toggle_btn).clicked() {
+                            self.sidebar_drawer_open = !self.sidebar_drawer_open;
                         }
                     }
 
-                    // Zone 3: Connection Status + Utilities
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Zone 1: Clickable Brand (returns to Home Dashboard) + Active Board Summary
+                    let brand_btn = egui::Button::new(
+                        RichText::new("bareConfig")
+                            .strong()
+                            .size(14.5)
+                            .color(self.theme.base_content()),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+                    icons::render_icon(ui, "cpu", 17.0, self.theme.primary());
+                    if ui
+                        .add(brand_btn)
+                        .on_hover_text("Return to Home Dashboard")
+                        .clicked()
+                    {
+                        self.studio.stop_all_open_loop(&self.worker);
+                        self.mode = AppMode::Connect;
+                    }
+
+                    let active_board_label = if self.setup.selected_bsp_name.is_empty() {
+                        "custom".to_string()
+                    } else {
+                        self.setup.selected_bsp_name.clone()
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "· {active_board_label} ({}M/{}S)",
+                            self.studio.calibration.motors.len(),
+                            self.studio.calibration.sensors.len()
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(self.theme.text_muted()),
+                    );
+
+                    // Zone 2: Live Telemetry (compact, tabular, shown in Stages 2-4 when connected)
+                    if self.mode != AppMode::Connect && node_ready && viewport_w >= 820.0 {
+                        ui.separator();
+
+                        let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        let painter = ui.painter();
+                        let c = dial_rect.center();
+                        painter.circle_stroke(c, 9.5, Stroke::new(1.3, self.theme.base_300()));
+                        let tip = Pos2::new(
+                            c.x + 8.5 * self.studio.hero_angle_rad.cos(),
+                            c.y + 8.5 * self.studio.hero_angle_rad.sin(),
+                        );
+                        painter.line_segment([c, tip], Stroke::new(2.0, self.theme.accent_barefoc()));
+
+                        let deg = self.studio.hero_angle_rad.to_degrees().rem_euclid(360.0);
+                        let rpm = (self.studio.hero_velocity_rad_s * 60.0) / (2.0 * PI);
+                        ui.label(
+                            RichText::new(format!("{deg:5.1}°"))
+                                .monospace()
+                                .size(12.0)
+                                .strong()
+                                .color(self.theme.base_content()),
+                        );
+                        ui.label(
+                            RichText::new(format!("{rpm:5.0} RPM"))
+                                .monospace()
+                                .size(11.5)
+                                .color(self.theme.base_content()),
+                        );
+
+                        if viewport_w >= 1060.0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Iq {:+.2}A · {:.1}V · {:.0}°C",
+                                    self.studio.hero_iq,
+                                    self.studio.hero_bus_voltage,
+                                    self.studio.hero_temp_c
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(self.theme.text_muted()),
+                            );
+                        }
+                    }
+
+                    // Zone 3 (Right-aligned): Utilities + Connection + ARMED + E-STOP
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Theme cycle
                         let theme_img = egui::Image::new(icons::icon(self.theme_pref.icon_name()))
-                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                            .fit_to_exact_size(Vec2::splat(16.0))
                             .tint(self.theme.base_content());
                         let theme_btn = egui::Button::image(theme_img)
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, self.theme.base_300()))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(34.0, 34.0));
+                            .min_size(Vec2::splat(30.0));
                         if ui
                             .add(theme_btn)
                             .on_hover_text(self.theme_pref.tooltip())
@@ -486,14 +887,15 @@ impl App for BareconfigApp {
                             ctx.set_visuals(self.theme.visuals());
                         }
 
+                        // GitHub link
                         let gh_img = egui::Image::new(icons::icon("github"))
-                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                            .fit_to_exact_size(Vec2::splat(16.0))
                             .tint(self.theme.base_content());
                         let gh_btn = egui::Button::image(gh_img)
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, self.theme.base_300()))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(34.0, 34.0));
+                            .min_size(Vec2::splat(30.0));
                         if ui
                             .add(gh_btn)
                             .on_hover_text("Open bareFOC/bareConfig on GitHub")
@@ -505,18 +907,19 @@ impl App for BareconfigApp {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let mcp_btn = egui::Button::new(
-                                RichText::new("MCP").size(12.5).strong().color(self.theme.base_content()),
+                                RichText::new("MCP").size(12.0).strong().color(self.theme.base_content()),
                             )
                             .fill(self.theme.base_100())
                             .stroke(Stroke::new(1.0, self.theme.base_300()))
                             .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([54.0, 34.0], mcp_btn).clicked() {
+                            if ui.add_sized([48.0, 30.0], mcp_btn).clicked() {
                                 self.mcp_popover_open = !self.mcp_popover_open;
                             }
                         }
 
+                        // Connection control
                         let (conn_label, conn_col) = if self.is_connected {
-                            let short = if self.connection_info.len() > 22 {
+                            let short = if self.connection_info.len() > 16 {
                                 "Connected"
                             } else {
                                 self.connection_info.as_str()
@@ -526,16 +929,56 @@ impl App for BareconfigApp {
                             ("Connect Sim".to_string(), self.theme.info())
                         };
                         let conn_btn = egui::Button::new(
-                            RichText::new(conn_label).size(12.0).strong().color(conn_col),
+                            RichText::new(conn_label).size(11.5).strong().color(conn_col),
                         )
                         .fill(self.theme.base_100())
                         .stroke(Stroke::new(1.0, self.theme.base_300()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([118.0, 34.0], conn_btn).clicked() {
+                        if ui.add_sized([112.0, 30.0], conn_btn).clicked() {
                             if self.is_connected {
+                                self.studio.stop_all_open_loop(&self.worker);
                                 self.worker.send(WorkerCommand::Disconnect);
                             } else {
                                 self.connect_simulation();
+                            }
+                        }
+
+                        // E-STOP & ARMED (always reachable in Top Bar when active in Stages 2-4)
+                        if self.mode != AppMode::Connect && node_ready {
+                            let estop_btn = egui::Button::new(
+                                RichText::new("E-STOP")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(self.theme.error_content()),
+                            )
+                            .fill(self.theme.error())
+                            .stroke(Stroke::new(1.0, self.theme.error()))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add_sized([74.0, 30.0], estop_btn).clicked() {
+                                self.studio.trigger_emergency_stop(&self.worker);
+                            }
+
+                            let arm_lbl = if self.studio.is_armed { "ARMED" } else { "DISARMED" };
+                            let arm_col = if self.studio.is_armed {
+                                self.theme.success()
+                            } else {
+                                self.theme.text_muted()
+                            };
+                            let arm_btn = egui::Button::new(
+                                RichText::new(arm_lbl).size(11.0).strong().color(arm_col),
+                            )
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.studio.is_armed {
+                                    self.theme.success()
+                                } else {
+                                    self.theme.base_300()
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add_sized([78.0, 30.0], arm_btn).clicked() {
+                                self.studio.toggle_armed(&self.worker);
                             }
                         }
                     });
@@ -548,7 +991,7 @@ impl App for BareconfigApp {
             egui::Window::new("MCP Server Settings")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 56.0))
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 52.0))
                 .show(ui.ctx(), |ui| {
                     let mcp_ready = self.mcp_server.as_ref().map(|s| s.is_running()).unwrap_or(false);
                     let badge_col = if mcp_ready {
@@ -587,18 +1030,55 @@ impl App for BareconfigApp {
         }
 
         // =====================================================================
+        // GLOBAL LEFT NAVIGATION SIDEBAR (Stages 2–4 Only, Navigation Only)
+        // =====================================================================
+        if show_sidebar {
+            Panel::left("global_sidebar")
+                .exact_size(220.0)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(self.theme.base_200())
+                        .stroke(Stroke::new(1.0, self.theme.base_300()))
+                        .inner_margin(Margin::symmetric(10, 12)),
+                )
+                .show(ui, |ui| {
+                    self.render_sidebar_contents(ui, narrow_viewport);
+                });
+        }
+
+        // =====================================================================
         // MAIN CENTRAL VIEWPORT
         // =====================================================================
         CentralPanel::default()
             .frame(Frame::new().fill(self.theme.base_100()).inner_margin(Margin::same(14)))
             .show(ui, |ui| match self.mode {
                 AppMode::Connect => {
+                    let (aligned_motor_count, enabled_motor_count) =
+                        self.studio.calibration.aligned_enabled_counts();
+                    let mcu = self
+                        .setup
+                        .parsed_barefoc
+                        .as_ref()
+                        .map(|c| c.board.mcu.as_str())
+                        .or_else(|| self.setup.parsed_bareboot.as_ref().map(|c| c.board.mcu.as_str()))
+                        .unwrap_or("stm32");
+                    let summary = HomeDashboardSummary {
+                        board_name: &self.setup.selected_bsp_name,
+                        mcu,
+                        motor_count: self.studio.calibration.motors.len(),
+                        enabled_motor_count,
+                        aligned_motor_count,
+                        sensor_count: self.studio.calibration.sensors.len(),
+                        joint_count: self.studio.joints.joints.len(),
+                    };
+
                     let action = self.home.render(
                         ui,
                         &self.theme,
                         &self.discovered_boards,
                         &self.detected_adapters,
-                        &self.setup.selected_bsp_name,
+                        &summary,
                         self.is_connected,
                         self.barefoc_node_verified,
                         &self.connection_info,
@@ -620,6 +1100,11 @@ impl App for BareconfigApp {
                         HomeAction::SelectBoard { board_name } => {
                             self.select_board_by_name(&board_name);
                         }
+                        HomeAction::ImportCfg { name, raw_cfg } => {
+                            let display = format!("imported/{name}/barefoc.cfg");
+                            self.register_and_load_cfg(&display, raw_cfg);
+                            self.mode = AppMode::Calibrate;
+                        }
                         HomeAction::OpenBoardCfg {
                             cfg_path,
                             raw_cfg,
@@ -636,6 +1121,7 @@ impl App for BareconfigApp {
                                 self.setup.cfg_editor.load_raw(&display, raw);
                             }
                             self.setup.sync_from_cfg();
+                            self.sync_studio_from_active_cfg();
                             self.setup.active_page = SetupPage::CfgConfig;
                             self.mode = AppMode::BoardFlash;
                         }
@@ -688,6 +1174,10 @@ impl App for BareconfigApp {
                         HomeAction::LaunchCalibrate => {
                             self.mode = AppMode::Calibrate;
                         }
+                        HomeAction::LaunchJoints => {
+                            self.studio.active_workspace = MotorWorkspace::JointSetup;
+                            self.mode = AppMode::DriveTune;
+                        }
                         HomeAction::LaunchStudio => {
                             self.studio.active_workspace = MotorWorkspace::Drive;
                             self.mode = AppMode::DriveTune;
@@ -696,6 +1186,7 @@ impl App for BareconfigApp {
                         | HomeAction::OpenBarebootTarget { cfg_path } => {
                             let _ = self.setup.cfg_editor.load_file(&cfg_path);
                             self.setup.sync_from_cfg();
+                            self.sync_studio_from_active_cfg();
                             self.setup.active_page = SetupPage::CfgConfig;
                             self.mode = AppMode::BoardFlash;
                         }
@@ -706,10 +1197,7 @@ impl App for BareconfigApp {
                             starter_cfg,
                         } => {
                             let filename = if is_bareboot { "bareboot.cfg" } else { "barefoc.cfg" };
-                            self.setup
-                                .cfg_editor
-                                .load_raw(&format!("{name}/{filename}"), starter_cfg);
-                            self.setup.sync_from_cfg();
+                            self.register_and_load_cfg(&format!("{name}/{filename}"), starter_cfg);
                             self.setup.active_page = SetupPage::CfgConfig;
                             self.mode = AppMode::BoardFlash;
                         }
@@ -725,8 +1213,14 @@ impl App for BareconfigApp {
                         &self.theme,
                         node_ready,
                     );
-                    if action == SetupAction::ContinueToCalibrate {
-                        self.mode = AppMode::Calibrate;
+                    match action {
+                        SetupAction::ContinueToCalibrate => {
+                            self.mode = AppMode::Calibrate;
+                        }
+                        SetupAction::BoardConfigUpdated => {
+                            self.sync_studio_from_active_cfg();
+                        }
+                        SetupAction::None => {}
                     }
                 }
                 AppMode::Calibrate => {
