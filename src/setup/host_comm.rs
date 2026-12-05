@@ -8,10 +8,16 @@ use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone)]
 pub struct HostCommSettings {
-    pub active_bus: usize, // 0 = UART, 1 = I2C, 2 = CAN, 3 = USB
+    pub active_bus: usize, // 0 = UART, 1 = I2C/I3C, 2 = CAN, 3 = USB
     pub uart_baud: u32,
     pub uart_tx_pin: String,
     pub uart_rx_pin: String,
+    /// `i2c` selects the native static-address target (`bus_i2c` / `host_i2c`);
+    /// `i3c` selects the dynamic-address `ENTDAA`/`SETDASA` target.
+    pub host_protocol: String,
+    /// Hardware instance for the host bus: I2C1/I2C2 or I3C1/I3C2.
+    pub host_peripheral: String,
+    /// Static 7-bit BareBoot address (`0x08..=0x77`) held in the BBADDR01 slot.
     pub i2c_address: u8,
     pub i2c_scl_pin: String,
     pub i2c_sda_pin: String,
@@ -29,6 +35,8 @@ impl Default for HostCommSettings {
             uart_baud: 250000,
             uart_tx_pin: "PB6".to_string(),
             uart_rx_pin: "PB7".to_string(),
+            host_protocol: "i2c".to_string(),
+            host_peripheral: "I2C1".to_string(),
             i2c_address: 0x30,
             i2c_scl_pin: "PB6".to_string(),
             i2c_sda_pin: "PB7".to_string(),
@@ -167,12 +175,54 @@ pub fn render_host_comm(
                             .num_columns(2)
                             .spacing(Vec2::new(16.0, 8.0))
                             .show(ui, |ui| {
+                                ui.label(RichText::new("Protocol:").color(text_muted));
+                                egui::ComboBox::from_id_salt("host_protocol_combo")
+                                    .selected_text(settings.host_protocol.clone())
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_value(&mut settings.host_protocol, "i2c".to_string(), "I2C (static address)").clicked() {
+                                            if settings.host_peripheral.starts_with("I3C") {
+                                                settings.host_peripheral = settings.host_peripheral.replacen("I3C", "I2C", 1);
+                                            }
+                                        }
+                                        if ui.selectable_value(&mut settings.host_protocol, "i3c".to_string(), "I3C (dynamic address)").clicked() {
+                                            if settings.host_peripheral.starts_with("I2C") {
+                                                settings.host_peripheral = settings.host_peripheral.replacen("I2C", "I3C", 1);
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new("Peripheral:").color(text_muted));
+                                let peripherals: &[&str] = if settings.host_protocol == "i3c" {
+                                    &["I3C1", "I3C2"]
+                                } else {
+                                    &["I2C1", "I2C2"]
+                                };
+                                egui::ComboBox::from_id_salt("host_peripheral_combo")
+                                    .selected_text(settings.host_peripheral.clone())
+                                    .show_ui(ui, |ui| {
+                                        for p in peripherals {
+                                            if ui.selectable_value(&mut settings.host_peripheral, (*p).to_string(), *p).clicked() {
+                                                // PB6/PB7 for instance 1, PB3/PB4 for instance 2.
+                                                if p.ends_with('2') {
+                                                    settings.i2c_scl_pin = "PB3".to_string();
+                                                    settings.i2c_sda_pin = "PB4".to_string();
+                                                } else {
+                                                    settings.i2c_scl_pin = "PB6".to_string();
+                                                    settings.i2c_sda_pin = "PB7".to_string();
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
                                 ui.label(RichText::new("7-bit I2C Address:").color(text_muted));
                                 ui.horizontal(|ui| {
                                     let mut addr_hex = format!("0x{:02X}", settings.i2c_address);
                                     if ui.text_edit_singleline(&mut addr_hex).changed() {
                                         if let Ok(v) = u8::from_str_radix(addr_hex.trim_start_matches("0x").trim_start_matches("0X"), 16) {
-                                            settings.i2c_address = v;
+                                            // Native I2C static addresses are restricted to 0x08..=0x77.
+                                            settings.i2c_address = if settings.host_protocol == "i2c" { v.clamp(0x08, 0x77) } else { v };
                                         }
                                     }
                                     ui.label(RichText::new(format!("(dec: {})", settings.i2c_address)).size(11.0).color(text_muted));
@@ -197,6 +247,18 @@ pub fn render_host_comm(
                                     });
                                 ui.end_row();
                             });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "I2C1 / I3C1 use PB6 (SCL) / PB7 (SDA) AF4/AF3; I2C2 / I3C2 use PB3 (SCL) / PB4 (SDA) AF8/AF3. \
+                                 In native I2C mode the address is provisioned into BareBoot's BBADDR01 flash slot with \
+                                 `flash_bareboot_swd.py --addr` and handed to BareFOC via SoftResetMailbox before JumpToApp \
+                                 (`bus_i2c` builds bind directly from NVM on cold boot / brownout).",
+                            )
+                            .size(10.0)
+                            .color(text_muted),
+                        );
                     }
                     2 => {
                         ui.label(RichText::new("CAN Bus Configuration").strong().color(text_main));

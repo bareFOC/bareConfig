@@ -24,7 +24,10 @@ impl Default for BootloaderPanelState {
                     mcu: "stm32h503kb".to_string(),
                     family: "stm32h503".to_string(),
                     system_clock_hz: 250_000_000,
-                    status_leds: Vec::new(),
+                    universal_led: None,
+                    power_led: None,
+                    warning_led: None,
+                    comm_led: None,
                     initial_pins: Vec::new(),
                     vbus_adc_peripheral: None,
                     vbus_adc_pin: None,
@@ -161,8 +164,66 @@ pub fn render_bootloader_panel(
                     ui.selectable_value(&mut transport_str, "can".to_string(), "CAN Bus");
                     ui.selectable_value(&mut transport_str, "usb".to_string(), "USB DFU / CDC");
                 });
+            if matches!(transport_str.as_str(), "i2c" | "i3c") {
+                let instance = host_port
+                    .peripheral
+                    .as_deref()
+                    .filter(|p| p.starts_with("I2C") || p.starts_with("I3C"))
+                    .filter(|p| p.ends_with('1'))
+                    .map_or("2", |_| "1");
+                host_port.peripheral = Some(format!(
+                    "{}{instance}",
+                    if transport_str == "i2c" { "I2C" } else { "I3C" }
+                ));
+            }
             host_port.protocol = transport_str;
         });
+
+        if host_port.protocol == "i2c" || host_port.protocol == "i3c" {
+            ui.horizontal(|ui| {
+                ui.label("Hardware Peripheral:");
+                let peripherals: &[&str] = if host_port.protocol == "i3c" {
+                    &["I3C1", "I3C2"]
+                } else {
+                    &["I2C1", "I2C2"]
+                };
+                let mut selected = host_port.peripheral.clone().unwrap_or_else(|| peripherals[1].to_string());
+                egui::ComboBox::from_id_salt("boot_peripheral_combo")
+                    .selected_text(selected.clone())
+                    .show_ui(ui, |ui| {
+                        for p in peripherals {
+                            if ui.selectable_value(&mut selected, (*p).to_string(), *p).clicked() {
+                                host_port.scl_pin = Some(crate::bsp::schema::pin::PinSpec::parse(
+                                    if p.ends_with('2') { "PB3" } else { "PB6" },
+                                ));
+                                host_port.sda_pin = Some(crate::bsp::schema::pin::PinSpec::parse(
+                                    if p.ends_with('2') { "PB4" } else { "PB7" },
+                                ));
+                            }
+                        }
+                    });
+                host_port.peripheral = Some(selected);
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("SCL Pin:");
+                let mut scl = host_port.scl_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default();
+                if ui.text_edit_singleline(&mut scl).changed() {
+                    host_port.scl_pin = Some(crate::bsp::schema::pin::PinSpec::parse(&scl));
+                }
+                ui.label("SDA Pin:");
+                let mut sda = host_port.sda_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default();
+                if ui.text_edit_singleline(&mut sda).changed() {
+                    host_port.sda_pin = Some(crate::bsp::schema::pin::PinSpec::parse(&sda));
+                }
+            });
+
+            ui.label(
+                "I2C uses a static 7-bit address (0x08..=0x77) patched into the BBADDR01 slot with \
+                 flash_bareboot_swd.py --addr; BareBoot hands node_id + BUS_TYPE_I2C to BareFOC via SoftResetMailbox. \
+                 I2C1 uses PB6/PB7 AF4, I2C2 uses PB3/PB4 AF8.",
+            );
+        }
 
         ui.horizontal(|ui| {
             ui.label("Boot Window (ms):");

@@ -108,8 +108,13 @@ impl SetupState {
                         match proto.as_str() {
                             "i2c" | "i3c" => {
                                 self.host_comm.active_bus = 1;
+                                self.host_comm.host_protocol = proto.clone();
+                                if let Some(peripheral) = &comm.peripheral {
+                                    self.host_comm.host_peripheral = peripheral.clone();
+                                }
                                 if let Some(addr) = comm.address {
                                     self.host_comm.i2c_address = addr;
+                                    self.bootloader_flasher.static_addr = addr;
                                 }
                                 if let Some(pin) = &comm.scl_pin {
                                     self.host_comm.i2c_scl_pin = pin.to_klipper_string();
@@ -170,6 +175,20 @@ impl SetupState {
                         match comm.protocol.to_ascii_lowercase().as_str() {
                             "i2c" | "i3c" => {
                                 self.host_comm.active_bus = 1;
+                                self.host_comm.host_protocol = comm.protocol.to_ascii_lowercase();
+                                if let Some(peripheral) = &comm.peripheral {
+                                    self.host_comm.host_peripheral = peripheral.clone();
+                                }
+                                if let Some(addr) = comm.address {
+                                    self.host_comm.i2c_address = addr;
+                                    self.bootloader_flasher.static_addr = addr;
+                                }
+                                if let Some(pin) = &comm.scl_pin {
+                                    self.host_comm.i2c_scl_pin = pin.to_klipper_string();
+                                }
+                                if let Some(pin) = &comm.sda_pin {
+                                    self.host_comm.i2c_sda_pin = pin.to_klipper_string();
+                                }
                                 self.unified_flash_transport = 2;
                             }
                             "can" => {
@@ -543,6 +562,22 @@ impl SetupState {
                         ui.label(RichText::new("Bootloader Image:").color(text_muted));
                         ui.text_edit_singleline(&mut self.bootloader_flasher.bootloader_bin);
                     });
+
+                    if self.unified_flash_transport == 2 {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Static I2C Address:").color(text_muted));
+                            let mut addr = self.bootloader_flasher.static_addr as i32;
+                            if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
+                                self.bootloader_flasher.static_addr = addr as u8;
+                            }
+                            ui.label(
+                                RichText::new("BBADDR01 slot (flash_bareboot_swd.py --addr); handed to BareFOC via SoftResetMailbox")
+                                    .size(10.0)
+                                    .color(text_muted),
+                            );
+                        });
+                    }
 
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {

@@ -13,6 +13,10 @@ pub struct BootloaderFlasherState {
     pub target_chip: String,
     pub bootloader_bin: String,
     pub transport: String,
+    /// Static 7-bit address written to BareBoot's `BBADDR01` slot (`0x08..=0x77`).
+    pub static_addr: u8,
+    /// Host peripheral: I2C1/I2C2 (AF4/AF8) or I3C1/I3C2 (AF3).
+    pub peripheral: String,
     pub preserve_nvm: bool,
     pub flash_in_progress: bool,
     pub logs: Vec<String>,
@@ -24,6 +28,8 @@ impl Default for BootloaderFlasherState {
             target_chip: "STM32H503".to_string(),
             bootloader_bin: "test-firmware/bootloaders/katapult_uart.bin".to_string(),
             transport: "UART (250000 baud)".to_string(),
+            static_addr: 0x20,
+            peripheral: "I2C2".to_string(),
             preserve_nvm: true,
             flash_in_progress: false,
             logs: vec![
@@ -92,12 +98,56 @@ pub fn render_bootloader_flasher(
                         egui::ComboBox::from_id_salt("bl_transport_cb")
                             .selected_text(&state.transport)
                             .show_ui(ui, |ui| {
-                                for t in ["UART (250000 baud)", "I2C / I3C (0x30)", "CAN Bus (1 Mbps)", "SWD (probe-rs)"] {
-                                    ui.selectable_value(&mut state.transport, t.to_string(), t);
+                                for t in [
+                                    "UART (250000 baud)",
+                                    "I2C2 (PB3/PB4 AF8, static)",
+                                    "I2C1 (PB6/PB7 AF4, static)",
+                                    "I3C2 (PB3/PB4 AF3, dynamic)",
+                                    "I3C1 (PB6/PB7 AF3, dynamic)",
+                                    "CAN Bus (1 Mbps)",
+                                    "SWD (probe-rs)",
+                                ] {
+                                    if ui.selectable_value(&mut state.transport, t.to_string(), t).clicked() {
+                                        if t.starts_with("I2C1") || t.starts_with("I3C1") {
+                                            state.peripheral = if t.starts_with("I2C") { "I2C1" } else { "I3C1" }.to_string();
+                                        } else if t.starts_with("I2C2") || t.starts_with("I3C2") {
+                                            state.peripheral = if t.starts_with("I2C") { "I2C2" } else { "I3C2" }.to_string();
+                                        }
+                                    }
                                 }
                             });
                         ui.end_row();
+
+                        if state.transport.contains("I2C") {
+                            ui.label(RichText::new("Static Address:").color(text_muted));
+                            ui.horizontal(|ui| {
+                                let mut addr = state.static_addr as i32;
+                                if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
+                                    state.static_addr = addr as u8;
+                                }
+                                ui.label(RichText::new("7-bit, 0x08..=0x77").size(11.0).color(text_muted));
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Peripheral:").color(text_muted));
+                            ui.label(RichText::new(&state.peripheral).monospace().color(text_main));
+                            ui.end_row();
+                        }
                     });
+
+                    if state.transport.contains("I2C") {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "One compiled BareBoot binary is patched per joint: flash_bareboot_swd.py --addr \
+                                 writes the address into the BBADDR01 magic flash slot before flashing Sectors 0-1. \
+                                 On JumpToApp BareBoot passes node_id + BUS_TYPE_I2C through SoftResetMailbox so \
+                                 BareFOC persists it to NVM and ACKs at this address after cold boot / brownout.",
+                            )
+                            .size(10.0)
+                            .color(text_muted),
+                        );
+                    }
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -137,6 +187,12 @@ pub fn render_bootloader_flasher(
                     state.flash_in_progress = true;
                     state.logs.push(format!("[flash] Initiating Katapult flash via {}", state.transport));
                     state.logs.push(format!("[flash] Binary: {}, preserve_nvm: {}", state.bootloader_bin, state.preserve_nvm));
+                    if state.transport.contains("I2C") {
+                        state.logs.push(format!(
+                            "[flash] BBADDR01 patch: --addr 0x{:02X} on {}; mailbox handoff node_id + BUS_TYPE_I2C",
+                            state.static_addr, state.peripheral
+                        ));
+                    }
 
                     worker.send(WorkerCommand::MakeFlash {
                         manifest_path: "bareBoot/Cargo.toml".to_string(),
