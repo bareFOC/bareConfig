@@ -67,12 +67,29 @@ function ensureBuiltInBackground() {
     'trunk build --release --dist /tmp/bareconfig-dist',
   ].join('\n');
 
-  const child = spawn('bash', ['-c', cmd], { stdio: 'inherit', env });
+  const logPath = '/tmp/bareconfig-build.log';
+  const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  const tailLines = [];
+  const logStream = fs.createWriteStream(logPath, { flags: 'w' });
+  const capture = (chunk) => {
+    logStream.write(chunk);
+    const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      tailLines.push(line);
+      if (tailLines.length > 40) {
+        tailLines.shift();
+      }
+    }
+  };
+  child.stdout?.on('data', capture);
+  child.stderr?.on('data', capture);
+
   child.on('exit', (code) => {
+    logStream.end();
     buildInProgress = false;
     if (code !== 0) {
       buildError = `Trunk build exited with code ${code}`;
-      console.error(`[bareConfig] ${buildError}`);
+      console.error(`[bareConfig] ${buildError}\n${tailLines.join('\n')}`);
     } else {
       console.log('[bareConfig] WebAssembly bundle ready in /tmp/bareconfig-dist');
     }
