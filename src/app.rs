@@ -745,6 +745,36 @@ impl App for BareconfigApp {
                 UiEvent::SensorAssigned { message, .. } => {
                     self.studio.calibration.scan_status = message;
                 }
+                UiEvent::HomingProgress {
+                    joint_index,
+                    phase,
+                    found_min_deg,
+                    found_max_deg,
+                } => {
+                    self.studio.joints.handle_homing_progress(
+                        joint_index,
+                        phase,
+                        found_min_deg,
+                        found_max_deg,
+                    );
+                }
+                UiEvent::HomingComplete {
+                    joint_index,
+                    success,
+                    homing_offset_rad,
+                    min_limit_deg,
+                    max_limit_deg,
+                    message,
+                } => {
+                    self.studio.joints.handle_homing_complete(
+                        joint_index,
+                        success,
+                        homing_offset_rad,
+                        Some(min_limit_deg),
+                        Some(max_limit_deg),
+                        message,
+                    );
+                }
                 _ => {}
             }
         }

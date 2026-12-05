@@ -256,6 +256,27 @@ impl StudioState {
         self.is_armed = false;
         self.drive_target_vel = 0.0;
         self.stop_all_open_loop(worker);
+        if let Some(h_idx) = self.joints.homing_in_progress_joint.take() {
+            self.joints.homing_status = "Homing aborted by E-STOP".to_string();
+            let slots = self
+                .joints
+                .joints
+                .get(h_idx)
+                .map(|j| {
+                    if j.dof == JointDof::TwoDof {
+                        vec![j.motor_a, j.motor_b]
+                    } else {
+                        vec![j.motor_a]
+                    }
+                })
+                .unwrap_or_else(|| vec![0]);
+            worker.send(WorkerCommand::AbortJointHoming {
+                node_id: 1,
+                joint_index: h_idx,
+                motor_slots: slots,
+            });
+        }
+        self.joints.manual_coast_active = false;
         worker.send(WorkerCommand::SetGoalVelocity {
             node_id: 1,
             velocity: 0.0,
@@ -295,13 +316,15 @@ impl StudioState {
         worker: &WorkerHandles,
         theme: &ThemeMode,
     ) -> CalibrationAction {
-        calibration::render_calibration(
+        let action = calibration::render_calibration(
             &mut self.calibration,
             &mut self.vector_scope,
             ui,
             worker,
             theme,
-        )
+        );
+        self.joints.reconcile_with_calibration(&self.calibration);
+        action
     }
 
     /// Renders Stage 4 (`Joints & Drive`) or `Board Tools` full-height (navigation lives in Global Sidebar).
@@ -881,8 +904,9 @@ impl StudioState {
         text_muted: egui::Color32,
         accent: egui::Color32,
     ) {
+        let is_sensorless = JointSetupState::joint_is_sensorless(joint, &self.calibration);
         let (joint_pos, _) = joint.forward_kinematics(&self.motor_positions);
-        let ratio = joint.gear_ratio.max(0.05);
+        let ratio = if is_sensorless { 1.0 } else { joint.gear_ratio.max(0.05) };
         let m_pos = self.motor_pos(joint.motor_a);
         let joint_vel = self.motor_vel(joint.motor_a) / ratio;
         let output_angle = joint
@@ -891,15 +915,22 @@ impl StudioState {
             .map(|ch| ch.angle_rad);
 
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(format!("{} · {}", joint.name, joint.preset.label()))
-                    .size(14.5)
-                    .strong()
-                    .color(text_main),
-            );
-            let dual_lbl = match joint.output_sensor {
-                Some(s) => format!("M{} · Ratio {:.1}:1 · Dual-Enc S{s}", joint.motor_a, ratio),
-                None => format!("Motor {} · Ratio {:.1}:1", joint.motor_a, ratio),
+            let heading = if is_sensorless {
+                format!("{} · Open-Loop / Sensorless", joint.name)
+            } else {
+                format!("{} · {}", joint.name, joint.preset.label())
+            };
+            ui.label(RichText::new(heading).size(14.5).strong().color(text_main));
+            let dual_lbl = if is_sensorless {
+                format!(
+                    "M{} · Ramp {:.0} rad/s² · Limit {:.0} rad/s",
+                    joint.motor_a, joint.accel_ramp_rad_s2, joint.velocity_limit_rad_s
+                )
+            } else {
+                match joint.output_sensor {
+                    Some(s) => format!("M{} · Ratio {:.1}:1 · Dual-Enc S{s}", joint.motor_a, ratio),
+                    None => format!("Motor {} · Ratio {:.1}:1", joint.motor_a, ratio),
+                }
             };
             ui.label(RichText::new(dual_lbl).monospace().size(11.5).color(text_muted));
             ui.add_space(10.0);
@@ -926,71 +957,96 @@ impl StudioState {
                 );
             }
 
-            // Soft travel limit ticks
-            for lim in [joint.soft_limit_min_deg.to_radians(), joint.soft_limit_max_deg.to_radians()] {
-                let p0 = Pos2::new(c.x + (r - 11.0) * lim.cos(), c.y + (r - 11.0) * lim.sin());
-                let p1 = Pos2::new(c.x + (r + 3.0) * lim.cos(), c.y + (r + 3.0) * lim.sin());
-                painter.line_segment([p0, p1], Stroke::new(2.0, theme.warning()));
+            if !is_sensorless {
+                // Soft travel limit ticks
+                for lim in [joint.soft_limit_min_deg.to_radians(), joint.soft_limit_max_deg.to_radians()] {
+                    let p0 = Pos2::new(c.x + (r - 11.0) * lim.cos(), c.y + (r - 11.0) * lim.sin());
+                    let p1 = Pos2::new(c.x + (r + 3.0) * lim.cos(), c.y + (r + 3.0) * lim.sin());
+                    painter.line_segment([p0, p1], Stroke::new(2.0, theme.warning()));
+                }
+
+                // Target marker when in Position mode
+                if self.drive_mode == DriveMode::Position {
+                    let t_pt = Pos2::new(
+                        c.x + (r - 10.0) * self.drive_target_pos.cos(),
+                        c.y + (r - 10.0) * self.drive_target_pos.sin(),
+                    );
+                    painter.circle_stroke(t_pt, 5.5, Stroke::new(2.0, theme.warning()));
+                }
+
+                // Optional external output sensor needle (Dual-Encoder)
+                if let Some(out_a) = output_angle {
+                    let out_tip = Pos2::new(c.x + (r - 6.0) * out_a.cos(), c.y + (r - 6.0) * out_a.sin());
+                    painter.line_segment([c, out_tip], Stroke::new(2.4, theme.success()));
+                    painter.circle_filled(out_tip, 4.0, theme.success());
+                }
             }
 
-            // Target marker when in Position mode
-            if self.drive_mode == DriveMode::Position {
-                let t_pt = Pos2::new(
-                    c.x + (r - 10.0) * self.drive_target_pos.cos(),
-                    c.y + (r - 10.0) * self.drive_target_pos.sin(),
-                );
-                painter.circle_stroke(t_pt, 5.5, Stroke::new(2.0, theme.warning()));
-            }
-
-            // Optional external output sensor needle (Dual-Encoder)
-            if let Some(out_a) = output_angle {
-                let out_tip = Pos2::new(c.x + (r - 6.0) * out_a.cos(), c.y + (r - 6.0) * out_a.sin());
-                painter.line_segment([c, out_tip], Stroke::new(2.4, theme.success()));
-                painter.circle_filled(out_tip, 4.0, theme.success());
-            }
-
-            // Computed joint vector
-            let tip = Pos2::new(c.x + (r - 12.0) * joint_pos.cos(), c.y + (r - 12.0) * joint_pos.sin());
+            // Computed joint / phase vector
+            let needle_angle = if is_sensorless { m_pos } else { joint_pos };
+            let tip = Pos2::new(
+                c.x + (r - 12.0) * needle_angle.cos(),
+                c.y + (r - 12.0) * needle_angle.sin(),
+            );
             painter.line_segment([c, tip], Stroke::new(3.0, accent));
             painter.circle_filled(c, 5.0, text_main);
 
             ui.add_space(10.0);
-            let deg = joint_pos.to_degrees().rem_euclid(360.0);
-            ui.label(
-                RichText::new(format!("{deg:5.1}°"))
-                    .monospace()
-                    .size(22.0)
-                    .strong()
-                    .color(text_main),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{:+.2} rad/s  ·  Motor {:+.1}°",
-                    joint_vel,
-                    m_pos.to_degrees()
-                ))
-                .monospace()
-                .size(11.5)
-                .color(accent),
-            );
-            if let Some(out_a) = output_angle {
-                let mut diff = (out_a - joint_pos).to_degrees();
-                while diff > 180.0 {
-                    diff -= 360.0;
-                }
-                while diff < -180.0 {
-                    diff += 360.0;
-                }
+            if is_sensorless {
+                ui.label(
+                    RichText::new(format!("{:+.1} rad/s", joint_vel))
+                        .monospace()
+                        .size(21.0)
+                        .strong()
+                        .color(text_main),
+                );
                 ui.label(
                     RichText::new(format!(
-                        "Ext Output {:5.1}°  ·  Deflection {:+.2}°",
-                        out_a.to_degrees().rem_euclid(360.0),
-                        diff
+                        "No encoder · Limits {:.1} V · {:.1} A",
+                        joint.voltage_limit_v, joint.current_limit_a
                     ))
                     .monospace()
-                    .size(11.0)
-                    .color(theme.success()),
+                    .size(11.5)
+                    .color(accent),
                 );
+            } else {
+                let deg = joint_pos.to_degrees().rem_euclid(360.0);
+                ui.label(
+                    RichText::new(format!("{deg:5.1}°"))
+                        .monospace()
+                        .size(22.0)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{:+.2} rad/s  ·  Motor {:+.1}°",
+                        joint_vel,
+                        m_pos.to_degrees()
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(accent),
+                );
+                if let Some(out_a) = output_angle {
+                    let mut diff = (out_a - joint_pos).to_degrees();
+                    while diff > 180.0 {
+                        diff -= 360.0;
+                    }
+                    while diff < -180.0 {
+                        diff += 360.0;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Ext Output {:5.1}°  ·  Deflection {:+.2}°",
+                            out_a.to_degrees().rem_euclid(360.0),
+                            diff
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme.success()),
+                    );
+                }
             }
         });
     }
@@ -1113,32 +1169,63 @@ impl StudioState {
     ) {
         let max_slot = self.calibration.motors.len().saturating_sub(1);
         let motor_slot = joint.motor_a.min(max_slot);
-        let ratio = joint.gear_ratio.max(0.05);
+        let is_sensorless = JointSetupState::joint_is_sensorless(joint, &self.calibration);
+        let ratio = if is_sensorless { 1.0 } else { joint.gear_ratio.max(0.05) };
         let pane_w = ui.available_width().max(260.0);
+
+        if is_sensorless && self.drive_mode == DriveMode::Position {
+            self.drive_mode = DriveMode::OpenLoop;
+        }
 
         let mode_w = ((pane_w - 16.0) / 3.0).clamp(88.0, 165.0);
         ui.horizontal(|ui| {
-            for (mode, label) in [
-                (DriveMode::Velocity, "Velocity"),
-                (DriveMode::Position, "Position"),
-                (DriveMode::OpenLoop, "Open-Loop"),
+            let vel_label = if is_sensorless { "Sensorless Vel" } else { "Velocity" };
+            for (mode, label, allowed) in [
+                (DriveMode::Velocity, vel_label, true),
+                (DriveMode::Position, "Position", !is_sensorless),
+                (DriveMode::OpenLoop, "Open-Loop", true),
             ] {
                 let active = self.drive_mode == mode;
                 let btn = egui::Button::new(
                     RichText::new(label)
-                        .size(13.0)
+                        .size(12.5)
                         .strong()
-                        .color(if active { theme.primary_content() } else { text_main }),
+                        .color(if active {
+                            theme.primary_content()
+                        } else if allowed {
+                            text_main
+                        } else {
+                            text_muted
+                        }),
                 )
                 .fill(if active { theme.primary() } else { theme.base_100() })
                 .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
                 .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([mode_w, 34.0], btn).clicked() && !active {
+                let resp = ui.add_enabled_ui(allowed, |ui| ui.add_sized([mode_w, 34.0], btn)).inner;
+                if !allowed {
+                    resp.clone().on_disabled_hover_text(
+                        "Closed-loop Position requires a rotor encoder (Board Setup) or an attached External Joint Sensor",
+                    );
+                }
+                if resp.clicked() && !active {
                     self.stop_drive_open_loop(worker);
                     self.drive_mode = mode;
                 }
             }
         });
+
+        if is_sensorless {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Sensorless / Open-Loop active · Ramp {:.0} rad/s² · Vel Limit {:.0} rad/s · {:.1} V / {:.1} A",
+                    joint.accel_ramp_rad_s2, joint.velocity_limit_rad_s, joint.voltage_limit_v, joint.current_limit_a
+                ))
+                .monospace()
+                .size(11.0)
+                .color(accent),
+            );
+        }
 
         ui.add_space(12.0);
         ui.separator();
@@ -1146,11 +1233,17 @@ impl StudioState {
 
         match self.drive_mode {
             DriveMode::Velocity => {
-                ui.label(RichText::new("Target Joint Velocity").size(13.5).strong().color(text_main));
+                let vel_title = if is_sensorless {
+                    "Target Sensorless Velocity"
+                } else {
+                    "Target Joint Velocity"
+                };
+                ui.label(RichText::new(vel_title).size(13.5).strong().color(text_main));
                 ui.add_space(6.0);
                 ui.spacing_mut().slider_width = (pane_w - 110.0).max(150.0);
+                let vel_lim = joint.velocity_limit_rad_s.clamp(10.0, 200.0);
                 if ui
-                    .add(egui::Slider::new(&mut self.drive_target_vel, -60.0..=60.0).suffix(" rad/s"))
+                    .add(egui::Slider::new(&mut self.drive_target_vel, -vel_lim..=vel_lim).suffix(" rad/s"))
                     .changed()
                 {
                     if !self.is_armed && self.drive_target_vel.abs() > 0.01 {

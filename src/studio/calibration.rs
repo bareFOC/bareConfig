@@ -1,10 +1,15 @@
-//! Stage 3: Board Setup — Dynamic Hardware Drivers, Live Sensor Monitor & Per-Motor Diagnostics.
+//! Stage 3: Board Setup — Motors & Hardware (with Motor-Bound Rotor Sensors & FOC Diagnostics)
+//! plus a dedicated stacked External & Joint Sensors section directly below.
 //!
 //! 100% dynamically hydrated from any `BarefocBoardConfig` (1, 2, 3, or 4+ motors & sensors):
-//! - Adaptive top motor rail (clean single-motor strip for 1-motor boards; N dynamic channel tabs for multi-motor boards)
-//! - Left pane (52%): Per-motor Driver Enable/Disable toggle, specs, deadman Open-Loop test spin & Auto-Alignment
-//! - Right pane (48%): Switchable `Sensors & Telemetry` (adaptive 1/2/2-col live dial bench, CFG Locked vs runtime IC selector,
-//!   bus scan, `+ Add External Sensor`) and `Motor Diagnostics` (live FOC Vector Scope, SVPWM hexagon & phase metrics)
+//! - Section 1: `Motors & Hardware`
+//!   - Dynamic 1..N motor rail
+//!   - Left pane: Per-motor Driver Enable/Disable toggle, specs, Open-Loop Test Spin & Auto-Alignment
+//!   - Right pane: Switchable `M{slot} Rotor Sensor` (exclusively this motor's commutation sensor,
+//!     configured ONLY here in Board Setup) and `M{slot} FOC Diagnostics` (Vector Scope + SVPWM)
+//! - Section 2 (stacked directly below): `External & Joint Sensors`
+//!   - All non-motor sensors (joint output encoders, auxiliary bus sensors, user-added external sensors)
+//!   - Live dials, `MOVING` highlight, `Scan Buses`, `+ Add External Sensor`, CFG Locked vs runtime IC/addr
 //! - Pinned bottom bar: Save to Board & Profile (flash NVM + runtime INI) & Continue to Joints & Drive
 
 use std::f32::consts::{PI, TAU};
@@ -27,8 +32,17 @@ pub enum CalibrationAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoardSetupRightTab {
     #[default]
-    SensorsTelemetry,
+    RotorSensor,
     MotorDiagnostics,
+}
+
+/// Strict architectural separation between motor-bound rotor commutation sensors
+/// (owned under their respective motor in `Motors & Hardware`) and external / joint sensors
+/// (owned in the stacked `External & Joint Sensors` section below).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorRole {
+    MotorBound { motor_slot: usize },
+    ExternalJoint,
 }
 
 /// Canonical runtime-selectable firmware sensor ICs.
@@ -46,8 +60,35 @@ pub const RUNTIME_SENSOR_CHOICES: &[(SensorType, &str, &str)] = &[
     (SensorType::SensorlessBemf, "Sensorless BEMF", "ADC"),
     (SensorType::SensorlessOrtega, "Sensorless Ortega", "FOC"),
     (SensorType::SensorlessHfi, "Sensorless HFI", "FOC"),
+    (SensorType::None, "None / Open-Loop", "—"),
+];
+
+/// External / joint output sensor choices (physical encoders only).
+pub const EXTERNAL_SENSOR_CHOICES: &[(SensorType, &str, &str)] = &[
+    (SensorType::As5600, "AS5600", "I2C"),
+    (SensorType::Mt6701, "MT6701", "SPI/SSI"),
+    (SensorType::Tmag5273, "TMAG5273", "I2C"),
+    (SensorType::As5048b, "AS5048B", "I2C"),
+    (SensorType::As5047p, "AS5047P", "SPI"),
+    (SensorType::As5048a, "AS5048A", "SPI"),
+    (SensorType::Ma730, "MA730", "SPI"),
+    (SensorType::GenericSsi, "Generic SSI", "SSI"),
+    (SensorType::Qei, "QEI Quadrature", "ABZ"),
+    (SensorType::Hall, "Hall Sensors", "UVW"),
     (SensorType::None, "None / Disabled", "—"),
 ];
+
+/// Returns `true` if the sensor type provides physical shaft/joint angle feedback
+/// (as opposed to `None` or sensorless observers).
+pub fn is_physical_encoder_type(sensor_type_id: u8) -> bool {
+    match SensorType::try_from(sensor_type_id).unwrap_or(SensorType::None) {
+        SensorType::None
+        | SensorType::SensorlessBemf
+        | SensorType::SensorlessOrtega
+        | SensorType::SensorlessHfi => false,
+        _ => true,
+    }
+}
 
 pub fn sensor_type_from_cfg_str(raw: &str) -> SensorType {
     let norm = raw.trim().to_ascii_lowercase();
@@ -91,6 +132,29 @@ pub fn sensor_display_name(ty: SensorType) -> &'static str {
         .find(|(t, _, _)| *t == ty)
         .map(|(_, name, _)| *name)
         .unwrap_or("Unknown")
+}
+
+/// Infers a motor slot binding from a `.cfg` sensor key name if `sc.motor` is omitted.
+fn infer_motor_slot_from_sensor_key(key: &str, motor_count: usize) -> Option<usize> {
+    if motor_count == 0 {
+        return None;
+    }
+    let low = key.trim().to_ascii_lowercase();
+    if low == "motor" || low == "rotor" || low == "m0" || low == "motor0" || low == "motor_0" {
+        return Some(0);
+    }
+    for prefix in ["motor_", "motor", "rotor_", "rotor", "m"] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    if idx < motor_count {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +222,7 @@ pub struct LiveSensorChannel {
     pub label: String,
     pub short_chip: String,
     pub bus_tag: String,
+    pub role: SensorRole,
     pub sensor_type_id: u8,
     pub bus_addr_or_cs: u8,
     pub cfg_locked: bool,
@@ -172,11 +237,43 @@ pub struct LiveSensorChannel {
 
 impl LiveSensorChannel {
     pub fn default_for(slot: usize) -> Self {
-        let (name, ty, bus, addr, mag, locked) = match slot {
-            0 => ("motor", SensorType::Mt6701, "SPI CS0", 0x00u8, 44.2f32, true),
-            1 => ("ext0", SensorType::As5600, "I2C 0x36", 0x36u8, 41.8f32, false),
-            2 => ("ext1", SensorType::Tmag5273, "I2C 0x35", 0x35u8, 39.5f32, false),
-            _ => ("ext_out", SensorType::Mt6701, "SPI CS1", slot as u8, 43.0f32, false),
+        let (name, ty, bus, addr, mag, locked, role) = match slot {
+            0 => (
+                "motor",
+                SensorType::Mt6701,
+                "SPI CS0",
+                0x00u8,
+                44.2f32,
+                true,
+                SensorRole::MotorBound { motor_slot: 0 },
+            ),
+            1 => (
+                "ext0",
+                SensorType::As5600,
+                "I2C 0x36",
+                0x36u8,
+                41.8f32,
+                false,
+                SensorRole::ExternalJoint,
+            ),
+            2 => (
+                "ext1",
+                SensorType::Tmag5273,
+                "I2C 0x35",
+                0x35u8,
+                39.5f32,
+                false,
+                SensorRole::ExternalJoint,
+            ),
+            _ => (
+                "ext_out",
+                SensorType::Mt6701,
+                "SPI CS1",
+                slot as u8,
+                43.0f32,
+                false,
+                SensorRole::ExternalJoint,
+            ),
         };
         let chip = sensor_display_name(ty);
         Self {
@@ -185,6 +282,7 @@ impl LiveSensorChannel {
             label: format!("{chip} ({bus})"),
             short_chip: chip.to_string(),
             bus_tag: bus.to_string(),
+            role,
             sensor_type_id: ty as u8,
             bus_addr_or_cs: addr,
             cfg_locked: locked,
@@ -198,6 +296,32 @@ impl LiveSensorChannel {
         }
     }
 
+    /// Creates an editable, non-locked rotor sensor port for a motor slot that did not declare
+    /// a fixed motor sensor in `.cfg`. Defaults to `None / Open-Loop` so sensorless workflows
+    /// work out of the box and users can select an IC (AS5600, MT6701, etc.) at runtime.
+    pub fn new_motor_slot(slot: usize, motor_slot: usize) -> Self {
+        let ty = SensorType::None;
+        let chip = sensor_display_name(ty);
+        Self {
+            slot,
+            name: format!("m{motor_slot}_sensor"),
+            label: format!("{chip} (Unconfigured)"),
+            short_chip: chip.to_string(),
+            bus_tag: "Runtime".to_string(),
+            role: SensorRole::MotorBound { motor_slot },
+            sensor_type_id: ty as u8,
+            bus_addr_or_cs: 0x36,
+            cfg_locked: false,
+            user_added: false,
+            angle_rad: 0.0,
+            prev_angle_rad: 0.0,
+            activity_delta_rad: 0.0,
+            mag_field_mt: 0.0,
+            crc_errors: 0,
+            present: false,
+        }
+    }
+
     pub fn new_external(slot: usize) -> Self {
         let ty = SensorType::As5600;
         let addr = 0x36u8;
@@ -208,6 +332,7 @@ impl LiveSensorChannel {
             label: format!("{chip} (0x{addr:02X})"),
             short_chip: chip.to_string(),
             bus_tag: format!("Ext 0x{addr:02X}"),
+            role: SensorRole::ExternalJoint,
             sensor_type_id: ty as u8,
             bus_addr_or_cs: addr,
             cfg_locked: false,
@@ -224,14 +349,27 @@ impl LiveSensorChannel {
     pub fn refresh_labels(&mut self) {
         let ty = SensorType::try_from(self.sensor_type_id).unwrap_or(SensorType::None);
         self.short_chip = sensor_display_name(ty).to_string();
+        let phys = is_physical_encoder_type(self.sensor_type_id);
+        self.present = phys;
         if !self.cfg_locked {
-            self.bus_tag = format!("0x{:02X}", self.bus_addr_or_cs);
+            if !phys {
+                self.bus_tag = match ty {
+                    SensorType::None => "Open-Loop".to_string(),
+                    _ => "Sensorless".to_string(),
+                };
+            } else {
+                self.bus_tag = format!("0x{:02X}", self.bus_addr_or_cs);
+            }
         }
         self.label = format!("{} ({})", self.short_chip, self.bus_tag);
     }
 
     pub fn is_moving(&self) -> bool {
-        self.activity_delta_rad > 0.035
+        self.present && self.activity_delta_rad > 0.035
+    }
+
+    pub fn has_physical_encoder(&self) -> bool {
+        is_physical_encoder_type(self.sensor_type_id)
     }
 }
 
@@ -291,7 +429,7 @@ impl Default for CalibrationState {
     fn default() -> Self {
         let mut s = Self {
             selected_motor_slot: 0,
-            right_tab: BoardSetupRightTab::SensorsTelemetry,
+            right_tab: BoardSetupRightTab::RotorSensor,
             motors: vec![MotorSlotConfig::default_for(0)],
             sensors: vec![LiveSensorChannel::default_for(0)],
             show_advanced_driver: false,
@@ -305,7 +443,7 @@ impl Default for CalibrationState {
             assign_motor_slot: 0,
             assign_board_name: "miniata".to_string(),
             assign_profile_name: "default".to_string(),
-            scan_status: "Live sensor telemetry streaming · hold CCW/CW to verify encoder response".to_string(),
+            scan_status: "Live telemetry streaming · hold CCW/CW to verify rotor & external sensors".to_string(),
             last_bus_voltage: 12.0,
             last_bus_current: 0.0,
             last_temp_mosfet: 34.0,
@@ -336,7 +474,12 @@ impl Default for CalibrationState {
 }
 
 impl CalibrationState {
-    /// Dynamically hydrates motor drivers & sensor ports from any `BarefocBoardConfig`.
+    /// Dynamically hydrates motor drivers & classifies sensor ports from any `BarefocBoardConfig`:
+    /// - Sensors defined for a specific motor (`sc.motor == Some(slot)` or canonical motor key)
+    ///   become `SensorRole::MotorBound { motor_slot }` under that motor in `Motors & Hardware`.
+    /// - All other sensors (joint output encoders, auxiliary external ports) become
+    ///   `SensorRole::ExternalJoint` in the stacked `External & Joint Sensors` section below.
+    /// - Any motor slot without a `.cfg` motor sensor gets an editable `None / Open-Loop` rotor slot.
     pub fn sync_from_board_config(&mut self, cfg: &BarefocBoardConfig) {
         self.assign_board_name = cfg.board.name.clone();
         self.selected_motor_slot = 0;
@@ -344,19 +487,56 @@ impl CalibrationState {
         self.active_open_loop_motor = None;
         self.active_open_loop_dir = 0;
 
-        // 1. Hydrate Sensors (compile-time `.cfg` ports first)
+        // 1. Hydrate Motor Drivers dynamically from `motor_driver_slots()` FIRST
+        let mut motors: Vec<MotorSlotConfig> = Vec::new();
+        let driver_slots = cfg.motor_driver_slots();
+        let default_pp = cfg.defaults.pole_pairs.max(1);
+        for (drv_name, md) in driver_slots {
+            let ch_count = md.channel_count().max(1);
+            for ch in 0..ch_count {
+                let slot = motors.len();
+                let display_name = if ch_count == 1 {
+                    drv_name.to_string()
+                } else {
+                    format!("{drv_name}_ch{ch}")
+                };
+                let mut m = MotorSlotConfig::default_for(slot);
+                m.name = display_name;
+                m.driver_ic = md.driver_type.clone();
+                m.enabled = true;
+                m.cfg_defined = true;
+                m.pole_pairs = default_pp as u16;
+                m.pwm_frequency_hz = if md.pwm_frequency_hz > 0 {
+                    md.pwm_frequency_hz
+                } else {
+                    24_000
+                };
+                m.assigned_sensor_slot = None;
+                motors.push(m);
+            }
+        }
+        if motors.is_empty() {
+            let mut m = MotorSlotConfig::default_for(0);
+            m.assigned_sensor_slot = None;
+            motors.push(m);
+        }
+
+        // 2. Hydrate `.cfg` Sensors and classify into `MotorBound` vs `ExternalJoint`
         let mut sensors: Vec<LiveSensorChannel> = Vec::new();
         let mut ordered_keys: Vec<&String> = cfg.sensor.keys().collect();
         ordered_keys.sort_by_key(|k| {
             let low = k.to_ascii_lowercase();
-            if low == "motor" || low == "m0" {
-                (0u8, low)
-            } else if low.starts_with("motor") || low.starts_with('m') {
-                (1u8, low)
+            let explicit_motor = cfg.sensor.get(*k).and_then(|sc| sc.motor);
+            if let Some(m) = explicit_motor {
+                (0u8, m as usize, low)
+            } else if let Some(m) = infer_motor_slot_from_sensor_key(&low, motors.len()) {
+                (1u8, m, low)
             } else {
-                (2u8, low)
+                (2u8, 999, low)
             }
         });
+
+        let mut motor_bound_taken = vec![false; motors.len()];
 
         for key in ordered_keys {
             if let Some(sc) = cfg.sensor.get(key) {
@@ -377,13 +557,36 @@ impl CalibrationState {
                     (None, None, Some(cs)) => format!("CS {}", cs.as_pin_name()),
                     _ => "Onboard".to_string(),
                 };
+
+                // Determine MotorBound vs ExternalJoint role
+                let role = if let Some(m) = sc.motor {
+                    let m_idx = m as usize;
+                    if m_idx < motors.len() && !motor_bound_taken[m_idx] {
+                        motor_bound_taken[m_idx] = true;
+                        SensorRole::MotorBound { motor_slot: m_idx }
+                    } else {
+                        SensorRole::ExternalJoint
+                    }
+                } else if let Some(m_idx) = infer_motor_slot_from_sensor_key(key, motors.len()) {
+                    if !motor_bound_taken[m_idx] {
+                        motor_bound_taken[m_idx] = true;
+                        SensorRole::MotorBound { motor_slot: m_idx }
+                    } else {
+                        SensorRole::ExternalJoint
+                    }
+                } else {
+                    SensorRole::ExternalJoint
+                };
+
                 let chip = sensor_display_name(ty).to_string();
+                let phys = is_physical_encoder_type(ty as u8);
                 sensors.push(LiveSensorChannel {
                     slot,
                     name: key.clone(),
                     label: format!("{chip} ({bus_tag})"),
                     short_chip: chip,
                     bus_tag,
+                    role,
                     sensor_type_id: ty as u8,
                     bus_addr_or_cs: addr,
                     cfg_locked,
@@ -391,76 +594,93 @@ impl CalibrationState {
                     angle_rad: 0.0,
                     prev_angle_rad: 0.0,
                     activity_delta_rad: 0.0,
-                    mag_field_mt: 43.0 - (slot as f32 * 1.2).rem_euclid(6.0),
+                    mag_field_mt: if phys {
+                        43.0 - (slot as f32 * 1.2).rem_euclid(6.0)
+                    } else {
+                        0.0
+                    },
                     crc_errors: 0,
-                    present: true,
+                    present: phys,
                 });
+
+                if let SensorRole::MotorBound { motor_slot } = role {
+                    motors[motor_slot].assigned_sensor_slot = Some(slot);
+                }
             }
-        }
-        if sensors.is_empty() {
-            sensors.push(LiveSensorChannel::default_for(0));
         }
 
-        // 2. Hydrate Motor Drivers dynamically from `motor_driver_slots()`
-        let mut motors: Vec<MotorSlotConfig> = Vec::new();
-        let driver_slots = cfg.motor_driver_slots();
-        let default_pp = cfg.defaults.pole_pairs.max(1);
-        for (drv_name, md) in driver_slots {
-            let ch_count = md.channel_count().max(1);
-            for ch in 0..ch_count {
-                let slot = motors.len();
-                let display_name = if ch_count == 1 {
-                    drv_name.to_string()
-                } else {
-                    format!("{drv_name}_ch{ch}")
-                };
-                let default_sensor = if slot < sensors.len() {
-                    Some(slot)
-                } else {
-                    Some(0)
-                };
-                let mut m = MotorSlotConfig::default_for(slot);
-                m.name = display_name;
-                m.driver_ic = md.driver_type.clone();
-                m.enabled = true;
-                m.cfg_defined = true;
-                m.pole_pairs = default_pp as u16;
-                m.pwm_frequency_hz = if md.pwm_frequency_hz > 0 {
-                    md.pwm_frequency_hz
-                } else {
-                    24_000
-                };
-                m.assigned_sensor_slot = default_sensor;
-                motors.push(m);
+        // 3. Ensure every motor slot has an editable MotorBound rotor sensor entry
+        // (defaults to None / Open-Loop when not defined in `.cfg`).
+        for m_idx in 0..motors.len() {
+            if motors[m_idx].assigned_sensor_slot.is_none() {
+                let s_slot = sensors.len();
+                sensors.push(LiveSensorChannel::new_motor_slot(s_slot, m_idx));
+                motors[m_idx].assigned_sensor_slot = Some(s_slot);
             }
-        }
-        if motors.is_empty() {
-            motors.push(MotorSlotConfig::default_for(0));
         }
 
         self.sensors = sensors;
         self.motors = motors;
         self.refresh_motor_sensor_labels();
+        let ext_count = self.external_sensor_indices().len();
         self.scan_status = format!(
-            "{} motor driver(s) · {} sensor port(s) loaded from {}",
+            "{} motor(s) · {} external/joint sensor(s) loaded from {}",
             self.motors.len(),
-            self.sensors.len(),
+            ext_count,
             cfg.board.name
         );
         self.dirty = false;
     }
 
+    pub fn motor_sensor_index(&self, motor_slot: usize) -> Option<usize> {
+        if let Some(idx) = self.motors.get(motor_slot).and_then(|m| m.assigned_sensor_slot) {
+            if idx < self.sensors.len() {
+                return Some(idx);
+            }
+        }
+        self.sensors
+            .iter()
+            .position(|s| s.role == SensorRole::MotorBound { motor_slot })
+    }
+
+    pub fn motor_sensor(&self, motor_slot: usize) -> Option<&LiveSensorChannel> {
+        self.motor_sensor_index(motor_slot)
+            .and_then(|idx| self.sensors.get(idx))
+    }
+
+    pub fn motor_has_physical_encoder(&self, motor_slot: usize) -> bool {
+        self.motor_sensor(motor_slot)
+            .map(|s| s.has_physical_encoder())
+            .unwrap_or(false)
+    }
+
+    /// Returns indices of all sensors belonging to the stacked `External & Joint Sensors` section.
+    pub fn external_sensor_indices(&self) -> Vec<usize> {
+        self.sensors
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.role == SensorRole::ExternalJoint)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     pub fn refresh_motor_sensor_labels(&mut self) {
-        for m in &mut self.motors {
-            if let Some(s_idx) = m.assigned_sensor_slot {
-                if let Some(s) = self.sensors.get(s_idx) {
-                    m.assigned_sensor_label = format!("S{s_idx} · {}", s.label);
+        for (m_slot, m) in self.motors.iter_mut().enumerate() {
+            let bound_idx = m.assigned_sensor_slot.filter(|&i| i < self.sensors.len()).or_else(|| {
+                self.sensors
+                    .iter()
+                    .position(|s| s.role == SensorRole::MotorBound { motor_slot: m_slot })
+            });
+            m.assigned_sensor_slot = bound_idx;
+            if let Some(s_idx) = bound_idx {
+                let s = &self.sensors[s_idx];
+                m.assigned_sensor_label = if s.has_physical_encoder() {
+                    format!("S{s_idx} · {}", s.label)
                 } else {
-                    m.assigned_sensor_slot = None;
-                    m.assigned_sensor_label = "Unassigned".to_string();
-                }
+                    s.short_chip.clone()
+                };
             } else {
-                m.assigned_sensor_label = "Unassigned".to_string();
+                m.assigned_sensor_label = "None / Open-Loop".to_string();
             }
         }
     }
@@ -481,7 +701,7 @@ impl CalibrationState {
         let addr = ch.bus_addr_or_cs;
         self.sensors.push(ch);
         self.dirty = true;
-        self.scan_status = format!("Added external sensor port S{slot}. Pick IC type & bus address.");
+        self.scan_status = format!("Added external sensor S{slot}. Select IC type & bus address below.");
         worker.send(WorkerCommand::ConfigureSimBoard {
             motor_count: self.motors.len(),
             sensor_count: self.sensors.len(),
@@ -496,7 +716,10 @@ impl CalibrationState {
     }
 
     pub fn remove_external_sensor(&mut self, idx: usize, worker: &WorkerHandles) {
-        if idx >= self.sensors.len() || self.sensors.len() <= 1 || self.sensors[idx].cfg_locked {
+        let Some(target) = self.sensors.get(idx) else {
+            return;
+        };
+        if target.role != SensorRole::ExternalJoint || target.cfg_locked {
             return;
         }
         self.sensors.remove(idx);
@@ -533,36 +756,7 @@ impl CalibrationState {
             self.sensor_mag_ok = data.mag_field_magnitude >= 15.0;
         }
 
-        // Update dynamic sensor channels
-        for (i, s) in self.sensors.iter_mut().enumerate() {
-            let new_angle = data
-                .dyn_sensor_angles
-                .get(i)
-                .copied()
-                .or_else(|| data.sensor_angles.get(i).copied())
-                .unwrap_or(s.angle_rad);
-            let mut diff = (new_angle - s.prev_angle_rad).abs();
-            if diff > PI {
-                diff = (TAU - diff).abs();
-            }
-            s.prev_angle_rad = new_angle;
-            s.angle_rad = new_angle;
-            s.activity_delta_rad = (s.activity_delta_rad * 0.92 + diff).min(TAU);
-            if let Some(&mag) = data
-                .dyn_sensor_mag_fields
-                .get(i)
-                .or_else(|| data.sensor_mag_fields.get(i))
-            {
-                if mag > 0.0 {
-                    s.mag_field_mt = mag;
-                }
-            }
-            if let Some(&crc) = data.dyn_sensor_crc_errors.get(i) {
-                s.crc_errors = crc;
-            }
-        }
-
-        // Update dynamic motor telemetry snapshots
+        // Update dynamic motor telemetry snapshots first
         for (i, m) in self.motors.iter_mut().enumerate() {
             m.live_pos_rad = data
                 .dyn_motor_positions
@@ -579,12 +773,61 @@ impl CalibrationState {
             m.live_iq = data.dyn_motor_iq.get(i).copied().unwrap_or(data.foc_iq);
             m.live_id = data.dyn_motor_id.get(i).copied().unwrap_or(data.foc_id);
         }
+
+        // Update dynamic sensor channels (MotorBound mirrors its bound motor's live rotor angle)
+        for (i, s) in self.sensors.iter_mut().enumerate() {
+            let new_angle = match s.role {
+                SensorRole::MotorBound { motor_slot } => {
+                    if !s.has_physical_encoder() {
+                        s.angle_rad
+                    } else {
+                        data.dyn_motor_positions
+                            .get(motor_slot)
+                            .copied()
+                            .or_else(|| data.dyn_sensor_angles.get(i).copied())
+                            .or_else(|| data.sensor_angles.get(motor_slot).copied())
+                            .unwrap_or(s.angle_rad)
+                    }
+                }
+                SensorRole::ExternalJoint => data
+                    .dyn_sensor_angles
+                    .get(i)
+                    .copied()
+                    .or_else(|| data.sensor_angles.get(i).copied())
+                    .unwrap_or(s.angle_rad),
+            };
+            let mut diff = (new_angle - s.prev_angle_rad).abs();
+            if diff > PI {
+                diff = (TAU - diff).abs();
+            }
+            s.prev_angle_rad = new_angle;
+            s.angle_rad = new_angle;
+            s.activity_delta_rad = if s.has_physical_encoder() {
+                (s.activity_delta_rad * 0.92 + diff).min(TAU)
+            } else {
+                0.0
+            };
+            if s.has_physical_encoder() {
+                if let Some(&mag) = data
+                    .dyn_sensor_mag_fields
+                    .get(i)
+                    .or_else(|| data.sensor_mag_fields.get(i))
+                {
+                    if mag > 0.0 {
+                        s.mag_field_mt = mag;
+                    }
+                }
+                if let Some(&crc) = data.dyn_sensor_crc_errors.get(i) {
+                    s.crc_errors = crc;
+                }
+            }
+        }
     }
 
     pub fn apply_discovered_sensors(&mut self, discovered: Vec<DiscoveredSensorInfo>) {
         self.scan_in_progress = false;
         self.scan_status = format!(
-            "Found {} sensor(s) on bus · nudge a motor to confirm mapping",
+            "Found {} sensor(s) on I2C/SPI bus · hold CCW/CW to verify encoder response",
             discovered.len()
         );
         for (idx, info) in discovered.iter().enumerate() {
@@ -593,10 +836,10 @@ impl CalibrationState {
                     s.sensor_type_id = info.sensor_type_id;
                     s.bus_addr_or_cs = info.bus_addr_or_cs;
                     s.refresh_labels();
-                    s.present = true;
                 }
             } else {
-                let mut ch = LiveSensorChannel::new_external(idx);
+                let new_slot = self.sensors.len();
+                let mut ch = LiveSensorChannel::new_external(new_slot);
                 ch.sensor_type_id = info.sensor_type_id;
                 ch.bus_addr_or_cs = info.bus_addr_or_cs;
                 ch.refresh_labels();
@@ -675,6 +918,18 @@ impl CalibrationState {
                 voltage_align: m.voltage_align,
                 pwm_frequency_hz: m.pwm_frequency_hz,
             });
+            if let Some(s) = self.motor_sensor(slot) {
+                worker.send(WorkerCommand::AssignSensorToMotor {
+                    node_id: 1,
+                    motor_slot: slot,
+                    sensor_type: s.sensor_type_id,
+                    bus_addr_or_cs: s.bus_addr_or_cs,
+                    board_name: self.assign_board_name.clone(),
+                    profile_name: self.assign_profile_name.clone(),
+                    ini_path: None,
+                    save_to_flash: false,
+                });
+            }
         }
         for (slot, s) in self.sensors.iter().enumerate() {
             if !s.cfg_locked {
@@ -696,9 +951,9 @@ impl CalibrationState {
         self.nvm_committed = true;
         self.dirty = false;
         self.save_status = format!(
-            "Saved {} motor(s) & {} sensor(s) to flash NVM & {}.{}.ini",
+            "Saved {} motor(s) & {} external sensor(s) to flash NVM & {}.{}.ini",
             self.motors.len(),
-            self.sensors.len(),
+            self.external_sensor_indices().len(),
             self.assign_board_name,
             self.assign_profile_name
         );
@@ -706,7 +961,9 @@ impl CalibrationState {
     }
 }
 
-/// Renders Stage 3: Board Setup with dynamic motor rail, hardware setup, live sensors & integrated motor diagnostics.
+/// Renders Stage 3: Board Setup with two clean stacked structural sections:
+/// 1. `Motors & Hardware` (each motor owns its own rotor sensor + live FOC diagnostics)
+/// 2. `External & Joint Sensors` (stacked directly below for all non-motor / joint output sensors)
 pub fn render_calibration(
     state: &mut CalibrationState,
     vector_scope: &mut VectorScopeState,
@@ -735,131 +992,184 @@ pub fn render_calibration(
 
     let total_rect = ui.available_rect_before_wrap();
     let footer_h = 52.0;
-    let rail_h = 46.0;
     let gap = 12.0;
 
-    let rail_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), rail_h));
     let footer_rect = Rect::from_min_size(
-        Pos2::new(total_rect.left(), (total_rect.bottom() - footer_h).max(rail_rect.bottom() + 120.0)),
+        Pos2::new(total_rect.left(), (total_rect.bottom() - footer_h).max(total_rect.top() + 200.0)),
         Vec2::new(total_rect.width(), footer_h),
     );
-    let body_top = rail_rect.bottom() + gap;
-    let body_h = (footer_rect.top() - gap - body_top).max(200.0);
-    let body_rect = Rect::from_min_size(Pos2::new(total_rect.left(), body_top), Vec2::new(total_rect.width(), body_h));
+    let body_h = (footer_rect.top() - gap - total_rect.top()).max(200.0);
+    let body_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), body_h));
 
     ui.allocate_rect(total_rect, egui::Sense::hover());
 
     // -------------------------------------------------------------------------
-    // 1. DYNAMIC TOP MOTOR RAIL (Adapts to 1..N motors)
+    // SCROLLABLE TWO-SECTION WORKSPACE
     // -------------------------------------------------------------------------
-    ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
-        render_motor_channel_rail(state, ui, worker, theme, surface, border, text_main, text_muted, success, warning);
+    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("board_setup_stacked_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // =============================================================
+                // SECTION 1: MOTORS & HARDWARE (Motor Driver + Bound Rotor Sensor + Diagnostics)
+                // =============================================================
+                Frame::new()
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 4.0).max(260.0));
+
+                        // Section header
+                        ui.horizontal(|ui| {
+                            icons::render_icon(ui, "cpu", 16.0, theme.primary());
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Motors & Hardware")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(text_main),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (cal_count, enabled_count) = state.aligned_enabled_counts();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{enabled_count}/{} enabled · {cal_count} aligned",
+                                        state.motors.len()
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if cal_count > 0 && cal_count == enabled_count {
+                                        success
+                                    } else {
+                                        text_muted
+                                    }),
+                                );
+                            });
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Dynamic 1..N Motor Rail
+                        render_motor_channel_rail(
+                            state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
+                        );
+
+                        ui.add_space(14.0);
+
+                        // 2-Pane Split inside Motors & Hardware:
+                        // Left (52%): Driver Enable, Specs, Open-Loop Spin & Auto-Alignment
+                        // Right (48%): Selected Motor's Rotor Sensor | Selected Motor's FOC Diagnostics
+                        let avail_w = ui.available_width().max(260.0);
+                        let two_pane = avail_w >= 740.0;
+
+                        if two_pane {
+                            let col_gap = 14.0;
+                            let left_w = ((avail_w - col_gap) * 0.52).floor();
+                            let right_w = (avail_w - col_gap - left_w).max(260.0);
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui(Vec2::new(left_w, 0.0), |ui| {
+                                    Frame::new()
+                                        .fill(theme.base_100())
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(14))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((left_w - 28.0).max(160.0));
+                                            render_motor_bringup_pane(
+                                                state, ui, worker, theme, border, text_main, text_muted, accent,
+                                                success, warning,
+                                            );
+                                        });
+                                });
+                                ui.add_space(col_gap - 4.0);
+                                ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
+                                    Frame::new()
+                                        .fill(theme.base_100())
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(14))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((right_w - 28.0).max(160.0));
+                                            render_motor_right_header(
+                                                state, ui, theme, border, text_main, text_muted, accent,
+                                            );
+                                            ui.add_space(10.0);
+                                            match state.right_tab {
+                                                BoardSetupRightTab::RotorSensor => {
+                                                    render_motor_rotor_sensor_pane(
+                                                        state, ui, worker, theme, surface, border, text_main,
+                                                        text_muted, accent, success, warning,
+                                                    );
+                                                }
+                                                BoardSetupRightTab::MotorDiagnostics => {
+                                                    render_motor_diagnostics_pane(
+                                                        state, vector_scope, ui, theme, surface, border, text_main,
+                                                        text_muted, accent, success, warning,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                        } else {
+                            Frame::new()
+                                .fill(theme.base_100())
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    render_motor_bringup_pane(
+                                        state, ui, worker, theme, border, text_main, text_muted, accent, success,
+                                        warning,
+                                    );
+                                });
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(theme.base_100())
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    render_motor_right_header(
+                                        state, ui, theme, border, text_main, text_muted, accent,
+                                    );
+                                    ui.add_space(10.0);
+                                    match state.right_tab {
+                                        BoardSetupRightTab::RotorSensor => {
+                                            render_motor_rotor_sensor_pane(
+                                                state, ui, worker, theme, surface, border, text_main, text_muted,
+                                                accent, success, warning,
+                                            );
+                                        }
+                                        BoardSetupRightTab::MotorDiagnostics => {
+                                            render_motor_diagnostics_pane(
+                                                state, vector_scope, ui, theme, surface, border, text_main,
+                                                text_muted, accent, success, warning,
+                                            );
+                                        }
+                                    }
+                                });
+                        }
+                    });
+
+                ui.add_space(14.0);
+
+                // =============================================================
+                // SECTION 2: EXTERNAL & JOINT SENSORS (Stacked Below Motors)
+                // =============================================================
+                render_external_sensors_section(
+                    state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
+                );
+
+                ui.add_space(8.0);
+            });
     });
 
     // -------------------------------------------------------------------------
-    // 2. MAIN 2-PANE CONSOLE (Left 52% Motor Driver & Test | Right 48% Sensors or Diagnostics)
-    // -------------------------------------------------------------------------
-    let two_pane = body_rect.width() >= 760.0;
-    if two_pane {
-        let col_gap = 14.0;
-        let left_w = ((body_rect.width() - col_gap) * 0.52).floor();
-        let right_w = (body_rect.width() - col_gap - left_w).max(280.0);
-        let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(left_w, body_rect.height()));
-        let right_rect = Rect::from_min_size(
-            Pos2::new(left_rect.right() + col_gap, body_rect.top()),
-            Vec2::new(right_w, body_rect.height()),
-        );
-
-        ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
-            Frame::new()
-                .fill(surface)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((left_w - 36.0).max(100.0), (body_rect.height() - 36.0).max(100.0)));
-                    egui::ScrollArea::vertical()
-                        .id_salt("board_setup_left_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            render_motor_bringup_pane(
-                                state, ui, worker, theme, border, text_main, text_muted, accent, success, warning,
-                            );
-                        });
-                });
-        });
-
-        ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
-            Frame::new()
-                .fill(surface)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((right_w - 36.0).max(100.0), (body_rect.height() - 36.0).max(100.0)));
-                    render_right_pane_header(state, ui, theme, border, text_main, text_muted, accent);
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("board_setup_right_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match state.right_tab {
-                            BoardSetupRightTab::SensorsTelemetry => {
-                                render_sensor_bench_pane(
-                                    state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-                                );
-                            }
-                            BoardSetupRightTab::MotorDiagnostics => {
-                                render_motor_diagnostics_pane(
-                                    state, vector_scope, ui, theme, surface, border, text_main, text_muted, accent, success, warning,
-                                );
-                            }
-                        });
-                });
-        });
-    } else {
-        ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("board_setup_compact_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    Frame::new()
-                        .fill(surface)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            render_motor_bringup_pane(
-                                state, ui, worker, theme, border, text_main, text_muted, accent, success, warning,
-                            );
-                        });
-                    ui.add_space(12.0);
-                    Frame::new()
-                        .fill(surface)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            render_right_pane_header(state, ui, theme, border, text_main, text_muted, accent);
-                            ui.add_space(10.0);
-                            match state.right_tab {
-                                BoardSetupRightTab::SensorsTelemetry => {
-                                    render_sensor_bench_pane(
-                                        state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-                                    );
-                                }
-                                BoardSetupRightTab::MotorDiagnostics => {
-                                    render_motor_diagnostics_pane(
-                                        state, vector_scope, ui, theme, surface, border, text_main, text_muted, accent, success, warning,
-                                    );
-                                }
-                            }
-                        });
-                });
-        });
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. PINNED BOTTOM ACTION BAR
+    // PINNED BOTTOM ACTION BAR
     // -------------------------------------------------------------------------
     ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
         Frame::new()
@@ -893,9 +1203,11 @@ pub fn render_calibration(
                         ui.label(RichText::new(&state.save_status).size(12.0).color(success));
                     } else {
                         ui.label(
-                            RichText::new("Writes motor enable/driver config, external sensors & alignment to flash + INI")
-                                .size(11.5)
-                                .color(text_muted),
+                            RichText::new(
+                                "Writes motor drivers, rotor sensors, external sensors & alignment to flash + INI",
+                            )
+                            .size(11.5)
+                            .color(text_muted),
                         );
                     }
 
@@ -935,21 +1247,22 @@ fn render_motor_channel_rail(
     warning: egui::Color32,
 ) {
     let total = state.motors.len();
-    let (cal_count, enabled_count) = state.aligned_enabled_counts();
 
     // 1-motor board: clean single-motor hardware strip (zero phantom M1/M2/M3 tabs)
     if total == 1 {
         let m = &state.motors[0];
+        let sensor_summary = state
+            .motor_sensor(0)
+            .map(|s| s.short_chip.clone())
+            .unwrap_or_else(|| "None".to_string());
         Frame::new()
-            .fill(surface)
+            .fill(theme.base_100())
             .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(14, 10))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 28.0).max(160.0));
+                ui.set_min_width((ui.available_width() - 24.0).max(160.0));
                 ui.horizontal(|ui| {
-                    icons::render_icon(ui, "cpu", 16.0, theme.primary());
-                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("M0 · {}", m.name))
                             .size(13.5)
@@ -957,7 +1270,7 @@ fn render_motor_channel_rail(
                             .color(text_main),
                     );
                     ui.label(
-                        RichText::new(format!("({})  ·  {} PP", m.driver_ic, m.pole_pairs))
+                        RichText::new(format!("({})  ·  {} PP  ·  Rotor: {sensor_summary}", m.driver_ic, m.pole_pairs))
                             .monospace()
                             .size(11.5)
                             .color(text_muted),
@@ -966,43 +1279,42 @@ fn render_motor_channel_rail(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (badge, col) = if !m.enabled {
                             ("Driver Disabled", warning)
+                        } else if !state.motor_has_physical_encoder(0) {
+                            ("Enabled · Open-Loop / Sensorless", text_muted)
                         } else if m.align_complete {
                             ("Aligned & Ready", success)
                         } else {
                             ("Enabled · Needs Alignment", text_muted)
                         };
                         ui.label(RichText::new(badge).monospace().size(11.5).strong().color(col));
-                        ui.label(RichText::new("·").color(text_muted));
-                        ui.label(
-                            RichText::new(format!("{} sensor port(s)", state.sensors.len()))
-                                .monospace()
-                                .size(11.5)
-                                .color(text_muted),
-                        );
                     });
                 });
             });
         return;
     }
 
-    // Multi-motor board (2..N motors): dynamic channel rail
-    let avail_w = ui.available_width().max(300.0);
+    // Multi-motor board (2..N motors): dynamic channel tabs
+    let avail_w = ui.available_width().max(260.0);
     let slot_gap = 8.0;
-    ui.horizontal(|ui| {
-        let tabs_w = (avail_w - 200.0).max(240.0);
-        let tab_w = ((tabs_w - slot_gap * (total.saturating_sub(1) as f32)) / (total as f32)).clamp(108.0, 184.0);
+    let tab_w = ((avail_w - slot_gap * (total.saturating_sub(1) as f32)) / (total as f32)).clamp(112.0, 210.0);
 
+    ui.horizontal(|ui| {
         for slot in 0..total {
             let m = &state.motors[slot];
             let selected = state.selected_motor_slot == slot;
+            let has_enc = state.motor_has_physical_encoder(slot);
+            let rotor_short = state
+                .motor_sensor(slot)
+                .map(|s| s.short_chip.as_str())
+                .unwrap_or("None");
             let status_txt = if !m.enabled {
                 "Disabled".to_string()
+            } else if !has_enc {
+                rotor_short.to_string()
             } else if m.align_complete {
-                "Aligned".to_string()
+                format!("{rotor_short} · Aligned")
             } else {
-                m.assigned_sensor_slot
-                    .map(|s| format!("S{s}"))
-                    .unwrap_or_else(|| "No sensor".to_string())
+                rotor_short.to_string()
             };
 
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 42.0), egui::Sense::click());
@@ -1011,7 +1323,7 @@ fn render_motor_channel_rail(
             } else if resp.hovered() {
                 theme.base_300()
             } else {
-                surface
+                theme.base_100()
             };
             let stroke_col = if selected {
                 theme.primary()
@@ -1025,7 +1337,12 @@ fn render_motor_channel_rail(
 
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(7), fill);
-            painter.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, stroke_col),
+                egui::StrokeKind::Inside,
+            );
 
             let title_col = if selected {
                 theme.primary_content()
@@ -1068,26 +1385,12 @@ fn render_motor_channel_rail(
                 ui.add_space(slot_gap - 4.0);
             }
         }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let summary = format!("{cal_count}/{enabled_count} enabled aligned");
-            ui.label(
-                RichText::new(summary)
-                    .monospace()
-                    .size(11.5)
-                    .strong()
-                    .color(if cal_count > 0 && cal_count == enabled_count {
-                        success
-                    } else {
-                        text_muted
-                    }),
-            );
-        });
     });
+    let _ = surface;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_right_pane_header(
+fn render_motor_right_header(
     state: &mut CalibrationState,
     ui: &mut Ui,
     theme: &ThemeMode,
@@ -1098,17 +1401,11 @@ fn render_right_pane_header(
 ) {
     let slot = state.selected_motor_slot;
     let pane_w = ui.available_width().max(220.0);
-    let btn_w = ((pane_w - 8.0) / 2.0).clamp(118.0, 210.0);
+    let btn_w = ((pane_w - 8.0) / 2.0).clamp(118.0, 220.0);
     ui.horizontal(|ui| {
         for (tab, label) in [
-            (
-                BoardSetupRightTab::SensorsTelemetry,
-                format!("Sensors & Telemetry ({})", state.sensors.len()),
-            ),
-            (
-                BoardSetupRightTab::MotorDiagnostics,
-                format!("M{slot} Diagnostics"),
-            ),
+            (BoardSetupRightTab::RotorSensor, format!("M{slot} Rotor Sensor")),
+            (BoardSetupRightTab::MotorDiagnostics, format!("M{slot} FOC Diagnostics")),
         ] {
             let active = state.right_tab == tab;
             let btn = egui::Button::new(
@@ -1117,10 +1414,10 @@ fn render_right_pane_header(
                     .strong()
                     .color(if active { accent } else { text_muted }),
             )
-            .fill(if active { theme.base_100() } else { egui::Color32::TRANSPARENT })
+            .fill(if active { theme.base_200() } else { egui::Color32::TRANSPARENT })
             .stroke(Stroke::new(1.0, if active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([btn_w, 32.0], btn).clicked() {
+            if ui.add_sized([btn_w, 30.0], btn).clicked() {
                 state.right_tab = tab;
             }
         }
@@ -1142,15 +1439,16 @@ fn render_motor_bringup_pane(
     warning: egui::Color32,
 ) {
     let slot = state.selected_motor_slot.min(state.motors.len().saturating_sub(1));
-    let pane_w = ui.available_width().max(260.0);
+    let pane_w = ui.available_width().max(240.0);
+    let has_encoder = state.motor_has_physical_encoder(slot);
 
     // -------------------------------------------------------------------------
-    // SECTION 1: DRIVER ENABLE & HARDWARE PARAMETERS
+    // DRIVER ENABLE & HARDWARE PARAMETERS
     // -------------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("M{slot} · {}", state.motors[slot].name))
-                .size(16.0)
+                .size(15.5)
                 .strong()
                 .color(text_main),
         );
@@ -1168,7 +1466,7 @@ fn render_motor_bringup_pane(
             let toggle_btn = egui::Button::new(
                 RichText::new(toggle_lbl).size(11.5).strong().color(toggle_col),
             )
-            .fill(theme.base_100())
+            .fill(theme.base_200())
             .stroke(Stroke::new(1.0, toggle_col))
             .corner_radius(CornerRadius::same(5));
             if ui.add_sized([116.0, 26.0], toggle_btn).clicked() {
@@ -1189,12 +1487,12 @@ fn render_motor_bringup_pane(
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Commutation Sensor:").size(11.5).color(text_muted));
+        ui.label(RichText::new("Rotor Sensor:").size(11.5).color(text_muted));
         ui.label(
             RichText::new(&state.motors[slot].assigned_sensor_label)
                 .monospace()
                 .size(11.5)
-                .color(accent),
+                .color(if has_encoder { accent } else { text_muted }),
         );
     });
     ui.add_space(10.0);
@@ -1202,15 +1500,17 @@ fn render_motor_bringup_pane(
     let motor_enabled = state.motors[slot].enabled;
     if !motor_enabled {
         Frame::new()
-            .fill(theme.base_100())
+            .fill(theme.base_200())
             .stroke(Stroke::new(1.0, warning))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Motor driver is disabled. Enable the driver above to run open-loop tests, align, or assign this motor to a joint.")
-                        .size(12.0)
-                        .color(warning),
+                    RichText::new(
+                        "Motor driver is disabled. Enable the driver above to run open-loop tests, align, or assign this motor to a joint.",
+                    )
+                    .size(12.0)
+                    .color(warning),
                 );
             });
         ui.add_space(10.0);
@@ -1220,7 +1520,7 @@ fn render_motor_bringup_pane(
     ui.add_enabled_ui(motor_enabled, |ui| {
         egui::Grid::new(format!("m_basic_grid_{slot}"))
             .num_columns(2)
-            .spacing([16.0, 10.0])
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label(RichText::new("Pole Pairs").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
@@ -1243,7 +1543,7 @@ fn render_motor_bringup_pane(
                                 .size(11.5)
                                 .color(if active { theme.primary_content() } else { text_main }),
                         )
-                        .fill(if active { theme.primary() } else { theme.base_100() })
+                        .fill(if active { theme.primary() } else { theme.base_200() })
                         .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
                         .corner_radius(CornerRadius::same(5));
                         if ui.add_sized([34.0, 24.0], b).clicked() {
@@ -1256,7 +1556,7 @@ fn render_motor_bringup_pane(
 
                 ui.label(RichText::new("Align Voltage").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (pane_w - 200.0).clamp(110.0, 220.0);
+                    ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
                     if ui
                         .add(
                             egui::Slider::new(&mut state.motors[slot].voltage_align, 0.5..=6.0)
@@ -1271,7 +1571,7 @@ fn render_motor_bringup_pane(
                 ui.end_row();
             });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let adv_lbl = if state.show_advanced_driver {
             "Hide electrical specs (R, L, KV, PWM)"
         } else {
@@ -1292,7 +1592,7 @@ fn render_motor_bringup_pane(
             ui.add_space(6.0);
             egui::Grid::new(format!("m_adv_grid_{slot}"))
                 .num_columns(4)
-                .spacing([12.0, 8.0])
+                .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("Phase R").size(12.0).color(text_muted));
                     if ui
@@ -1364,30 +1664,30 @@ fn render_motor_bringup_pane(
         });
     }
 
-    ui.add_space(14.0);
+    ui.add_space(12.0);
     ui.separator();
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
     // -------------------------------------------------------------------------
-    // SECTION 2: OPEN-LOOP TEST SPIN (DEADMAN HOLD)
+    // OPEN-LOOP TEST SPIN (DEADMAN HOLD)
     // -------------------------------------------------------------------------
     let is_spinning = state.active_open_loop_motor == Some(slot);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Open-Loop Test Spin")
-                .size(15.0)
+                .size(14.5)
                 .strong()
                 .color(text_main),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let status = if is_spinning {
                 if state.active_open_loop_dir < 0 {
-                    "Spinning CCW — watch Sensors"
+                    "Spinning CCW — watch Rotor & External dials"
                 } else {
-                    "Spinning CW — watch Sensors"
+                    "Spinning CW — watch Rotor & External dials"
                 }
             } else {
-                "Hold to spin & verify encoder"
+                "Hold to spin & verify encoder response"
             };
             ui.label(
                 RichText::new(status)
@@ -1396,17 +1696,17 @@ fn render_motor_bringup_pane(
             );
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     let mut desired_dir: i8 = 0;
     ui.add_enabled_ui(motor_enabled, |ui| {
         egui::Grid::new(format!("m_ol_sliders_{slot}"))
             .num_columns(2)
-            .spacing([16.0, 8.0])
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label(RichText::new("Drive Voltage").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (pane_w - 200.0).clamp(110.0, 220.0);
+                    ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
                     ui.add(
                         egui::Slider::new(&mut state.open_loop_voltage, 0.5..=6.0)
                             .step_by(0.1)
@@ -1417,7 +1717,7 @@ fn render_motor_bringup_pane(
 
                 ui.label(RichText::new("Test Speed").size(12.5).color(text_muted));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (pane_w - 200.0).clamp(110.0, 220.0);
+                    ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
                     ui.add(
                         egui::Slider::new(&mut state.open_loop_speed, 0.5..=15.0)
                             .step_by(0.5)
@@ -1427,32 +1727,32 @@ fn render_motor_bringup_pane(
                 ui.end_row();
             });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        let stop_w = 88.0;
-        let dir_w = ((pane_w - stop_w - 16.0) / 2.0).max(90.0);
+        let stop_w = 84.0;
+        let dir_w = ((pane_w - stop_w - 16.0) / 2.0).max(88.0);
         ui.horizontal(|ui| {
             let ccw_active = is_spinning && state.active_open_loop_dir == -1;
             let ccw_btn = egui::Button::new(
                 RichText::new("Hold CCW")
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(if ccw_active { theme.primary_content() } else { text_main }),
             )
-            .fill(if ccw_active { accent } else { theme.base_100() })
+            .fill(if ccw_active { accent } else { theme.base_200() })
             .stroke(Stroke::new(1.0, if ccw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([dir_w, 38.0], ccw_btn).is_pointer_button_down_on() {
+            if ui.add_sized([dir_w, 36.0], ccw_btn).is_pointer_button_down_on() {
                 desired_dir = -1;
             }
 
             let stop_btn = egui::Button::new(
-                RichText::new("STOP").size(13.0).strong().color(theme.error()),
+                RichText::new("STOP").size(12.5).strong().color(theme.error()),
             )
-            .fill(theme.base_100())
+            .fill(theme.base_200())
             .stroke(Stroke::new(1.0, theme.error()))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([stop_w, 38.0], stop_btn).clicked() {
+            if ui.add_sized([stop_w, 36.0], stop_btn).clicked() {
                 desired_dir = 0;
                 state.stop_open_loop(worker);
             }
@@ -1460,14 +1760,14 @@ fn render_motor_bringup_pane(
             let cw_active = is_spinning && state.active_open_loop_dir == 1;
             let cw_btn = egui::Button::new(
                 RichText::new("Hold CW")
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(if cw_active { theme.primary_content() } else { text_main }),
             )
-            .fill(if cw_active { accent } else { theme.base_100() })
+            .fill(if cw_active { accent } else { theme.base_200() })
             .stroke(Stroke::new(1.0, if cw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([dir_w, 38.0], cw_btn).is_pointer_button_down_on() {
+            if ui.add_sized([dir_w, 36.0], cw_btn).is_pointer_button_down_on() {
                 desired_dir = 1;
             }
         });
@@ -1489,41 +1789,54 @@ fn render_motor_bringup_pane(
         state.stop_open_loop(worker);
     }
 
-    ui.add_space(14.0);
+    ui.add_space(12.0);
     ui.separator();
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
     // -------------------------------------------------------------------------
-    // SECTION 3: ELECTRICAL AUTO-ALIGNMENT
+    // ELECTRICAL AUTO-ALIGNMENT (for encoder-equipped motors)
     // -------------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Electrical Auto-Alignment")
-                .size(15.0)
+                .size(14.5)
                 .strong()
                 .color(text_main),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (badge, col) = if state.motors[slot].align_complete {
+            let (badge, col) = if !has_encoder {
+                ("Skipped (Sensorless)", text_muted)
+            } else if state.motors[slot].align_complete {
                 ("Aligned", success)
             } else if state.motors[slot].align_in_progress {
                 ("Aligning...", warning)
             } else {
                 ("Not aligned", text_muted)
             };
-            ui.label(RichText::new(badge).size(12.0).strong().color(col));
+            ui.label(RichText::new(badge).size(11.5).strong().color(col));
         });
     });
     ui.add_space(6.0);
+
+    if !has_encoder {
+        ui.label(
+            RichText::new(format!(
+                "No physical rotor encoder is configured for this motor. Select an encoder in the M{slot} Rotor Sensor panel to enable electrical alignment, or continue in Open-Loop / Sensorless mode."
+            ))
+            .size(11.5)
+            .color(text_muted),
+        );
+        return;
+    }
 
     ui.add_enabled_ui(motor_enabled, |ui| {
         ui.checkbox(
             &mut state.safety_gate_confirmed,
             RichText::new("Motor shaft is unobstructed and safe to spin freely")
-                .size(12.5)
+                .size(12.0)
                 .color(text_main),
         );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             let align_enabled =
@@ -1537,11 +1850,11 @@ fn render_motor_bringup_pane(
             };
             let align_btn = egui::Button::new(
                 RichText::new(align_label)
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(if align_enabled { theme.primary_content() } else { text_muted }),
             )
-            .fill(if align_enabled { theme.primary() } else { theme.base_100() })
+            .fill(if align_enabled { theme.primary() } else { theme.base_200() })
             .stroke(Stroke::new(1.0, if align_enabled { theme.primary() } else { border }))
             .corner_radius(CornerRadius::same(6));
 
@@ -1559,7 +1872,7 @@ fn render_motor_bringup_pane(
 
             let m = &state.motors[slot];
             if m.align_complete {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 let dir_str = if m.direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
                 ui.label(
                     RichText::new(format!(
@@ -1569,7 +1882,7 @@ fn render_motor_bringup_pane(
                         m.validated_pole_pairs
                     ))
                     .monospace()
-                    .size(12.0)
+                    .size(11.5)
                     .color(success),
                 );
             }
@@ -1577,8 +1890,10 @@ fn render_motor_bringup_pane(
     });
 }
 
+/// Renders ONLY the selected motor's bound rotor commutation sensor inside `Motors & Hardware`.
+/// Motor rotor sensors are configured exclusively here (never in Joints & Kinematics).
 #[allow(clippy::too_many_arguments)]
-fn render_sensor_bench_pane(
+fn render_motor_rotor_sensor_pane(
     state: &mut CalibrationState,
     ui: &mut Ui,
     worker: &WorkerHandles,
@@ -1591,30 +1906,40 @@ fn render_sensor_bench_pane(
     success: egui::Color32,
     warning: egui::Color32,
 ) {
-    let target_motor = state.selected_motor_slot.min(state.motors.len().saturating_sub(1));
+    let motor_slot = state.selected_motor_slot.min(state.motors.len().saturating_sub(1));
+    let Some(s_idx) = state.motor_sensor_index(motor_slot) else {
+        ui.label(
+            RichText::new("No rotor sensor slot bound to this motor.")
+                .size(12.0)
+                .color(text_muted),
+        );
+        return;
+    };
 
-    // Action strip: Scan Buses + Add External Sensor
+    let sensor = state.sensors[s_idx].clone();
+    let has_enc = sensor.has_physical_encoder();
+    let is_moving = sensor.is_moving();
+    let dial_border = if is_moving {
+        accent
+    } else if has_enc {
+        success
+    } else {
+        border
+    };
+
     ui.horizontal(|ui| {
-        icons::render_icon(ui, "compass", 16.0, accent);
+        icons::render_icon(ui, "compass", 15.0, accent);
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Live Sensor Bench")
-                .size(14.5)
+            RichText::new(format!("M{motor_slot} Commutation Sensor (S{s_idx} · {})", sensor.name))
+                .size(13.5)
                 .strong()
                 .color(text_main),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let add_btn = egui::Button::new(RichText::new("+ External Sensor").size(11.5).strong().color(accent))
-                .fill(theme.base_100())
-                .stroke(Stroke::new(1.0, accent))
-                .corner_radius(CornerRadius::same(5));
-            if ui.add_sized([122.0, 26.0], add_btn).clicked() {
-                state.add_external_sensor(worker);
-            }
-
-            let scan_lbl = if state.scan_in_progress { "Scanning..." } else { "Scan Buses" };
-            let scan_btn = egui::Button::new(RichText::new(scan_lbl).size(11.5).color(text_main))
-                .fill(theme.base_100())
+            let scan_lbl = if state.scan_in_progress { "Scanning..." } else { "Scan Bus" };
+            let scan_btn = egui::Button::new(RichText::new(scan_lbl).size(11.0).color(text_main))
+                .fill(surface)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(5));
             if ui.add_enabled(!state.scan_in_progress, scan_btn).clicked() {
@@ -1624,68 +1949,397 @@ fn render_sensor_bench_pane(
             }
         });
     });
-    ui.add_space(3.0);
-    ui.label(RichText::new(&state.scan_status).size(11.5).color(text_muted));
-    ui.add_space(10.0);
 
-    // Adaptive Grid: 1 sensor = spacious full-width; 2+ sensors = clean 2-column grid (when wide enough)
-    let count = state.sensors.len();
-    let avail_w = ui.available_width().max(240.0);
-    let tile_gap = 10.0;
-    let two_col = count >= 2 && avail_w >= 340.0;
-    let tile_w = if two_col {
-        ((avail_w - tile_gap) / 2.0).floor()
-    } else {
-        avail_w
-    };
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Motor rotor sensors are configured here in Board Setup and shown read-only in Joints.")
+            .size(11.0)
+            .color(text_muted),
+    );
+    ui.add_space(12.0);
 
-    let mut remove_sensor_idx: Option<usize> = None;
+    // Live Rotor Dial + Readout Card
+    Frame::new()
+        .fill(surface)
+        .stroke(Stroke::new(if is_moving { 1.5 } else { 1.0 }, dial_border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 28.0).max(160.0));
+            ui.horizontal(|ui| {
+                let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(78.0), egui::Sense::hover());
+                let painter = ui.painter();
+                let c = dial_rect.center();
+                let r = 34.0;
+                painter.circle_filled(c, r, theme.base_100());
+                painter.circle_stroke(c, r, Stroke::new(1.5, dial_border));
 
-    if two_col {
-        let mut idx = 0;
-        while idx < count {
-            let first = idx;
-            let second_opt = if idx + 1 < count { Some(idx + 1) } else { None };
-            ui.horizontal_top(|ui| {
-                if render_sensor_dial_tile(
-                    state, first, target_motor, tile_w, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-                ) {
-                    remove_sensor_idx = Some(first);
+                for k in 0..8 {
+                    let a = (k as f32) * (PI * 0.25);
+                    let inner = if k % 2 == 0 { r - 6.0 } else { r - 3.0 };
+                    let p0 = Pos2::new(c.x + inner * a.cos(), c.y + inner * a.sin());
+                    let p1 = Pos2::new(c.x + r * a.cos(), c.y + r * a.sin());
+                    painter.line_segment([p0, p1], Stroke::new(1.0, border));
                 }
-                if let Some(second) = second_opt {
-                    ui.add_space(tile_gap - 4.0);
-                    if render_sensor_dial_tile(
-                        state, second, target_motor, tile_w, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-                    ) {
-                        remove_sensor_idx = Some(second);
+
+                if has_enc {
+                    let tip = Pos2::new(
+                        c.x + (r - 6.0) * sensor.angle_rad.cos(),
+                        c.y + (r - 6.0) * sensor.angle_rad.sin(),
+                    );
+                    painter.line_segment([c, tip], Stroke::new(2.8, if is_moving { accent } else { theme.primary() }));
+                    painter.circle_filled(c, 3.5, text_main);
+                } else {
+                    painter.text(
+                        c,
+                        egui::Align2::CENTER_CENTER,
+                        "N/A",
+                        egui::FontId::monospace(11.0),
+                        text_muted,
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                ui.vertical(|ui| {
+                    if has_enc {
+                        let deg = sensor.angle_rad.to_degrees().rem_euclid(360.0);
+                        ui.label(
+                            RichText::new(format!("{deg:5.1}°"))
+                                .monospace()
+                                .size(22.0)
+                                .strong()
+                                .color(text_main),
+                        );
+                        if is_moving {
+                            ui.label(
+                                RichText::new(format!("MOVING +{:.0}°", sensor.activity_delta_rad.to_degrees()))
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(accent),
+                            );
+                        } else {
+                            let mag_ok = sensor.mag_field_mt >= 15.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Mag {:.1} mT  ·  CRC Errors: {}",
+                                    sensor.mag_field_mt, sensor.crc_errors
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(if mag_ok && sensor.crc_errors == 0 {
+                                    success
+                                } else {
+                                    warning
+                                }),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(&sensor.short_chip)
+                                .monospace()
+                                .size(15.5)
+                                .strong()
+                                .color(text_main),
+                        );
+                        ui.label(
+                            RichText::new("No physical rotor encoder active")
+                                .size(11.5)
+                                .color(text_muted),
+                        );
                     }
-                }
-            });
-            ui.add_space(tile_gap);
-            idx += 2;
-        }
-    } else {
-        for idx in 0..count {
-            if render_sensor_dial_tile(
-                state, idx, target_motor, tile_w, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-            ) {
-                remove_sensor_idx = Some(idx);
-            }
-            ui.add_space(tile_gap);
-        }
-    }
 
-    if let Some(rm) = remove_sensor_idx {
-        state.remove_external_sensor(rm, worker);
+                    ui.add_space(4.0);
+                    let lock_txt = if sensor.cfg_locked {
+                        format!("{} · {} · CFG Locked", sensor.short_chip, sensor.bus_tag)
+                    } else {
+                        format!("{} · {} · Runtime Configurable", sensor.short_chip, sensor.bus_tag)
+                    };
+                    ui.label(
+                        RichText::new(lock_txt)
+                            .monospace()
+                            .size(10.5)
+                            .color(if sensor.cfg_locked { text_muted } else { accent }),
+                    );
+                });
+            });
+        });
+
+    ui.add_space(12.0);
+
+    // Sensor Hardware Configuration (CFG Locked vs Runtime IC Selector)
+    if sensor.cfg_locked {
+        Frame::new()
+            .fill(surface)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 24.0).max(160.0));
+                ui.label(
+                    RichText::new(format!(
+                        "Compile-time motor sensor defined in board .cfg ({} on {}).",
+                        sensor.short_chip, sensor.bus_tag
+                    ))
+                    .size(11.5)
+                    .color(text_muted),
+                );
+                ui.label(
+                    RichText::new("To change this onboard sensor type, edit [sensor] in Config (.cfg) or reflash.")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+            });
+    } else {
+        ui.label(
+            RichText::new("Configure Rotor Sensor IC")
+                .size(12.5)
+                .strong()
+                .color(text_main),
+        );
+        ui.add_space(6.0);
+
+        let mut port_changed = false;
+        let cur_ty = SensorType::try_from(state.sensors[s_idx].sensor_type_id).unwrap_or(SensorType::None);
+        let avail_w = ui.available_width().max(200.0);
+
+        ui.horizontal(|ui| {
+            let combo_w = (avail_w - 92.0).clamp(130.0, 230.0);
+            egui::ComboBox::from_id_salt(format!("motor_rotor_ic_cb_{motor_slot}_{s_idx}"))
+                .selected_text(sensor_display_name(cur_ty))
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for &(ty, name, bus) in RUNTIME_SENSOR_CHOICES {
+                        let val = ty as u8;
+                        if ui
+                            .selectable_value(
+                                &mut state.sensors[s_idx].sensor_type_id,
+                                val,
+                                format!("{name} ({bus})"),
+                            )
+                            .changed()
+                        {
+                            port_changed = true;
+                        }
+                    }
+                });
+
+            if is_physical_encoder_type(state.sensors[s_idx].sensor_type_id) {
+                let mut addr_i = state.sensors[s_idx].bus_addr_or_cs as i32;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut addr_i)
+                            .range(0x00..=0x7F)
+                            .hexadecimal(2, false, true)
+                            .prefix("0x"),
+                    )
+                    .on_hover_text("7-bit I2C address or SPI CS index")
+                    .changed()
+                {
+                    state.sensors[s_idx].bus_addr_or_cs = addr_i as u8;
+                    port_changed = true;
+                }
+            }
+        });
+
+        if port_changed {
+            state.sensors[s_idx].refresh_labels();
+            if state.sensors[s_idx].has_physical_encoder() && state.sensors[s_idx].mag_field_mt <= 0.0 {
+                state.sensors[s_idx].mag_field_mt = 41.5;
+            }
+            if !state.sensors[s_idx].has_physical_encoder() {
+                state.motors[motor_slot].align_complete = false;
+            }
+            state.refresh_motor_sensor_labels();
+            state.dirty = true;
+            let s_ty = state.sensors[s_idx].sensor_type_id;
+            let s_addr = state.sensors[s_idx].bus_addr_or_cs;
+            worker.send(WorkerCommand::ConfigureSensorPort {
+                node_id: 1,
+                sensor_slot: s_idx,
+                sensor_type: s_ty,
+                bus_addr_or_cs: s_addr,
+            });
+            worker.send(WorkerCommand::AssignSensorToMotor {
+                node_id: 1,
+                motor_slot,
+                sensor_type: s_ty,
+                bus_addr_or_cs: s_addr,
+                board_name: state.assign_board_name.clone(),
+                profile_name: state.assign_profile_name.clone(),
+                ini_path: None,
+                save_to_flash: false,
+            });
+        }
+
+        if !state.sensors[s_idx].has_physical_encoder() {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(surface)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Open-loop / sensorless motor: 1-DOF joints using M{motor_slot} (without an external joint sensor) will expose acceleration ramps, velocity/voltage limits, and open-loop/sensorless drive."
+                        ))
+                        .size(11.0)
+                        .color(text_muted),
+                    );
+                });
+        }
     }
 }
 
-/// Returns `true` if user requested removing this external sensor.
+/// Section 2 (stacked directly below `Motors & Hardware`): External & Joint Sensors.
+/// Houses all non-motor sensors (joint output encoders, auxiliary bus sensors, user-added external ICs).
 #[allow(clippy::too_many_arguments)]
-fn render_sensor_dial_tile(
+fn render_external_sensors_section(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+    surface: egui::Color32,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    success: egui::Color32,
+    warning: egui::Color32,
+) {
+    let ext_indices = state.external_sensor_indices();
+
+    Frame::new()
+        .fill(surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(260.0));
+
+            // Header Row
+            ui.horizontal(|ui| {
+                icons::render_icon(ui, "compass", 16.0, accent);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("External & Joint Sensors")
+                        .size(15.5)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.label(
+                    RichText::new(format!("({} port{})", ext_indices.len(), if ext_indices.len() == 1 { "" } else { "s" }))
+                        .monospace()
+                        .size(11.5)
+                        .color(text_muted),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let add_btn = egui::Button::new(
+                        RichText::new("+ Add External Sensor")
+                            .size(12.0)
+                            .strong()
+                            .color(accent),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized([152.0, 28.0], add_btn).clicked() {
+                        state.add_external_sensor(worker);
+                    }
+
+                    let scan_lbl = if state.scan_in_progress { "Scanning..." } else { "Scan Buses" };
+                    let scan_btn = egui::Button::new(RichText::new(scan_lbl).size(12.0).color(text_main))
+                        .fill(theme.base_100())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add_enabled(!state.scan_in_progress, scan_btn).clicked() {
+                        state.scan_in_progress = true;
+                        state.scan_status = "Scanning I2C & SPI buses...".to_string();
+                        worker.send(WorkerCommand::ScanSensors { node_id: 1 });
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(
+                    "Joint output encoders and auxiliary external sensors (separate from motor commutation sensors above). Attach these to joints in Joints & Kinematics.",
+                )
+                .size(11.5)
+                .color(text_muted),
+            );
+            ui.add_space(12.0);
+
+            // Re-read indices in case "+ Add External Sensor" was clicked above
+            let ext_indices = state.external_sensor_indices();
+
+            if ext_indices.is_empty() {
+                Frame::new()
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 32.0).max(200.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "No external or joint output sensors configured yet. Add an I2C/SPI sensor (e.g. AS5600, MT6701, TMAG5273) to read live joint output telemetry.",
+                                )
+                                .size(12.0)
+                                .color(text_muted),
+                            );
+                        });
+                    });
+                return;
+            }
+
+            // Adaptive 1-up / 2-col / 3-col grid of External Sensor live cards
+            let avail_w = ui.available_width().max(240.0);
+            let tile_gap = 10.0;
+            let cols = if ext_indices.len() >= 3 && avail_w >= 860.0 {
+                3
+            } else if ext_indices.len() >= 2 && avail_w >= 520.0 {
+                2
+            } else {
+                1
+            };
+            let tile_w = ((avail_w - tile_gap * ((cols - 1) as f32)) / (cols as f32)).floor();
+
+            let mut remove_idx: Option<usize> = None;
+
+            for chunk in ext_indices.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    for (pos, &s_idx) in chunk.iter().enumerate() {
+                        if render_external_sensor_card(
+                            state, s_idx, tile_w, ui, worker, theme, surface, border, text_main, text_muted,
+                            accent, success, warning,
+                        ) {
+                            remove_idx = Some(s_idx);
+                        }
+                        if pos + 1 < chunk.len() {
+                            ui.add_space(tile_gap - 4.0);
+                        }
+                    }
+                });
+                ui.add_space(tile_gap);
+            }
+
+            if let Some(rm) = remove_idx {
+                state.remove_external_sensor(rm, worker);
+            }
+        });
+}
+
+/// Renders a live card for an External / Joint Sensor (`SensorRole::ExternalJoint`).
+/// Returns `true` if the user clicked remove.
+#[allow(clippy::too_many_arguments)]
+fn render_external_sensor_card(
     state: &mut CalibrationState,
     idx: usize,
-    target_motor: usize,
     tile_w: f32,
     ui: &mut Ui,
     worker: &WorkerHandles,
@@ -1701,30 +2355,21 @@ fn render_sensor_dial_tile(
     let mut remove_clicked = false;
     let sensor = state.sensors[idx].clone();
     let is_moving = sensor.is_moving();
-    let is_linked = state.motors[target_motor].assigned_sensor_slot == Some(idx);
-    let tile_border = if is_moving {
-        accent
-    } else if is_linked {
-        success
-    } else {
-        border
-    };
+    let tile_border = if is_moving { accent } else { border };
+    let tile_h = if sensor.cfg_locked { 142.0 } else { 172.0 };
 
-    // Slightly taller tile when runtime-configurable so IC type & address controls sit cleanly
-    let tile_h = if sensor.cfg_locked { 184.0 } else { 216.0 };
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), egui::Sense::hover());
-
     ui.scope_builder(UiBuilder::new().max_rect(outer_rect), |ui| {
         Frame::new()
             .fill(theme.base_100())
             .stroke(Stroke::new(if is_moving { 1.5 } else { 1.0 }, tile_border))
             .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(11))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
-                let inner_w = (tile_w - 22.0).max(80.0);
-                ui.set_min_size(Vec2::new(inner_w, tile_h - 22.0));
+                let inner_w = (tile_w - 24.0).max(120.0);
+                ui.set_min_size(Vec2::new(inner_w, tile_h - 24.0));
 
-                // Row 1: Port identity (S0 · motor) + CFG Locked / External + Magnet mT
+                // Row 1: Port identity + Magnet mT / CRC + Remove
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("S{idx} · {}", sensor.name))
@@ -1734,10 +2379,10 @@ fn render_sensor_dial_tile(
                             .color(if is_moving { accent } else { text_main }),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if sensor.user_added && !sensor.cfg_locked {
+                        if !sensor.cfg_locked {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("×").size(12.0).color(theme.error()))
+                                    egui::Button::new(RichText::new("×").size(13.0).color(theme.error()))
                                         .fill(egui::Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE),
                                 )
@@ -1761,14 +2406,14 @@ fn render_sensor_dial_tile(
                     });
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(6.0);
 
-                // Row 2: Live 58px Rotor Dial + Angle / Motion Delta + Lock Badge
+                // Row 2: Live 56px Dial + Angle + Role / Lock tag
                 ui.horizontal(|ui| {
-                    let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(58.0), egui::Sense::hover());
+                    let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
                     let painter = ui.painter();
                     let c = dial_rect.center();
-                    let r = 25.0;
+                    let r = 24.0;
                     painter.circle_filled(c, r, surface);
                     painter.circle_stroke(c, r, Stroke::new(1.4, tile_border));
 
@@ -1779,14 +2424,19 @@ fn render_sensor_dial_tile(
                         painter.line_segment([p0, p1], Stroke::new(1.0, border));
                     }
 
-                    let tip = Pos2::new(
-                        c.x + (r - 5.0) * sensor.angle_rad.cos(),
-                        c.y + (r - 5.0) * sensor.angle_rad.sin(),
-                    );
-                    painter.line_segment([c, tip], Stroke::new(2.4, if is_moving { accent } else { theme.primary() }));
-                    painter.circle_filled(c, 2.8, text_main);
+                    if sensor.has_physical_encoder() {
+                        let tip = Pos2::new(
+                            c.x + (r - 5.0) * sensor.angle_rad.cos(),
+                            c.y + (r - 5.0) * sensor.angle_rad.sin(),
+                        );
+                        painter.line_segment(
+                            [c, tip],
+                            Stroke::new(2.4, if is_moving { accent } else { success }),
+                        );
+                        painter.circle_filled(c, 2.8, text_main);
+                    }
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     ui.vertical(|ui| {
                         let deg = sensor.angle_rad.to_degrees().rem_euclid(360.0);
@@ -1814,7 +2464,7 @@ fn render_sensor_dial_tile(
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("{} · Configurable", sensor.bus_tag))
+                                RichText::new(format!("{} · External / Joint", sensor.bus_tag))
                                     .monospace()
                                     .size(10.5)
                                     .color(accent),
@@ -1823,18 +2473,18 @@ fn render_sensor_dial_tile(
                     });
                 });
 
-                // Row 3: Runtime Sensor IC + Bus Addr/CS picker for external / unconfigured ports
+                // Row 3: Runtime IC + Hex Addr/CS selector (or bus summary when CFG Locked)
                 if !sensor.cfg_locked {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let mut port_changed = false;
                     let cur_ty = SensorType::try_from(state.sensors[idx].sensor_type_id).unwrap_or(SensorType::None);
                     ui.horizontal(|ui| {
-                        let combo_w = (inner_w - 72.0).clamp(84.0, 155.0);
-                        egui::ComboBox::from_id_salt(format!("sensor_ic_cb_{idx}"))
+                        let combo_w = (inner_w - 76.0).clamp(90.0, 170.0);
+                        egui::ComboBox::from_id_salt(format!("ext_sensor_ic_cb_{idx}"))
                             .selected_text(sensor_display_name(cur_ty))
                             .width(combo_w)
                             .show_ui(ui, |ui| {
-                                for &(ty, name, bus) in RUNTIME_SENSOR_CHOICES {
+                                for &(ty, name, bus) in EXTERNAL_SENSOR_CHOICES {
                                     let val = ty as u8;
                                     if ui
                                         .selectable_value(
@@ -1865,7 +2515,6 @@ fn render_sensor_dial_tile(
                     });
                     if port_changed {
                         state.sensors[idx].refresh_labels();
-                        state.refresh_motor_sensor_labels();
                         state.dirty = true;
                         worker.send(WorkerCommand::ConfigureSensorPort {
                             node_id: 1,
@@ -1875,63 +2524,13 @@ fn render_sensor_dial_tile(
                         });
                     }
                 } else {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("Bus: {}", sensor.bus_tag))
+                        RichText::new(format!("Bus: {} · Joint / External Port", sensor.bus_tag))
                             .monospace()
                             .size(10.5)
                             .color(text_muted),
                     );
-                }
-
-                ui.add_space(8.0);
-
-                // Bottom full-width one-click Assign button
-                let highlight = is_moving && !is_linked;
-                let btn_label = if is_linked {
-                    format!("Linked to M{target_motor}")
-                } else {
-                    format!("Assign to M{target_motor}")
-                };
-                let btn = egui::Button::new(
-                    RichText::new(btn_label).size(11.5).strong().color(if highlight {
-                        theme.primary_content()
-                    } else if is_linked {
-                        success
-                    } else {
-                        text_main
-                    }),
-                )
-                .fill(if highlight { theme.primary() } else { surface })
-                .stroke(Stroke::new(
-                    1.0,
-                    if highlight {
-                        theme.primary()
-                    } else if is_linked {
-                        success
-                    } else {
-                        border
-                    },
-                ))
-                .corner_radius(CornerRadius::same(6));
-
-                if ui.add_sized([inner_w, 28.0], btn).clicked() {
-                    let s_label = state.sensors[idx].label.clone();
-                    let s_ty = state.sensors[idx].sensor_type_id;
-                    let s_addr = state.sensors[idx].bus_addr_or_cs;
-                    state.motors[target_motor].assigned_sensor_slot = Some(idx);
-                    state.motors[target_motor].assigned_sensor_label = format!("S{idx} · {s_label}");
-                    state.dirty = true;
-                    worker.send(WorkerCommand::AssignSensorToMotor {
-                        node_id: 1,
-                        motor_slot: target_motor,
-                        sensor_type: s_ty,
-                        bus_addr_or_cs: s_addr,
-                        board_name: state.assign_board_name.clone(),
-                        profile_name: state.assign_profile_name.clone(),
-                        ini_path: None,
-                        save_to_flash: false,
-                    });
                 }
             });
     });
@@ -1939,7 +2538,7 @@ fn render_sensor_dial_tile(
     remove_clicked
 }
 
-/// Contextual Per-Motor Hardware Diagnostics integrated directly inside Board Setup.
+/// Contextual Per-Motor Hardware Diagnostics integrated directly inside `Motors & Hardware`.
 #[allow(clippy::too_many_arguments)]
 fn render_motor_diagnostics_pane(
     state: &CalibrationState,
@@ -1960,11 +2559,11 @@ fn render_motor_diagnostics_pane(
     let rpm = (m.live_vel_rad_s * 60.0) / TAU;
 
     ui.horizontal(|ui| {
-        icons::render_icon(ui, "bolt", 16.0, accent);
+        icons::render_icon(ui, "bolt", 15.0, accent);
         ui.add_space(2.0);
         ui.label(
             RichText::new(format!("M{slot} · {} Live FOC Diagnostics", m.name))
-                .size(14.5)
+                .size(13.5)
                 .strong()
                 .color(text_main),
         );
@@ -1973,7 +2572,7 @@ fn render_motor_diagnostics_pane(
 
     // Compact 4-metric readout row
     Frame::new()
-        .fill(theme.base_100())
+        .fill(surface)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 8))
@@ -1981,7 +2580,7 @@ fn render_motor_diagnostics_pane(
             ui.set_min_width((ui.available_width() - 24.0).max(160.0));
             egui::Grid::new(format!("m_diag_metrics_{slot}"))
                 .num_columns(4)
-                .spacing([14.0, 4.0])
+                .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("Rotor").size(10.5).color(text_muted));
                     ui.label(RichText::new("Current Iq / Id").size(10.5).color(text_muted));
@@ -2021,7 +2620,7 @@ fn render_motor_diagnostics_pane(
                 });
         });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // Phase voltage summary strip
     ui.label(
@@ -2036,7 +2635,6 @@ fn render_motor_diagnostics_pane(
     ui.add_space(8.0);
 
     // Live FOC Vector Scope + SVPWM 6-Sector Hexagon
-    let _ = surface;
     col3_vector_scope::render_vector_scopes(vector_scope, ui, theme);
 }
 
@@ -2045,14 +2643,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dynamic_board_hydration_scales_to_cfg() {
+    fn dynamic_board_hydration_classifies_motor_bound_and_external_sensors() {
         let cfg = crate::bsp::schema::parse_barefoc_cfg(crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE)
             .expect("valid sample cfg");
         let mut cal = CalibrationState::default();
         cal.sync_from_board_config(&cfg);
         assert_eq!(cal.motors.len(), cfg.total_motor_channels());
-        assert_eq!(cal.sensors.len(), cfg.sensor.len().max(1));
         assert!(cal.motors[0].enabled);
+        // Every motor must have a MotorBound rotor sensor
+        for m in 0..cal.motors.len() {
+            let s = cal.motor_sensor(m).expect("motor must have a bound rotor sensor");
+            assert_eq!(s.role, SensorRole::MotorBound { motor_slot: m });
+        }
+        // Any remaining sensors are ExternalJoint
+        for idx in cal.external_sensor_indices() {
+            assert_eq!(cal.sensors[idx].role, SensorRole::ExternalJoint);
+        }
+    }
+
+    #[test]
+    fn physical_encoder_detection_separates_encoders_from_sensorless() {
+        assert!(is_physical_encoder_type(SensorType::Mt6701 as u8));
+        assert!(is_physical_encoder_type(SensorType::As5600 as u8));
+        assert!(!is_physical_encoder_type(SensorType::None as u8));
+        assert!(!is_physical_encoder_type(SensorType::SensorlessBemf as u8));
+        assert!(!is_physical_encoder_type(SensorType::SensorlessOrtega as u8));
+        assert!(!is_physical_encoder_type(SensorType::SensorlessHfi as u8));
     }
 
     #[test]

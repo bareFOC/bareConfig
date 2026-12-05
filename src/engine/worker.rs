@@ -135,7 +135,49 @@ pub enum WorkerCommand {
         sensor_type: u8,
         bus_addr_or_cs: u8,
     },
+    /// Starts an automated hard-stop homing sequence for a joint.
+    StartJointHoming {
+        node_id: u8,
+        joint_index: usize,
+        motor_slots: Vec<usize>,
+        gear_ratio: f32,
+        strategy: HomingStrategy,
+        current_limit_a: f32,
+        speed_rad_s: f32,
+        margin_deg: f32,
+    },
+    /// Immediately aborts any in-progress homing sweep.
+    AbortJointHoming {
+        node_id: u8,
+        joint_index: usize,
+        motor_slots: Vec<usize>,
+    },
+    /// Manually sets a joint's mechanical homing offset and software travel limits in RAM.
+    SetJointHoming {
+        node_id: u8,
+        motor_slot: usize,
+        homing_offset_rad: f32,
+        min_limit_rad: f32,
+        max_limit_rad: f32,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomingStrategy {
+    BothStopsCenter,
+    MinStopZero,
+    MaxStop,
+}
+
+impl HomingStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BothStopsCenter => "Both Stops (Min -> Max -> Center 0°)",
+            Self::MinStopZero => "Find Min Stop (Set Min = 0°)",
+            Self::MaxStop => "Find Max Stop",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -272,6 +314,243 @@ pub enum UiEvent {
         ini_path: String,
         message: String,
     },
+    HomingProgress {
+        joint_index: usize,
+        phase: String,
+        found_min_deg: Option<f32>,
+        found_max_deg: Option<f32>,
+    },
+    HomingComplete {
+        joint_index: usize,
+        success: bool,
+        homing_offset_rad: f32,
+        min_limit_deg: f32,
+        max_limit_deg: f32,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomingPhase {
+    SweepMin,
+    StallMin,
+    SweepMax,
+    StallMax,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveHomingJob {
+    joint_index: usize,
+    motor_slots: Vec<usize>,
+    gear_ratio: f32,
+    strategy: HomingStrategy,
+    #[allow(dead_code)]
+    current_limit_a: f32,
+    speed_rad_s: f32,
+    margin_deg: f32,
+    phase: HomingPhase,
+    stall_timer_s: f32,
+    virt_min_motor_rad: f32,
+    virt_max_motor_rad: f32,
+    found_min_motor_rad: Option<f32>,
+    found_max_motor_rad: Option<f32>,
+}
+
+impl ActiveHomingJob {
+    fn new(
+        joint_index: usize,
+        motor_slots: Vec<usize>,
+        gear_ratio: f32,
+        strategy: HomingStrategy,
+        current_limit_a: f32,
+        speed_rad_s: f32,
+        margin_deg: f32,
+    ) -> Self {
+        let ratio = gear_ratio.max(0.05);
+        // Realistic slightly asymmetric virtual hard-stops per joint for simulation verification
+        let min_joint_deg = -86.0 - ((joint_index % 4) as f32) * 2.5;
+        let max_joint_deg = 89.0 + ((joint_index % 4) as f32) * 2.0;
+        let initial_phase = match strategy {
+            HomingStrategy::MaxStop => HomingPhase::SweepMax,
+            HomingStrategy::BothStopsCenter | HomingStrategy::MinStopZero => HomingPhase::SweepMin,
+        };
+        Self {
+            joint_index,
+            motor_slots,
+            gear_ratio: ratio,
+            strategy,
+            current_limit_a,
+            speed_rad_s: speed_rad_s.clamp(0.4, 8.0),
+            margin_deg: margin_deg.clamp(0.0, 25.0),
+            phase: initial_phase,
+            stall_timer_s: 0.0,
+            virt_min_motor_rad: min_joint_deg.to_radians() * ratio,
+            virt_max_motor_rad: max_joint_deg.to_radians() * ratio,
+            found_min_motor_rad: None,
+            found_max_motor_rad: None,
+        }
+    }
+
+    /// Steps simulated hard-stop homing. Returns `Some(UiEvent::HomingComplete)` when finished.
+    fn step_sim(
+        &mut self,
+        step_dt: f32,
+        sim_motor_pos: &mut [f32],
+        sim_motor_vel: &mut [f32],
+        sim_motor_target_pos: &mut [f32],
+        sim_motor_target_vel: &mut [f32],
+        sim_motor_vel_mode: &mut [bool],
+        event_tx: &Sender<UiEvent>,
+    ) -> Option<(f32, f32, f32, String)> {
+        let primary = self.motor_slots.first().copied().unwrap_or(0);
+        if primary >= sim_motor_pos.len() {
+            return Some((0.0, -180.0, 180.0, "Motor slot out of range".to_string()));
+        }
+        let sweep_motor_vel = (self.speed_rad_s * self.gear_ratio).clamp(1.2, 18.0);
+
+        match self.phase {
+            HomingPhase::SweepMin => {
+                for &slot in &self.motor_slots {
+                    if slot < sim_motor_vel_mode.len() {
+                        sim_motor_vel_mode[slot] = true;
+                        sim_motor_target_vel[slot] = -sweep_motor_vel;
+                    }
+                }
+                if sim_motor_pos[primary] <= self.virt_min_motor_rad {
+                    sim_motor_pos[primary] = self.virt_min_motor_rad;
+                    sim_motor_vel[primary] = 0.0;
+                    sim_motor_target_vel[primary] = 0.0;
+                    self.phase = HomingPhase::StallMin;
+                    self.stall_timer_s = 0.0;
+                    let found_deg = (self.virt_min_motor_rad / self.gear_ratio).to_degrees();
+                    let _ = event_tx.send(UiEvent::HomingProgress {
+                        joint_index: self.joint_index,
+                        phase: format!("Min hard-stop detected at {found_deg:+.1}° (confirming stall)…"),
+                        found_min_deg: Some(found_deg),
+                        found_max_deg: None,
+                    });
+                }
+            }
+            HomingPhase::StallMin => {
+                sim_motor_pos[primary] = self.virt_min_motor_rad;
+                sim_motor_vel[primary] = 0.0;
+                self.stall_timer_s += step_dt;
+                if self.stall_timer_s >= 0.28 {
+                    self.found_min_motor_rad = Some(self.virt_min_motor_rad);
+                    let found_min_deg = (self.virt_min_motor_rad / self.gear_ratio).to_degrees();
+                    match self.strategy {
+                        HomingStrategy::MinStopZero => {
+                            let margin_motor = self.margin_deg.to_radians() * self.gear_ratio;
+                            let offset = self.virt_min_motor_rad + margin_motor;
+                            for &slot in &self.motor_slots {
+                                if slot < sim_motor_vel_mode.len() {
+                                    sim_motor_vel_mode[slot] = false;
+                                    sim_motor_target_vel[slot] = 0.0;
+                                    sim_motor_target_pos[slot] = offset;
+                                }
+                            }
+                            return Some((
+                                offset,
+                                0.0,
+                                180.0,
+                                format!(
+                                    "Min stop captured ({found_min_deg:+.1}°), backed off {:.1}° → Home set to 0.0°.",
+                                    self.margin_deg
+                                ),
+                            ));
+                        }
+                        HomingStrategy::BothStopsCenter | HomingStrategy::MaxStop => {
+                            self.phase = HomingPhase::SweepMax;
+                            let _ = event_tx.send(UiEvent::HomingProgress {
+                                joint_index: self.joint_index,
+                                phase: format!("Min stop locked ({found_min_deg:+.1}°) · Sweeping CW to Max stop…"),
+                                found_min_deg: Some(found_min_deg),
+                                found_max_deg: None,
+                            });
+                        }
+                    }
+                }
+            }
+            HomingPhase::SweepMax => {
+                for &slot in &self.motor_slots {
+                    if slot < sim_motor_vel_mode.len() {
+                        sim_motor_vel_mode[slot] = true;
+                        sim_motor_target_vel[slot] = sweep_motor_vel;
+                    }
+                }
+                if sim_motor_pos[primary] >= self.virt_max_motor_rad {
+                    sim_motor_pos[primary] = self.virt_max_motor_rad;
+                    sim_motor_vel[primary] = 0.0;
+                    sim_motor_target_vel[primary] = 0.0;
+                    self.phase = HomingPhase::StallMax;
+                    self.stall_timer_s = 0.0;
+                    let found_min = self.found_min_motor_rad.map(|v| (v / self.gear_ratio).to_degrees());
+                    let found_max = (self.virt_max_motor_rad / self.gear_ratio).to_degrees();
+                    let _ = event_tx.send(UiEvent::HomingProgress {
+                        joint_index: self.joint_index,
+                        phase: format!("Max hard-stop detected at {found_max:+.1}° (confirming stall)…"),
+                        found_min_deg: found_min,
+                        found_max_deg: Some(found_max),
+                    });
+                }
+            }
+            HomingPhase::StallMax => {
+                sim_motor_pos[primary] = self.virt_max_motor_rad;
+                sim_motor_vel[primary] = 0.0;
+                self.stall_timer_s += step_dt;
+                if self.stall_timer_s >= 0.28 {
+                    self.found_max_motor_rad = Some(self.virt_max_motor_rad);
+                    match self.strategy {
+                        HomingStrategy::BothStopsCenter => {
+                            let min_m = self.found_min_motor_rad.unwrap_or(self.virt_min_motor_rad);
+                            let max_m = self.virt_max_motor_rad;
+                            let offset = 0.5 * (min_m + max_m);
+                            let half_span_deg = (0.5 * (max_m - min_m) / self.gear_ratio).to_degrees();
+                            let safe_half = (half_span_deg - self.margin_deg).max(5.0);
+                            for &slot in &self.motor_slots {
+                                if slot < sim_motor_vel_mode.len() {
+                                    sim_motor_vel_mode[slot] = false;
+                                    sim_motor_target_vel[slot] = 0.0;
+                                    sim_motor_target_pos[slot] = offset;
+                                }
+                            }
+                            return Some((
+                                offset,
+                                -safe_half,
+                                safe_half,
+                                format!(
+                                    "Auto-homing complete: Home centered · Safe travel [{:+.1}°, {:+.1}°] ({:.1}° margin).",
+                                    -safe_half, safe_half, self.margin_deg
+                                ),
+                            ));
+                        }
+                        HomingStrategy::MaxStop | HomingStrategy::MinStopZero => {
+                            let margin_motor = self.margin_deg.to_radians() * self.gear_ratio;
+                            let backoff_pos = self.virt_max_motor_rad - margin_motor;
+                            let safe_max_deg = (backoff_pos / self.gear_ratio).to_degrees();
+                            for &slot in &self.motor_slots {
+                                if slot < sim_motor_vel_mode.len() {
+                                    sim_motor_vel_mode[slot] = false;
+                                    sim_motor_target_vel[slot] = 0.0;
+                                    sim_motor_target_pos[slot] = backoff_pos;
+                                }
+                            }
+                            return Some((
+                                0.0,
+                                -180.0,
+                                safe_max_deg,
+                                format!(
+                                    "Max stop captured, backed off {:.1}° → Max limit set to {:+.1}°.",
+                                    self.margin_deg, safe_max_deg
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 pub struct WorkerHandles {
@@ -373,6 +652,7 @@ struct WasmSimWorker {
     sim_active_slot: usize,
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
+    active_homing: Option<ActiveHomingJob>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -446,6 +726,7 @@ impl WasmSimWorker {
             sim_sensor_count: 1,
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
+            active_homing: None,
         }
     }
 
@@ -575,6 +856,16 @@ impl WasmSimWorker {
             WorkerCommand::SetTorqueEnable { enable, .. } => {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
                 if !enable {
+                    if let Some(job) = self.active_homing.take() {
+                        let _ = self.event_tx.send(UiEvent::HomingComplete {
+                            joint_index: job.joint_index,
+                            success: false,
+                            homing_offset_rad: 0.0,
+                            min_limit_deg: -180.0,
+                            max_limit_deg: 180.0,
+                            message: "Homing aborted (motor disarmed / coasting).".to_string(),
+                        });
+                    }
                     self.sim_target_vel = 0.0;
                     for v in &mut self.sim_motor_target_vel {
                         *v = 0.0;
@@ -1002,6 +1293,105 @@ impl WasmSimWorker {
                     message: format!("Configured S{sensor_slot} as {ty_name} (0x{bus_addr_or_cs:02X})."),
                 });
             }
+            WorkerCommand::StartJointHoming {
+                joint_index,
+                motor_slots,
+                gear_ratio,
+                strategy,
+                current_limit_a,
+                speed_rad_s,
+                margin_deg,
+                ..
+            } => {
+                let max_slot = motor_slots.iter().copied().max().unwrap_or(0);
+                if max_slot >= self.sim_motor_pos.len() {
+                    self.ensure_sim_capacity(max_slot + 1, self.sim_sensor_count);
+                }
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                if let Some(&first) = motor_slots.first() {
+                    self.sim_active_slot = first;
+                }
+                let start_label = match strategy {
+                    HomingStrategy::MaxStop => "Sweeping CW toward Max hard-stop…",
+                    HomingStrategy::MinStopZero | HomingStrategy::BothStopsCenter => {
+                        "Sweeping CCW toward Min hard-stop…"
+                    }
+                };
+                self.active_homing = Some(ActiveHomingJob::new(
+                    joint_index,
+                    motor_slots,
+                    gear_ratio,
+                    strategy,
+                    current_limit_a,
+                    speed_rad_s,
+                    margin_deg,
+                ));
+                let _ = self.event_tx.send(UiEvent::HomingProgress {
+                    joint_index,
+                    phase: format!("{start_label} (I_lim {current_limit_a:.2} A)"),
+                    found_min_deg: None,
+                    found_max_deg: None,
+                });
+            }
+            WorkerCommand::AbortJointHoming {
+                joint_index,
+                motor_slots,
+                ..
+            } => {
+                self.active_homing = None;
+                for &slot in &motor_slots {
+                    if slot < self.sim_motor_target_vel.len() {
+                        self.sim_motor_target_vel[slot] = 0.0;
+                        self.sim_motor_open_loop[slot] = false;
+                    }
+                }
+                let _ = self.event_tx.send(UiEvent::HomingComplete {
+                    joint_index,
+                    success: false,
+                    homing_offset_rad: 0.0,
+                    min_limit_deg: -180.0,
+                    max_limit_deg: 180.0,
+                    message: "Auto-homing aborted by user.".to_string(),
+                });
+            }
+            WorkerCommand::SetJointHoming {
+                motor_slot,
+                homing_offset_rad,
+                min_limit_rad,
+                max_limit_rad,
+                ..
+            } => {
+                let home_idx = registers::REG_HOMING_OFFSET as usize;
+                let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
+                let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
+                if home_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[home_idx..home_idx + 4].copy_from_slice(&homing_offset_rad.to_le_bytes());
+                }
+                if min_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[min_idx..min_idx + 4].copy_from_slice(&min_limit_rad.to_le_bytes());
+                }
+                if max_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[max_idx..max_idx + 4].copy_from_slice(&max_limit_rad.to_le_bytes());
+                }
+                if motor_slot < 4 {
+                    let bank_home = registers::REG_MOTOR0_BASE as usize + motor_slot * 0x20 + 0x18;
+                    if bank_home + 4 <= self.sim_table.len() {
+                        self.sim_table[bank_home..bank_home + 4]
+                            .copy_from_slice(&homing_offset_rad.to_le_bytes());
+                    }
+                }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &homing_offset_rad.to_le_bytes(),
+                    &format!(
+                        "SET_HOMING M{motor_slot} off={:.1}° [{:.1}°, {:.1}°]",
+                        homing_offset_rad.to_degrees(),
+                        min_limit_rad.to_degrees(),
+                        max_limit_rad.to_degrees()
+                    ),
+                );
+            }
             WorkerCommand::Shutdown => {}
         }
     }
@@ -1045,6 +1435,42 @@ impl WasmSimWorker {
                     self.sim_motor_vel[slot] = 0.0;
                 }
                 self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * step_dt;
+            }
+        }
+
+        // Step active auto-homing sequence if running
+        if let Some(mut job) = self.active_homing.take() {
+            if let Some((offset_rad, min_deg, max_deg, msg)) = job.step_sim(
+                step_dt,
+                &mut self.sim_motor_pos,
+                &mut self.sim_motor_vel,
+                &mut self.sim_motor_target_pos,
+                &mut self.sim_motor_target_vel,
+                &mut self.sim_motor_vel_mode,
+                &self.event_tx,
+            ) {
+                let home_idx = registers::REG_HOMING_OFFSET as usize;
+                let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
+                let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
+                if home_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[home_idx..home_idx + 4].copy_from_slice(&offset_rad.to_le_bytes());
+                }
+                if min_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[min_idx..min_idx + 4].copy_from_slice(&min_deg.to_radians().to_le_bytes());
+                }
+                if max_idx + 4 <= self.sim_table.len() {
+                    self.sim_table[max_idx..max_idx + 4].copy_from_slice(&max_deg.to_radians().to_le_bytes());
+                }
+                let _ = self.event_tx.send(UiEvent::HomingComplete {
+                    joint_index: job.joint_index,
+                    success: true,
+                    homing_offset_rad: offset_rad,
+                    min_limit_deg: min_deg,
+                    max_limit_deg: max_deg,
+                    message: msg,
+                });
+            } else {
+                self.active_homing = Some(job);
             }
         }
 
@@ -1202,6 +1628,7 @@ struct WorkerState {
     sim_active_slot: usize,
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
+    active_homing: Option<ActiveHomingJob>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1256,6 +1683,7 @@ impl WorkerState {
             sim_sensor_count: 1,
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
+            active_homing: None,
         }
     }
 
@@ -1504,6 +1932,18 @@ impl WorkerState {
                     }
                 } else {
                     self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
+                }
+                if !enable {
+                    if let Some(job) = self.active_homing.take() {
+                        let _ = self.event_tx.send(UiEvent::HomingComplete {
+                            joint_index: job.joint_index,
+                            success: false,
+                            homing_offset_rad: 0.0,
+                            min_limit_deg: -180.0,
+                            max_limit_deg: 180.0,
+                            message: "Homing aborted (motor disarmed / coasting).".to_string(),
+                        });
+                    }
                 }
                 let msg = if enable { "Torque drive armed" } else { "Torque drive coast/disarmed" };
                 let _ = self.event_tx.send(UiEvent::Status(msg.to_string()));
@@ -2040,6 +2480,122 @@ impl WorkerState {
                     message: format!("Configured S{sensor_slot} as {ty_name} (0x{bus_addr_or_cs:02X})."),
                 });
             }
+            WorkerCommand::StartJointHoming {
+                node_id,
+                joint_index,
+                motor_slots,
+                gear_ratio,
+                strategy,
+                current_limit_a,
+                speed_rad_s,
+                margin_deg,
+            } => {
+                let max_slot = motor_slots.iter().copied().max().unwrap_or(0);
+                if max_slot >= self.sim_motor_pos.len() {
+                    self.ensure_sim_capacity(max_slot + 1, self.sim_sensor_count);
+                }
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_CURRENT_LIMIT,
+                    &current_limit_a.to_le_bytes(),
+                );
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_TORQUE_ENABLE,
+                    &[1],
+                );
+                if let Some(&first) = motor_slots.first() {
+                    self.sim_active_slot = first;
+                }
+                let start_label = match strategy {
+                    HomingStrategy::MaxStop => "Sweeping CW toward Max hard-stop…",
+                    HomingStrategy::MinStopZero | HomingStrategy::BothStopsCenter => {
+                        "Sweeping CCW toward Min hard-stop…"
+                    }
+                };
+                self.active_homing = Some(ActiveHomingJob::new(
+                    joint_index,
+                    motor_slots,
+                    gear_ratio,
+                    strategy,
+                    current_limit_a,
+                    speed_rad_s,
+                    margin_deg,
+                ));
+                let _ = self.event_tx.send(UiEvent::HomingProgress {
+                    joint_index,
+                    phase: format!("{start_label} (I_lim {current_limit_a:.2} A)"),
+                    found_min_deg: None,
+                    found_max_deg: None,
+                });
+            }
+            WorkerCommand::AbortJointHoming {
+                node_id,
+                joint_index,
+                motor_slots,
+            } => {
+                self.active_homing = None;
+                for &slot in &motor_slots {
+                    if slot < self.sim_motor_target_vel.len() {
+                        self.sim_motor_target_vel[slot] = 0.0;
+                        self.sim_motor_open_loop[slot] = false;
+                    }
+                }
+                if let Some(client) = &mut self.client {
+                    let _ = client.set_goal_velocity(node_id, 0.0);
+                }
+                let _ = self.event_tx.send(UiEvent::HomingComplete {
+                    joint_index,
+                    success: false,
+                    homing_offset_rad: 0.0,
+                    min_limit_deg: -180.0,
+                    max_limit_deg: 180.0,
+                    message: "Auto-homing aborted by user.".to_string(),
+                });
+            }
+            WorkerCommand::SetJointHoming {
+                node_id,
+                motor_slot,
+                homing_offset_rad,
+                min_limit_rad,
+                max_limit_rad,
+            } => {
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_HOMING_OFFSET,
+                    &homing_offset_rad.to_le_bytes(),
+                );
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_MIN_POSITION_LIMIT,
+                    &min_limit_rad.to_le_bytes(),
+                );
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_MAX_POSITION_LIMIT,
+                    &max_limit_rad.to_le_bytes(),
+                );
+                if motor_slot < 4 {
+                    let bank_home = registers::REG_MOTOR0_BASE + (motor_slot as u16) * 0x20 + 0x18;
+                    let _ = write_bytes_to_target(
+                        &mut self.client,
+                        &mut self.sim_table,
+                        node_id,
+                        bank_home,
+                        &homing_offset_rad.to_le_bytes(),
+                    );
+                }
+            }
             WorkerCommand::Shutdown => {}
         }
     }
@@ -2333,6 +2889,49 @@ impl WorkerState {
             } else {
                 self.sim_motor_vel[slot] *= 0.95;
                 self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * 0.016;
+            }
+        }
+        if let Some(mut job) = self.active_homing.take() {
+            if let Some((offset_rad, min_deg, max_deg, msg)) = job.step_sim(
+                0.016,
+                &mut self.sim_motor_pos,
+                &mut self.sim_motor_vel,
+                &mut self.sim_motor_target_pos,
+                &mut self.sim_motor_target_vel,
+                &mut self.sim_motor_vel_mode,
+                &self.event_tx,
+            ) {
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    1,
+                    registers::REG_HOMING_OFFSET,
+                    &offset_rad.to_le_bytes(),
+                );
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    1,
+                    registers::REG_MIN_POSITION_LIMIT,
+                    &min_deg.to_radians().to_le_bytes(),
+                );
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    1,
+                    registers::REG_MAX_POSITION_LIMIT,
+                    &max_deg.to_radians().to_le_bytes(),
+                );
+                let _ = self.event_tx.send(UiEvent::HomingComplete {
+                    joint_index: job.joint_index,
+                    success: true,
+                    homing_offset_rad: offset_rad,
+                    min_limit_deg: min_deg,
+                    max_limit_deg: max_deg,
+                    message: msg,
+                });
+            } else {
+                self.active_homing = Some(job);
             }
         }
         let active = self.sim_active_slot.min(m_count - 1);
