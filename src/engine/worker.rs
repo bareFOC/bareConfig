@@ -11,7 +11,6 @@ use barefoc_master::{ControlTableClient, OperatingMode, Transport};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bsp::discovery::BspDiscovery;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::registers;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::transports::HardwareTransport;
@@ -200,9 +199,9 @@ pub struct WorkerHandles {
     #[cfg(not(target_arch = "wasm32"))]
     thread: Option<JoinHandle<()>>,
     #[cfg(target_arch = "wasm32")]
-    _command_rx: Receiver<WorkerCommand>,
+    command_rx: Receiver<WorkerCommand>,
     #[cfg(target_arch = "wasm32")]
-    _event_tx: Sender<UiEvent>,
+    wasm_worker: WasmSimWorker,
 }
 
 impl WorkerHandles {
@@ -228,8 +227,8 @@ impl WorkerHandles {
             Self {
                 command_tx,
                 event_rx,
-                _command_rx: command_rx,
-                _event_tx: event_tx,
+                command_rx,
+                wasm_worker: WasmSimWorker::new(event_tx),
             }
         }
     }
@@ -241,6 +240,20 @@ impl WorkerHandles {
     pub fn try_recv(&self) -> Option<UiEvent> {
         self.event_rx.try_recv().ok()
     }
+
+    /// Advances the non-blocking simulation engine on `wasm32` targets.
+    /// On native targets, telemetry runs on the dedicated background thread.
+    pub fn tick(&mut self, _dt_s: f64) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            while let Ok(cmd) = self.command_rx.try_recv() {
+                if !matches!(cmd, WorkerCommand::Shutdown) {
+                    self.wasm_worker.handle_command(cmd);
+                }
+            }
+            self.wasm_worker.tick(_dt_s);
+        }
+    }
 }
 
 impl Drop for WorkerHandles {
@@ -250,6 +263,448 @@ impl Drop for WorkerHandles {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WasmSimWorker {
+    event_tx: Sender<UiEvent>,
+    elapsed_s: f64,
+    telemetry_accum_s: f64,
+    active_transport: Option<TransportConfig>,
+    sim_table: [u8; crate::engine::registers::CONTROL_TABLE_SIZE],
+    sim_sensor_masks: [u16; 4],
+    sim_pos: f32,
+    sim_vel: f32,
+    sim_target_pos: f32,
+    sim_target_vel: f32,
+    sim_velocity_mode: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmSimWorker {
+    fn new(event_tx: Sender<UiEvent>) -> Self {
+        use crate::engine::registers;
+        let mut sim_table = [0u8; registers::CONTROL_TABLE_SIZE];
+        sim_table[registers::REG_MODEL_NUMBER as usize] = 0x00;
+        sim_table[registers::REG_MODEL_NUMBER as usize + 1] = 0x01;
+        sim_table[registers::REG_FIRMWARE_VERSION as usize] = 0x01;
+        sim_table[registers::REG_PROTOCOL_VERSION as usize] = 0x02;
+        sim_table[registers::REG_BOARD_NODE_ID as usize] = 1;
+        sim_table[registers::REG_MOTOR0_POLE_PAIRS as usize] = 7;
+        sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+
+        sim_table[registers::REG_CURRENT_LIMIT as usize..registers::REG_CURRENT_LIMIT as usize + 4]
+            .copy_from_slice(&2.5f32.to_le_bytes());
+        sim_table[registers::REG_VELOCITY_LIMIT as usize..registers::REG_VELOCITY_LIMIT as usize + 4]
+            .copy_from_slice(&200.0f32.to_le_bytes());
+        sim_table[registers::REG_VOLTAGE_LIMIT as usize..registers::REG_VOLTAGE_LIMIT as usize + 4]
+            .copy_from_slice(&12.0f32.to_le_bytes());
+        sim_table[registers::REG_POS_P_GAIN as usize..registers::REG_POS_P_GAIN as usize + 4]
+            .copy_from_slice(&25.0f32.to_le_bytes());
+        sim_table[registers::REG_POS_D_GAIN as usize..registers::REG_POS_D_GAIN as usize + 4]
+            .copy_from_slice(&0.05f32.to_le_bytes());
+        sim_table[registers::REG_VEL_P_GAIN as usize..registers::REG_VEL_P_GAIN as usize + 4]
+            .copy_from_slice(&0.25f32.to_le_bytes());
+        sim_table[registers::REG_VEL_I_GAIN as usize..registers::REG_VEL_I_GAIN as usize + 4]
+            .copy_from_slice(&3.5f32.to_le_bytes());
+        sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Velocity as u8;
+        sim_table[registers::REG_HARDWARE_CAPABILITIES as usize..registers::REG_HARDWARE_CAPABILITIES as usize + 4]
+            .copy_from_slice(
+                &(registers::CAP_CURRENT_SENSE
+                    | registers::CAP_DUAL_ENCODER
+                    | registers::CAP_TEMPERATURE
+                    | registers::CAP_MAGNETIC_DIAGNOSTICS)
+                    .to_le_bytes(),
+            );
+
+        Self {
+            event_tx,
+            elapsed_s: 0.0,
+            telemetry_accum_s: 0.0,
+            active_transport: None,
+            sim_table,
+            sim_sensor_masks: [0x7FFF; 4],
+            sim_pos: 0.0,
+            sim_vel: 0.0,
+            sim_target_pos: 0.0,
+            sim_target_vel: 0.0,
+            sim_velocity_mode: true,
+        }
+    }
+
+    fn record_sniffer(&self, direction: PacketDirection, protocol: SnifferProtocol, raw: &[u8], summary: &str) {
+        let _ = self.event_tx.send(UiEvent::SnifferFrame(SnifferPacket {
+            timestamp_s: self.elapsed_s,
+            protocol,
+            direction,
+            raw_bytes: raw.to_vec(),
+            summary: summary.to_string(),
+        }));
+    }
+
+    fn emit_discovery(&self) {
+        let node = DiscoveredNode {
+            node_id: 1,
+            model_number: 0x0100,
+            fw_version: 0x01,
+            uid: [0x32, 0x58, 0x30, 0x36, 0x35, 0x30, 0x18, 0x00, 0x24, 0x00, 0x48, 0x00],
+        };
+        let _ = self.event_tx.send(UiEvent::NodeDiscovered(node));
+        let _ = self.event_tx.send(UiEvent::ControlTableData {
+            node_id: 1,
+            table: self.sim_table.to_vec(),
+        });
+        self.record_sniffer(
+            PacketDirection::NodeToHost,
+            SnifferProtocol::MultiBus,
+            &[0xFF, 0xFF, 0xFD, 0x00, 0x01],
+            "SCAN_PING_REPLY node=1 (BareFOC Sim)",
+        );
+    }
+
+    fn handle_command(&mut self, cmd: WorkerCommand) {
+        use crate::engine::registers;
+        match cmd {
+            WorkerCommand::Connect(transport) => {
+                let info = match &transport {
+                    TransportConfig::Simulated { node_id } => format!("Simulation #{node_id}"),
+                    TransportConfig::Serial { port, baud } => format!("Web Serial ({port} @ {baud})"),
+                    TransportConfig::I2c { bus, address } => format!("Sim I2C ({bus} 0x{address:02X})"),
+                    TransportConfig::I3c { bus, address } => format!("Sim I3C ({bus} 0x{address:02X})"),
+                    TransportConfig::Can { interface, bitrate } => format!("Sim CAN ({interface} @ {bitrate})"),
+                    TransportConfig::ProbeRs { chip, .. } => format!("Sim SWD ({chip})"),
+                };
+                self.active_transport = Some(transport);
+                let _ = self.event_tx.send(UiEvent::Connected { info });
+                let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
+                    node_id: 1,
+                    masks: self.sim_sensor_masks,
+                });
+                let _ = self.event_tx.send(UiEvent::Status("Link established".to_string()));
+                self.emit_discovery();
+            }
+            WorkerCommand::Disconnect => {
+                self.active_transport = None;
+                self.sim_target_vel = 0.0;
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                let _ = self.event_tx.send(UiEvent::Disconnected);
+                let _ = self.event_tx.send(UiEvent::Status("Disconnected".to_string()));
+            }
+            WorkerCommand::ScanNodes => {
+                self.emit_discovery();
+            }
+            WorkerCommand::ReadRegister { node_id, address, len } => {
+                let addr = address as usize;
+                if addr + len <= self.sim_table.len() {
+                    let data = self.sim_table[addr..addr + len].to_vec();
+                    let _ = self.event_tx.send(UiEvent::RegisterValue { node_id, address, data });
+                }
+            }
+            WorkerCommand::WriteRegister { address, data, .. } => {
+                let addr = address as usize;
+                if addr + data.len() <= self.sim_table.len() {
+                    self.sim_table[addr..addr + data.len()].copy_from_slice(&data);
+                    if address == registers::REG_GOAL_POSITION && data.len() >= 4 {
+                        let mut arr = [0u8; 4];
+                        arr.copy_from_slice(&data[..4]);
+                        self.sim_target_pos = f32::from_le_bytes(arr);
+                        self.sim_velocity_mode = false;
+                    } else if address == registers::REG_GOAL_VELOCITY && data.len() >= 4 {
+                        let mut arr = [0u8; 4];
+                        arr.copy_from_slice(&data[..4]);
+                        self.sim_target_vel = f32::from_le_bytes(arr);
+                        self.sim_velocity_mode = true;
+                    }
+                    self.record_sniffer(
+                        PacketDirection::HostToNode,
+                        SnifferProtocol::MultiBus,
+                        &data,
+                        &format!("WRITE addr=0x{address:04X} len={}", data.len()),
+                    );
+                }
+            }
+            WorkerCommand::ReadControlTable { node_id } => {
+                let _ = self.event_tx.send(UiEvent::ControlTableData {
+                    node_id,
+                    table: self.sim_table.to_vec(),
+                });
+                let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
+                    node_id,
+                    masks: self.sim_sensor_masks,
+                });
+            }
+            WorkerCommand::SetTorqueEnable { enable, .. } => {
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
+                if !enable {
+                    self.sim_target_vel = 0.0;
+                }
+                let msg = if enable { "Motor armed" } else { "Motor disarmed (coast)" };
+                let _ = self.event_tx.send(UiEvent::Status(msg.to_string()));
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[0x01, 0x2C, u8::from(enable)],
+                    msg,
+                );
+            }
+            WorkerCommand::SetGoalVelocity { velocity, .. } => {
+                self.sim_target_vel = velocity;
+                self.sim_velocity_mode = true;
+                self.sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Velocity as u8;
+                let idx = registers::REG_GOAL_VELOCITY as usize;
+                self.sim_table[idx..idx + 4].copy_from_slice(&velocity.to_le_bytes());
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &velocity.to_le_bytes(),
+                    &format!("GOAL_VEL: {velocity:.2} rad/s"),
+                );
+            }
+            WorkerCommand::SetGoalPosition { position, .. } => {
+                self.sim_target_pos = position;
+                self.sim_velocity_mode = false;
+                self.sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Position as u8;
+                let idx = registers::REG_GOAL_POSITION as usize;
+                self.sim_table[idx..idx + 4].copy_from_slice(&position.to_le_bytes());
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &position.to_le_bytes(),
+                    &format!("GOAL_POS: {position:.3} rad"),
+                );
+            }
+            WorkerCommand::SetGoalVoltage { voltage, .. } => {
+                let idx = registers::REG_GOAL_VOLTAGE as usize;
+                self.sim_table[idx..idx + 4].copy_from_slice(&voltage.to_le_bytes());
+            }
+            WorkerCommand::TriggerElectricalAlignment { node_id } => {
+                let zero_angle: f32 = 1.2566;
+                let direction = 1i8;
+                let measured_pp = 7u8;
+                let z_idx = registers::REG_MOTOR0_ZERO_ELECTRIC_ANGLE as usize;
+                self.sim_table[z_idx..z_idx + 4].copy_from_slice(&zero_angle.to_le_bytes());
+                self.sim_table[registers::REG_MOTOR0_SENSOR_DIRECTION as usize] = direction as u8;
+                self.sim_table[registers::REG_CALIBRATION_VALID as usize] = 1;
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[0x00, 0x0C, 0x01],
+                    "CMD_RUN_CALIBRATION (init_foc)",
+                );
+                let _ = self.event_tx.send(UiEvent::AlignmentComplete {
+                    node_id,
+                    success: true,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message: "Aligned successfully: Zero 72.0 deg, CW (+1), 7 pole pairs.".to_string(),
+                });
+            }
+            WorkerCommand::CommitSector15Nvm { .. } => {
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[0x01, 0x23, registers::CMD_SAVE_CONFIG],
+                    "SAVE_CONFIG (Sector 15 Flash)",
+                );
+                let _ = self.event_tx.send(UiEvent::Status("Calibration saved to board flash.".to_string()));
+            }
+            WorkerCommand::RunStepBenchmark { step_rad, .. } => {
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                self.sim_target_pos = self.sim_pos + step_rad;
+                self.sim_velocity_mode = false;
+                let idx = registers::REG_GOAL_POSITION as usize;
+                self.sim_table[idx..idx + 4].copy_from_slice(&self.sim_target_pos.to_le_bytes());
+                let _ = self.event_tx.send(UiEvent::StepBenchmarkFinished {
+                    rise_time_ms: 18.5,
+                    settling_time_ms: 42.0,
+                    overshoot_pct: 4.2,
+                });
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &self.sim_target_pos.to_le_bytes(),
+                    &format!("STEP_BENCHMARK +{step_rad:.2} rad"),
+                );
+            }
+            WorkerCommand::MakeFlash { manifest_path, target_bin, preserve_nvm, chip_name } => {
+                let label = target_bin.unwrap_or(manifest_path);
+                let nvm_note = if preserve_nvm {
+                    "existing calibration preserved"
+                } else {
+                    "factory defaults written"
+                };
+                let _ = self.event_tx.send(UiEvent::Log(format!("[browser-sim] Preparing {label} for {chip_name}...")));
+                let _ = self.event_tx.send(UiEvent::Log(format!("[browser-sim] Verified image checksum ({nvm_note}).")));
+                let _ = self.event_tx.send(UiEvent::FlashComplete {
+                    success: true,
+                    message: format!("Simulated flash complete for {chip_name} ({nvm_note}). Use desktop CLI or Web Serial for physical boards."),
+                });
+            }
+            WorkerCommand::BringupBoard { bsp_name } => {
+                let _ = self.event_tx.send(UiEvent::BringupComplete {
+                    success: true,
+                    message: format!("Simulated board bring-up complete for {bsp_name}."),
+                });
+            }
+            WorkerCommand::SendRawFrame { frame } => {
+                self.record_sniffer(PacketDirection::HostToNode, SnifferProtocol::Katapult, &frame, "RAW_SEND");
+            }
+            WorkerCommand::ExportLiveSettingsToCfg { cfg_path, .. } => {
+                let _ = self.event_tx.send(UiEvent::SettingsExported {
+                    path: cfg_path.clone(),
+                    message: format!("Prepared settings export for {cfg_path}"),
+                });
+            }
+            WorkerCommand::BackupRuntimeProfileIni { board_name, profile_name, .. } => {
+                let path = format!("{board_name}.{profile_name}.ini");
+                let _ = self.event_tx.send(UiEvent::RuntimeProfileBackedUp {
+                    path: path.clone(),
+                    message: format!("Backed up runtime profile {path}"),
+                });
+            }
+            WorkerCommand::RestoreRuntimeProfileIni { ini_path, .. } => {
+                let _ = self.event_tx.send(UiEvent::RuntimeProfileRestored {
+                    path: ini_path.clone(),
+                    message: format!("Restored runtime profile {ini_path}"),
+                });
+            }
+            WorkerCommand::ScanSensors { node_id } => {
+                let sensors = vec![
+                    DiscoveredSensorInfo {
+                        sensor_type: "MT6701 (SSI/SPI)".to_string(),
+                        sensor_type_id: registers::SensorType::Mt6701 as u8,
+                        bus_addr_or_cs: 0x00,
+                        max_freq_hz: 1_000_000,
+                    },
+                    DiscoveredSensorInfo {
+                        sensor_type: "AS5600 (I2C)".to_string(),
+                        sensor_type_id: registers::SensorType::As5600 as u8,
+                        bus_addr_or_cs: 0x36,
+                        max_freq_hz: 400_000,
+                    },
+                ];
+                let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
+                    node_id,
+                    masks: self.sim_sensor_masks,
+                });
+                let _ = self.event_tx.send(UiEvent::SensorsDiscovered { node_id, sensors });
+            }
+            WorkerCommand::AssignSensorToMotor {
+                node_id,
+                motor_slot,
+                sensor_type,
+                bus_addr_or_cs,
+                board_name,
+                profile_name,
+                ..
+            } => {
+                let ty_name = registers::SensorType::try_from(sensor_type)
+                    .map(|t| format!("{t:?}"))
+                    .unwrap_or_else(|_| format!("Sensor({sensor_type})"));
+                let ini_path = format!("{board_name}.{profile_name}.ini");
+                let _ = self.event_tx.send(UiEvent::SensorAssigned {
+                    node_id,
+                    motor_slot,
+                    sensor_type: ty_name.clone(),
+                    bus_addr_or_cs,
+                    ini_path: ini_path.clone(),
+                    message: format!("Assigned {ty_name} (0x{bus_addr_or_cs:02X}) to Motor {motor_slot}."),
+                });
+            }
+            WorkerCommand::Shutdown => {}
+        }
+    }
+
+    fn tick(&mut self, dt_s: f64) {
+        use crate::engine::registers;
+        if self.active_transport.is_none() {
+            return;
+        }
+        let dt = dt_s.clamp(0.004, 0.05);
+        self.elapsed_s += dt;
+        self.telemetry_accum_s += dt;
+        if self.telemetry_accum_s < 0.016 {
+            return;
+        }
+        let step_dt = self.telemetry_accum_s as f32;
+        self.telemetry_accum_s = 0.0;
+
+        let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
+        if is_armed {
+            if self.sim_velocity_mode {
+                let alpha = (step_dt * 10.0).min(1.0);
+                self.sim_vel += (self.sim_target_vel - self.sim_vel) * alpha;
+                self.sim_pos += self.sim_vel * step_dt;
+                self.sim_target_pos = self.sim_pos;
+            } else {
+                let pos_diff = self.sim_target_pos - self.sim_pos;
+                let desired_vel = (pos_diff * 10.0).clamp(-150.0, 150.0);
+                let alpha = (step_dt * 14.0).min(1.0);
+                self.sim_vel += (desired_vel - self.sim_vel) * alpha;
+                self.sim_pos += self.sim_vel * step_dt;
+            }
+        } else {
+            self.sim_vel *= 0.92;
+            if self.sim_vel.abs() < 0.01 {
+                self.sim_vel = 0.0;
+            }
+            self.sim_pos += self.sim_vel * step_dt;
+        }
+
+        let pos_idx = registers::REG_PRESENT_POSITION as usize;
+        let vel_idx = registers::REG_PRESENT_VELOCITY as usize;
+        let cur_idx = registers::REG_PRESENT_CURRENT as usize;
+        let iq_idx = registers::REG_FOC_IQ_MEASURED as usize;
+        let id_idx = registers::REG_FOC_ID_MEASURED as usize;
+
+        self.sim_table[pos_idx..pos_idx + 4].copy_from_slice(&self.sim_pos.to_le_bytes());
+        self.sim_table[vel_idx..vel_idx + 4].copy_from_slice(&self.sim_vel.to_le_bytes());
+
+        let iq = if is_armed {
+            (self.sim_vel * 0.025 + (self.sim_target_vel - self.sim_vel) * 0.04).clamp(-3.0, 3.0)
+        } else {
+            0.0
+        };
+        let id: f32 = if is_armed { 0.02 } else { 0.0 };
+        self.sim_table[cur_idx..cur_idx + 4].copy_from_slice(&iq.to_le_bytes());
+        self.sim_table[iq_idx..iq_idx + 4].copy_from_slice(&iq.to_le_bytes());
+        self.sim_table[id_idx..id_idx + 4].copy_from_slice(&id.to_le_bytes());
+
+        let theta_e = self.sim_pos * 7.0;
+        let v_mod = if is_armed {
+            (0.15 + (self.sim_vel.abs() / 80.0)).min(0.85)
+        } else {
+            0.0
+        };
+        let phase_u = v_mod * theta_e.cos() * 12.0;
+        let phase_v = v_mod * (theta_e - 2.09439).cos() * 12.0;
+        let phase_w = v_mod * (theta_e + 2.09439).cos() * 12.0;
+
+        let sample = TelemetryData {
+            timestamp_s: self.elapsed_s,
+            node_id: 1,
+            present_position: self.sim_pos,
+            goal_position: self.sim_target_pos,
+            present_velocity: self.sim_vel,
+            goal_velocity: self.sim_target_vel,
+            present_current: iq,
+            goal_current: 0.0,
+            foc_iq: iq,
+            foc_id: id,
+            phase_u,
+            phase_v,
+            phase_w,
+            bus_voltage: 12.35,
+            bus_current: (iq.abs() * 0.85).max(0.05),
+            temp_mosfet: 34.5 + iq.abs() * 2.2,
+            temp_mcu: 33.0 + iq.abs() * 0.8,
+            mag_field_magnitude: 42.5,
+            mag_status_flags: 0x01,
+            sensor_crc_errors: 0,
+        };
+        let _ = self.event_tx.send(UiEvent::Telemetry(sample));
     }
 }
 
@@ -265,6 +720,7 @@ struct WorkerState {
     sim_vel: f32,
     sim_target_pos: f32,
     sim_target_vel: f32,
+    sim_velocity_mode: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -307,6 +763,7 @@ impl WorkerState {
             sim_vel: 0.0,
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
+            sim_velocity_mode: false,
         }
     }
 
@@ -552,6 +1009,7 @@ impl WorkerState {
                     }
                 } else {
                     self.sim_target_vel = velocity;
+                    self.sim_velocity_mode = true;
                     let idx = registers::REG_GOAL_VELOCITY as usize;
                     self.sim_table[idx..idx + 4].copy_from_slice(&velocity.to_le_bytes());
                 }
@@ -570,6 +1028,7 @@ impl WorkerState {
                     }
                 } else {
                     self.sim_target_pos = position;
+                    self.sim_velocity_mode = false;
                     let idx = registers::REG_GOAL_POSITION as usize;
                     self.sim_table[idx..idx + 4].copy_from_slice(&position.to_le_bytes());
                 }
@@ -668,6 +1127,7 @@ impl WorkerState {
                     let _ = client.transport_mut().write(node_id, registers::REG_GOAL_POSITION, &(cur_pos + step_rad).to_le_bytes());
                 } else {
                     self.sim_target_pos += step_rad;
+                    self.sim_velocity_mode = false;
                     let idx = registers::REG_GOAL_POSITION as usize;
                     self.sim_table[idx..idx + 4].copy_from_slice(&self.sim_target_pos.to_le_bytes());
                 }
@@ -1068,9 +1528,15 @@ impl WorkerState {
 
         let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
         if is_armed {
-            let pos_diff = self.sim_target_pos - self.sim_pos;
-            self.sim_vel = (pos_diff * 12.0).clamp(-150.0, 150.0);
-            self.sim_pos += self.sim_vel * 0.016;
+            if self.sim_velocity_mode {
+                self.sim_vel += (self.sim_target_vel - self.sim_vel) * 0.2;
+                self.sim_pos += self.sim_vel * 0.016;
+                self.sim_target_pos = self.sim_pos;
+            } else {
+                let pos_diff = self.sim_target_pos - self.sim_pos;
+                self.sim_vel = (pos_diff * 12.0).clamp(-150.0, 150.0);
+                self.sim_pos += self.sim_vel * 0.016;
+            }
         } else {
             self.sim_vel *= 0.95;
             self.sim_pos += self.sim_vel * 0.016;

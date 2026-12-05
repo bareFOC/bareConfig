@@ -1,9 +1,8 @@
-//! Responsive Home Hub for bareConfig Workbench.
+//! Stage 1: Unified Connect & Board Selection View for bareConfig.
 //!
-//! Dynamically populates board presets from `bareFOC/examples/*/barefoc.cfg`
-//! (local or fetched live from GitHub) and auto-detected adapters/probes,
-//! adapting between a 220px sidebar (>= 900px) and stacked layout (< 900px)
-//! with fluid 1-3 column board preset cards.
+//! Provides a calm, opinionated entry point with two unmistakable starting paths
+//! (Offline Simulation vs. Physical Hardware), clean board preset cards, and
+//! progressive disclosure for manual bus parameters and custom board creation.
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use crate::bsp::discovery::DiscoveredBoard;
@@ -15,7 +14,9 @@ pub enum HomeAction {
     None,
     RefreshAdapters,
     SyncFromGithub,
+    StartSimulation,
     Connect { transport: usize, port: String, baud: u32 },
+    SelectBoard { board_name: String },
     OpenBarefocProject { cfg_path: String },
     OpenBarebootTarget { cfg_path: String },
     OpenBoardCfg {
@@ -24,6 +25,7 @@ pub enum HomeAction {
         board_name: String,
     },
     LaunchSetup { board_id: Option<String> },
+    LaunchCalibrate,
     LaunchStudio,
     NewProject {
         is_bareboot: bool,
@@ -38,6 +40,7 @@ pub struct HomeState {
     pub selected_baud: u32,
     /// 0 = Simulation, 1 = UART Serial, 2 = I2C Bus, 3 = I3C Bus, 4 = CAN Bus, 5 = probe-rs SWD
     pub selected_transport: usize,
+    pub show_manual_bus: bool,
 
     pub new_project_modal_open: bool,
     pub new_project_is_bareboot: bool,
@@ -56,6 +59,7 @@ impl Default for HomeState {
             selected_port: "/dev/ttyACM0".to_string(),
             selected_baud: 250000,
             selected_transport: 1,
+            show_manual_bus: false,
 
             new_project_modal_open: false,
             new_project_is_bareboot: false,
@@ -92,9 +96,6 @@ impl HomeState {
             } else {
                 "stm32h5"
             };
-            // Emit the unified `[communication host]` port schema. `protocol` drives
-            // BareBoot's compile-time `host_i2c` / `host_i3c` transport selection;
-            // `address` is the static 7-bit I2C address provisioned into BBADDR01.
             let addr = self.new_project_static_addr.clamp(0x08, 0x77);
             let bus = self.new_project_bus.to_ascii_lowercase();
             let comm = match bus.as_str() {
@@ -147,62 +148,151 @@ cs_pin: !PA11
             )
         }
     }
-    /// Renders the responsive Home Hub.
+
+    /// Renders Stage 1: Connect Your Motor Controller.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         ui: &mut Ui,
         theme: &ThemeMode,
         discovered_boards: &[DiscoveredBoard],
         detected_adapters: &[DetectedAdapter],
+        selected_board_name: &str,
+        is_connected: bool,
+        node_verified: bool,
+        connection_info: &str,
         github_syncing: bool,
     ) -> HomeAction {
         let mut action = HomeAction::None;
-        let is_compact = ui.available_width() < 900.0;
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
 
-        if is_compact {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        if let Some(a) = self.render_connection_panel(ui, theme, detected_adapters, true) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    // Stage Header
+                    ui.horizontal_wrapped(|ui| {
+                        icons::render_icon(ui, "link", 22.0, theme.primary());
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Connect Your Motor Controller")
+                                .size(20.0)
+                                .strong()
+                                .color(text_main),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Start immediately with Offline Simulation or connect your physical BareFOC board, then select your board preset.")
+                            .size(13.0)
+                            .color(text_muted),
+                    );
+                    ui.add_space(12.0);
+
+                    // Next-step readiness banner when already connected & verified
+                    if is_connected && node_verified {
+                        Frame::new()
+                            .fill(theme.base_200())
+                            .stroke(Stroke::new(1.0, theme.success()))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    icons::render_icon(ui, "check-circle", 18.0, theme.success());
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Connected & verified ({connection_info})"))
+                                                .size(13.5)
+                                                .strong()
+                                                .color(theme.success()),
+                                        );
+                                        ui.label(
+                                            RichText::new("Your actuator is responding. Continue to calibrate or jump straight into Drive & Tune.")
+                                                .size(12.0)
+                                                .color(text_muted),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let cal_btn = egui::Button::new(
+                                            RichText::new("Continue to 3. Calibrate")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(theme.primary_content()),
+                                        )
+                                        .fill(theme.primary())
+                                        .stroke(Stroke::new(1.0, theme.primary()))
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add_sized([185.0, 36.0], cal_btn).clicked() {
+                                            action = HomeAction::LaunchCalibrate;
+                                        }
+
+                                        let flash_btn = egui::Button::new(
+                                            RichText::new("2. Board & Flash").size(12.5).color(text_main),
+                                        )
+                                        .fill(theme.base_100())
+                                        .stroke(Stroke::new(1.0, theme.base_300()))
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add_sized([132.0, 36.0], flash_btn).clicked() {
+                                            action = HomeAction::LaunchSetup { board_id: None };
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(12.0);
+                    }
+
+                    // Section 1: Two Clear Connection Cards
+                    let avail_w = ui.available_width().max(300.0);
+                    let two_col = avail_w >= 740.0;
+                    if two_col {
+                        let col_w = ((avail_w - 12.0) / 2.0).max(260.0);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
+                                if let Some(a) = self.render_simulation_card(
+                                    ui,
+                                    theme,
+                                    is_connected && connection_info.to_ascii_lowercase().contains("sim"),
+                                ) {
+                                    action = a;
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
+                                if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters) {
+                                    action = a;
+                                }
+                            });
+                        });
+                    } else {
+                        if let Some(a) = self.render_simulation_card(
+                            ui,
+                            theme,
+                            is_connected && connection_info.to_ascii_lowercase().contains("sim"),
+                        ) {
                             action = a;
                         }
                         ui.add_space(10.0);
-                        if let Some(a) = self.render_boards_grid(ui, theme, discovered_boards, github_syncing) {
+                        if let Some(a) = self.render_hardware_card(ui, theme, detected_adapters) {
                             action = a;
                         }
-                    });
+                    }
+
+                    ui.add_space(16.0);
+
+                    // Section 2: Board Presets Grid
+                    if let Some(a) = self.render_boards_grid(
+                        ui,
+                        theme,
+                        discovered_boards,
+                        selected_board_name,
+                        github_syncing,
+                    ) {
+                        action = a;
+                    }
                 });
-        } else {
-            let full_h = ui.available_height();
-            let sidebar_inner_h = (full_h - 26.0).max(200.0);
-            ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(theme.base_200())
-                    .stroke(Stroke::new(1.0, theme.base_300()))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(220.0);
-                        ui.set_min_height(sidebar_inner_h);
-                        if let Some(a) = self.render_connection_panel(ui, theme, detected_adapters, false) {
-                            action = a;
-                        }
-                    });
-
-                ui.add_space(10.0);
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(full_h)
-                    .show(ui, |ui| {
-                        ui.set_min_height(full_h);
-                        if let Some(a) = self.render_boards_grid(ui, theme, discovered_boards, github_syncing) {
-                            action = a;
-                        }
-                    });
             });
-        }
 
         if let Some(a) = self.render_new_project_modal(ui, theme) {
             action = a;
@@ -211,43 +301,137 @@ cs_pin: !PA11
         action
     }
 
-    fn render_connection_panel(
+    fn render_simulation_card(
         &mut self,
         ui: &mut Ui,
         theme: &ThemeMode,
-        detected_adapters: &[DetectedAdapter],
-        compact: bool,
+        sim_active: bool,
     ) -> Option<HomeAction> {
         let mut action = None;
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
-        let accent_cyan = theme.accent_barefoc();
+
+        Frame::new()
+            .fill(theme.base_200())
+            .stroke(Stroke::new(
+                if sim_active { 1.5 } else { 1.0 },
+                if sim_active { theme.primary() } else { theme.base_300() },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::render_icon(ui, "play", 18.0, theme.primary());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Try Offline Simulation").size(15.0).strong().color(text_main));
+                    if sim_active {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Active").size(12.0).strong().color(theme.success()));
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Explore calibration, safe jog, velocity/position drive, oscilloscope, and PID tuning immediately with a virtual BareFOC actuator.")
+                        .size(12.5)
+                        .color(text_muted),
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let label = if sim_active {
+                        "Restart Simulation"
+                    } else {
+                        "Start Offline Simulation"
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(13.0)
+                            .strong()
+                            .color(if sim_active { text_main } else { theme.primary_content() }),
+                    )
+                    .fill(if sim_active { theme.base_100() } else { theme.primary() })
+                    .stroke(Stroke::new(1.0, if sim_active { theme.base_300() } else { theme.primary() }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([180.0, 36.0], btn).clicked() {
+                        action = Some(HomeAction::StartSimulation);
+                    }
+
+                    if sim_active {
+                        let drive_btn = egui::Button::new(
+                            RichText::new("Open Drive & Tune").size(12.5).color(text_main),
+                        )
+                        .fill(theme.base_100())
+                        .stroke(Stroke::new(1.0, theme.base_300()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([145.0, 36.0], drive_btn).clicked() {
+                            action = Some(HomeAction::LaunchStudio);
+                        }
+                    }
+                });
+            });
+
+        action
+    }
+
+    fn render_hardware_card(
+        &mut self,
+        ui: &mut Ui,
+        theme: &ThemeMode,
+        detected_adapters: &[DetectedAdapter],
+    ) -> Option<HomeAction> {
+        let mut action = None;
+        let text_main = theme.base_content();
+        let text_muted = theme.text_muted();
         let border_subtle = theme.base_300();
 
-        let mut inner = |ui: &mut Ui, action: &mut Option<HomeAction>| {
-            ui.vertical(|ui| {
+        Frame::new()
+            .fill(theme.base_200())
+            .stroke(Stroke::new(1.0, border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    icons::render_icon(ui, "link", 16.0, accent_cyan);
+                    icons::render_icon(ui, "link", 18.0, theme.accent_barefoc());
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Hardware Connection").size(14.0).strong().color(text_main));
+                    ui.label(RichText::new("Connect Physical Hardware").size(15.0).strong().color(text_main));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_sized([68.0, 28.0], egui::Button::new(RichText::new("Refresh").size(11.5))).clicked() {
-                            *action = Some(HomeAction::RefreshAdapters);
+                        let refresh_btn = egui::Button::new(RichText::new("Refresh").size(12.0).color(text_main))
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, border_subtle))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([72.0, 28.0], refresh_btn).clicked() {
+                            action = Some(HomeAction::RefreshAdapters);
                         }
                     });
                 });
 
                 ui.add_space(6.0);
                 if detected_adapters.is_empty() {
+                    #[cfg(target_arch = "wasm32")]
+                    let empty_hint = "Browser mode runs Offline Simulation out of the box. For native USB Serial, I2C/I3C, SocketCAN, or SWD probes, run the desktop binary or open Manual Bus Settings below.";
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let empty_hint = "No USB Serial, CAN, I2C, or SWD probes detected yet. Plug in your adapter and click Refresh, or expand Manual Bus Settings.";
+
+                    ui.label(RichText::new(empty_hint).size(12.5).color(text_muted));
+                } else {
                     ui.label(
-                        RichText::new("No USB/SWD adapters detected (Simulation ready).")
-                            .size(11.5)
+                        RichText::new("Detected adapters (click to connect):")
+                            .size(12.0)
                             .color(text_muted),
                     );
-                } else {
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for adapter in detected_adapters.iter().take(4) {
-                            if ui.selectable_label(self.selected_port == adapter.path_or_id, &adapter.label).clicked() {
+                        for adapter in detected_adapters.iter().take(6) {
+                            let btn = egui::Button::new(
+                                RichText::new(&adapter.label).size(12.5).strong().color(text_main),
+                            )
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, border_subtle))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_sized([0.0, 32.0], btn).clicked() {
                                 self.selected_port = adapter.path_or_id.clone();
                                 self.selected_transport = match adapter.kind {
                                     AdapterKind::Serial => 1,
@@ -256,92 +440,90 @@ cs_pin: !PA11
                                     AdapterKind::Can => 4,
                                     AdapterKind::ProbeRs => 5,
                                 };
+                                action = Some(HomeAction::Connect {
+                                    transport: self.selected_transport,
+                                    port: self.selected_port.clone(),
+                                    baud: self.selected_baud,
+                                });
                             }
                         }
                     });
                 }
 
-                ui.add_space(6.0);
-                let field_w = if compact { 200.0 } else { 196.0 };
+                ui.add_space(10.0);
+                let toggle_label = if self.show_manual_bus {
+                    "Hide Manual Bus Settings"
+                } else {
+                    "Manual Bus Settings (UART / I2C / CAN / SWD)"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(toggle_label).size(12.0).color(theme.info()))
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, border_subtle))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    self.show_manual_bus = !self.show_manual_bus;
+                }
 
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("home_quick_transport_cb")
-                        .selected_text(match self.selected_transport {
-                            0 => "Simulation (Offline Demo)",
-                            1 => "USB Serial (UART)",
-                            2 => "I2C Bus",
-                            3 => "I3C Bus",
-                            4 => "CAN Bus",
-                            5 => "SWD Probe (probe-rs)",
-                            _ => "Unknown",
-                        })
-                        .width(field_w)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.selected_transport, 0, "Simulation (Offline Demo)");
-                            ui.selectable_value(&mut self.selected_transport, 1, "USB Serial (UART)");
-                            ui.selectable_value(&mut self.selected_transport, 2, "I2C Bus");
-                            ui.selectable_value(&mut self.selected_transport, 3, "I3C Bus");
-                            ui.selectable_value(&mut self.selected_transport, 4, "CAN Bus");
-                            ui.selectable_value(&mut self.selected_transport, 5, "SWD Probe (probe-rs)");
-                        });
-
-                    if self.selected_transport != 0 {
-                        ui.add(egui::TextEdit::singleline(&mut self.selected_port).desired_width(field_w));
-                    }
-
-                    if self.selected_transport == 1 {
-                        egui::ComboBox::from_id_salt("home_quick_baud_cb")
-                            .selected_text(format!("{} baud", self.selected_baud))
-                            .width(field_w)
+                if self.show_manual_bus {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("home_quick_transport_cb")
+                            .selected_text(match self.selected_transport {
+                                0 => "Simulation (Offline)",
+                                1 => "USB Serial (UART)",
+                                2 => "I2C Bus",
+                                3 => "I3C Bus",
+                                4 => "CAN Bus",
+                                5 => "SWD Probe (probe-rs)",
+                                _ => "Unknown",
+                            })
+                            .width(180.0)
                             .show_ui(ui, |ui| {
-                                for b in [115200, 250000, 500000, 921600, 1000000, 2000000] {
-                                    ui.selectable_value(&mut self.selected_baud, b, format!("{b} baud"));
-                                }
+                                ui.selectable_value(&mut self.selected_transport, 0, "Simulation (Offline)");
+                                ui.selectable_value(&mut self.selected_transport, 1, "USB Serial (UART)");
+                                ui.selectable_value(&mut self.selected_transport, 2, "I2C Bus");
+                                ui.selectable_value(&mut self.selected_transport, 3, "I3C Bus");
+                                ui.selectable_value(&mut self.selected_transport, 4, "CAN Bus");
+                                ui.selectable_value(&mut self.selected_transport, 5, "SWD Probe (probe-rs)");
                             });
-                    }
-                });
 
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let connect_btn = egui::Button::new(
-                        RichText::new("Connect").size(13.0).strong().color(theme.primary_content()),
-                    )
-                    .fill(theme.primary())
-                    .stroke(Stroke::new(1.0, theme.primary()))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([120.0, 36.0], connect_btn).clicked() {
-                        *action = Some(HomeAction::Connect {
-                            transport: self.selected_transport,
-                            port: self.selected_port.clone(),
-                            baud: self.selected_baud,
-                        });
-                    }
+                        if self.selected_transport != 0 {
+                            ui.add(egui::TextEdit::singleline(&mut self.selected_port).desired_width(150.0));
+                        }
 
-                    let new_foc_btn = egui::Button::new(
-                        RichText::new("New Board").size(12.5).color(text_main),
-                    )
-                    .fill(theme.base_100())
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([96.0, 36.0], new_foc_btn).clicked() {
-                        self.new_project_modal_open = true;
-                    }
-                });
+                        if self.selected_transport == 1 {
+                            egui::ComboBox::from_id_salt("home_quick_baud_cb")
+                                .selected_text(format!("{} baud", self.selected_baud))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for b in [115200, 250000, 500000, 921600, 1000000, 2000000] {
+                                        ui.selectable_value(&mut self.selected_baud, b, format!("{b} baud"));
+                                    }
+                                });
+                        }
+
+                        let connect_btn = egui::Button::new(
+                            RichText::new("Connect").size(12.5).strong().color(theme.primary_content()),
+                        )
+                        .fill(theme.primary())
+                        .stroke(Stroke::new(1.0, theme.primary()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([92.0, 30.0], connect_btn).clicked() {
+                            action = Some(HomeAction::Connect {
+                                transport: self.selected_transport,
+                                port: self.selected_port.clone(),
+                                baud: self.selected_baud,
+                            });
+                        }
+                    });
+                }
             });
-        };
-
-        if compact {
-            Frame::new()
-                .fill(theme.base_200())
-                .stroke(Stroke::new(1.0, border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    inner(ui, &mut action);
-                });
-        } else {
-            inner(ui, &mut action);
-        }
 
         action
     }
@@ -351,6 +533,7 @@ cs_pin: !PA11
         ui: &mut Ui,
         theme: &ThemeMode,
         discovered_boards: &[DiscoveredBoard],
+        selected_board_name: &str,
         github_syncing: bool,
     ) -> Option<HomeAction> {
         let mut action = None;
@@ -362,42 +545,53 @@ cs_pin: !PA11
 
         ui.vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
-                icons::render_icon(ui, "cpu", 20.0, accent_cyan);
+                icons::render_icon(ui, "cpu", 18.0, accent_cyan);
                 ui.add_space(4.0);
-                ui.heading(
-                    RichText::new("BareFOC Boards & Examples")
-                        .size(19.0)
+                ui.label(
+                    RichText::new("Board Presets")
+                        .size(16.0)
                         .strong()
                         .color(text_main),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let sync_label = if github_syncing {
-                        "Syncing..."
+                        "Syncing GitHub..."
                     } else {
-                        "Sync from GitHub"
+                        "Sync GitHub Presets"
                     };
                     let sync_btn = egui::Button::new(
-                        RichText::new(sync_label).size(12.5).color(text_main),
+                        RichText::new(sync_label).size(12.0).color(text_main),
                     )
                     .fill(bg_card)
                     .stroke(Stroke::new(1.0, border_subtle))
                     .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(128.0, 34.0));
+                    .min_size(Vec2::new(136.0, 32.0));
                     if ui.add_enabled(!github_syncing, sync_btn).clicked() {
                         action = Some(HomeAction::SyncFromGithub);
+                    }
+
+                    let new_btn = egui::Button::new(
+                        RichText::new("+ Custom Board").size(12.0).strong().color(text_main),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(118.0, 32.0));
+                    if ui.add(new_btn).clicked() {
+                        self.new_project_modal_open = true;
                     }
                 });
             });
 
             ui.label(
-                RichText::new("Discovered from bareFOC/examples/*/barefoc.cfg.")
+                RichText::new("Pick the hardware profile matching your board. Its MCU, pinout, and safety limits automatically configure Stage 2.")
                     .size(12.5)
                     .color(text_muted),
             );
             ui.add_space(10.0);
 
             if discovered_boards.is_empty() {
-                ui.label(RichText::new("No boards discovered yet.").size(13.0).color(text_muted));
+                ui.label(RichText::new("Loading board presets...").size(13.0).color(text_muted));
                 return;
             }
 
@@ -410,6 +604,7 @@ cs_pin: !PA11
                 ui.horizontal(|ui| {
                     for entry in row {
                         let cfg = &entry.config;
+                        let is_selected = cfg.board.name == selected_board_name;
                         let driver_str = cfg
                             .motor_driver
                             .values()
@@ -428,56 +623,78 @@ cs_pin: !PA11
 
                         Frame::new()
                             .fill(bg_card)
-                            .stroke(Stroke::new(1.0, border_subtle))
+                            .stroke(Stroke::new(
+                                if is_selected { 1.5 } else { 1.0 },
+                                if is_selected { theme.primary() } else { border_subtle },
+                            ))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(12))
+                            .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
-                                ui.set_width((card_w - 26.0).max(180.0));
+                                ui.set_width((card_w - 30.0).max(180.0));
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        icons::render_icon(ui, "cpu", 18.0, accent_cyan);
                                         ui.label(RichText::new(&cfg.board.name).size(14.5).strong().color(text_main));
                                         ui.label(
                                             RichText::new(&cfg.board.mcu)
-                                                .size(12.0)
-                                                .strong()
+                                                .monospace()
+                                                .size(11.5)
                                                 .color(accent_cyan),
                                         );
+                                        if is_selected {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new("Selected").size(11.5).strong().color(theme.success()));
+                                            });
+                                        }
                                     });
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(&cfg.board.description).size(12.0).color(text_muted));
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "Driver: {driver_str} | Sensor: {sensor_str} | PP: {} | Max: {:.1}V",
+                                            "{driver_str}  ·  {sensor_str}  ·  {} PP  ·  Max {:.0}V",
                                             cfg.defaults.pole_pairs,
                                             cfg.safety.max_voltage_v
                                         ))
+                                        .monospace()
                                         .size(11.5)
                                         .color(text_muted),
                                     );
-                                    ui.add_space(8.0);
+                                    ui.add_space(10.0);
                                     ui.horizontal_wrapped(|ui| {
+                                        let select_label = if is_selected {
+                                            "Configure & Flash"
+                                        } else {
+                                            "Use This Board"
+                                        };
                                         let open_btn = egui::Button::new(
-                                            RichText::new("Open Setup").size(12.5).strong().color(theme.primary_content()),
+                                            RichText::new(select_label)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(if is_selected { theme.primary_content() } else { text_main }),
                                         )
-                                        .fill(theme.primary())
-                                        .stroke(Stroke::new(1.0, theme.primary()))
+                                        .fill(if is_selected { theme.primary() } else { theme.base_100() })
+                                        .stroke(Stroke::new(1.0, if is_selected { theme.primary() } else { border_subtle }))
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([104.0, 34.0], open_btn).clicked() {
-                                            action = Some(HomeAction::LaunchSetup {
-                                                board_id: Some(cfg.board.name.clone()),
-                                            });
+                                        if ui.add_sized([124.0, 32.0], open_btn).clicked() {
+                                            if is_selected {
+                                                action = Some(HomeAction::LaunchSetup {
+                                                    board_id: Some(cfg.board.name.clone()),
+                                                });
+                                            } else {
+                                                action = Some(HomeAction::SelectBoard {
+                                                    board_name: cfg.board.name.clone(),
+                                                });
+                                            }
                                         }
 
                                         if entry.path.is_some() || entry.raw_cfg.is_some() {
                                             let edit_btn = egui::Button::new(
-                                                RichText::new("Edit Config").size(12.5).color(text_main),
+                                                RichText::new("Edit .cfg").size(12.0).color(text_muted),
                                             )
                                             .fill(theme.base_100())
                                             .stroke(Stroke::new(1.0, border_subtle))
                                             .corner_radius(CornerRadius::same(6));
-                                            if ui.add_sized([96.0, 34.0], edit_btn).clicked() {
+                                            if ui.add_sized([78.0, 32.0], edit_btn).clicked() {
                                                 action = Some(HomeAction::OpenBoardCfg {
                                                     cfg_path: if path_str.is_empty() { None } else { Some(path_str.clone()) },
                                                     raw_cfg: entry.raw_cfg.clone(),
@@ -505,107 +722,107 @@ cs_pin: !PA11
         let text_muted = theme.text_muted();
         let border_subtle = theme.base_300();
 
-        egui::Window::new("Create New Project")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            ui.set_width(360.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Project Type:").color(text_muted));
-                ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (barefoc.cfg)");
-                ui.radio_value(&mut self.new_project_is_bareboot, true, "BareBOOT (bareboot.cfg)");
-            });
-            ui.add_space(8.0);
-            egui::Grid::new("new_project_modal_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(14.0, 8.0))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Project Name:").color(text_muted));
-                    ui.text_edit_singleline(&mut self.new_project_name);
-                    ui.end_row();
+        egui::Window::new("Create Custom Board Config")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Project Type:").color(text_muted));
+                    ui.radio_value(&mut self.new_project_is_bareboot, false, "BareFOC (Motor)");
+                    ui.radio_value(&mut self.new_project_is_bareboot, true, "BareBOOT (Bootloader)");
+                });
+                ui.add_space(8.0);
+                egui::Grid::new("new_project_modal_grid")
+                    .num_columns(2)
+                    .spacing(Vec2::new(14.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Board Name:").color(text_muted));
+                        ui.text_edit_singleline(&mut self.new_project_name);
+                        ui.end_row();
 
-                    ui.label(RichText::new("Target MCU:").color(text_muted));
-                    egui::ComboBox::from_id_salt("modal_mcu_select")
-                        .selected_text(&self.new_project_chip)
-                        .show_ui(ui, |ui| {
-                            for chip in ["stm32h503kbu6", "stm32f405rg", "stm32g431cb", "ch32v203c8t6", "rp2350"] {
-                                ui.selectable_value(&mut self.new_project_chip, chip.to_string(), chip);
-                            }
-                        });
-                    ui.end_row();
-
-                    if self.new_project_is_bareboot {
-                        ui.label(RichText::new("Boot Transport:").color(text_muted));
-                        egui::ComboBox::from_id_salt("modal_boot_bus_select")
-                            .selected_text(&self.new_project_bus)
+                        ui.label(RichText::new("Target MCU:").color(text_muted));
+                        egui::ComboBox::from_id_salt("modal_mcu_select")
+                            .selected_text(&self.new_project_chip)
                             .show_ui(ui, |ui| {
-                                for bus in ["uart", "i2c", "i3c", "can", "usb"] {
-                                    ui.selectable_value(&mut self.new_project_bus, bus.to_string(), bus);
+                                for chip in ["stm32h503kbu6", "stm32f405rg", "stm32g431cb", "ch32v203c8t6", "rp2350"] {
+                                    ui.selectable_value(&mut self.new_project_chip, chip.to_string(), chip);
                                 }
                             });
                         ui.end_row();
 
-                        if matches!(self.new_project_bus.as_str(), "i2c" | "i3c") {
-                            ui.label(RichText::new("Static Address:").color(text_muted));
-                            ui.horizontal(|ui| {
-                                let mut addr = self.new_project_static_addr as i32;
-                                if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
-                                    self.new_project_static_addr = addr as u8;
-                                }
-                                ui.label(RichText::new("7-bit, BBADDR01 slot").size(11.0).color(text_muted));
-                            });
+                        if self.new_project_is_bareboot {
+                            ui.label(RichText::new("Boot Transport:").color(text_muted));
+                            egui::ComboBox::from_id_salt("modal_boot_bus_select")
+                                .selected_text(&self.new_project_bus)
+                                .show_ui(ui, |ui| {
+                                    for bus in ["uart", "i2c", "i3c", "can", "usb"] {
+                                        ui.selectable_value(&mut self.new_project_bus, bus.to_string(), bus);
+                                    }
+                                });
+                            ui.end_row();
+
+                            if matches!(self.new_project_bus.as_str(), "i2c" | "i3c") {
+                                ui.label(RichText::new("Static Address:").color(text_muted));
+                                ui.horizontal(|ui| {
+                                    let mut addr = self.new_project_static_addr as i32;
+                                    if ui.add(egui::DragValue::new(&mut addr).range(0x08..=0x77).hexadecimal(2, false, true)).changed() {
+                                        self.new_project_static_addr = addr as u8;
+                                    }
+                                    ui.label(RichText::new("7-bit I2C address").size(11.0).color(text_muted));
+                                });
+                                ui.end_row();
+                            }
+                        } else {
+                            ui.label(RichText::new("Gate Driver:").color(text_muted));
+                            egui::ComboBox::from_id_salt("modal_gate_drv_select")
+                                .selected_text(&self.new_project_driver)
+                                .show_ui(ui, |ui| {
+                                    for drv in ["drv8311", "drv8301", "3pwm", "6pwm"] {
+                                        ui.selectable_value(&mut self.new_project_driver, drv.to_string(), drv);
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Rotor Sensor:").color(text_muted));
+                            egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
+                                .selected_text(&self.new_project_sensor)
+                                .show_ui(ui, |ui| {
+                                    for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf", "sensorless_ortega", "sensorless_hfi"] {
+                                        ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
+                                    }
+                                });
                             ui.end_row();
                         }
-                    } else {
-                        ui.label(RichText::new("Gate Driver:").color(text_muted));
-                        egui::ComboBox::from_id_salt("modal_gate_drv_select")
-                            .selected_text(&self.new_project_driver)
-                            .show_ui(ui, |ui| {
-                                for drv in ["drv8311", "drv8301", "3pwm", "6pwm"] {
-                                    ui.selectable_value(&mut self.new_project_driver, drv.to_string(), drv);
-                                }
-                            });
-                        ui.end_row();
+                    });
 
-                        ui.label(RichText::new("Rotor Sensor:").color(text_muted));
-                        egui::ComboBox::from_id_salt("modal_rotor_sensor_select")
-                            .selected_text(&self.new_project_sensor)
-                            .show_ui(ui, |ui| {
-                                for sens in ["mt6701_ssi", "as5600_i2c", "as5048a_spi", "hall", "sensorless_bemf", "sensorless_ortega", "sensorless_hfi"] {
-                                    ui.selectable_value(&mut self.new_project_sensor, sens.to_string(), sens);
-                                }
-                            });
-                        ui.end_row();
-                    }
-                });
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui.add_sized([84.0, 34.0], egui::Button::new("Cancel")).clicked() {
-                    self.new_project_modal_open = false;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let create_btn = egui::Button::new(
-                        RichText::new("Create Project").strong().color(theme.primary_content()),
-                    )
-                    .fill(theme.primary())
-                    .stroke(Stroke::new(1.0, border_subtle))
-                    .corner_radius(CornerRadius::same(6));
-
-                    if ui.add_sized([124.0, 34.0], create_btn).clicked() {
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add_sized([84.0, 34.0], egui::Button::new("Cancel")).clicked() {
                         self.new_project_modal_open = false;
-                        action = Some(HomeAction::NewProject {
-                            is_bareboot: self.new_project_is_bareboot,
-                            name: self.new_project_name.clone(),
-                            chip: self.new_project_chip.clone(),
-                            starter_cfg: self.generate_starter_cfg(),
-                        });
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let create_btn = egui::Button::new(
+                            RichText::new("Create Config").strong().color(theme.primary_content()),
+                        )
+                        .fill(theme.primary())
+                        .stroke(Stroke::new(1.0, border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+
+                        if ui.add_sized([124.0, 34.0], create_btn).clicked() {
+                            self.new_project_modal_open = false;
+                            action = Some(HomeAction::NewProject {
+                                is_bareboot: self.new_project_is_bareboot,
+                                name: self.new_project_name.clone(),
+                                chip: self.new_project_chip.clone(),
+                                starter_cfg: self.generate_starter_cfg(),
+                            });
+                        }
+                    });
                 });
             });
-        });
 
         action
     }
@@ -621,6 +838,7 @@ mod tests {
         assert_eq!(state.selected_baud, 250000);
         assert!(!state.new_project_modal_open);
         assert!(!state.new_project_is_bareboot);
+        assert!(!state.show_manual_bus);
     }
 
     #[test]

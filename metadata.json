@@ -1,0 +1,5 @@
+{
+  "name": "bareConfig Workbench",
+  "description": "Unified 4-stage Rust and egui configuration, calibration, and diagnostics workbench for BareFOC brushless motor controllers.",
+  "requestFramePermissions": []
+}

@@ -4,7 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <title>bareConfig Workbench</title>
-    <link data-trunk rel="rust" data-bin="bareconfig" data-wasm-opt="s" data-wasm-opt-params="--all-features" />
+    <meta name="description" content="Unified 4-stage Rust and egui configuration, calibration, and diagnostics workbench for BareFOC brushless motor controllers." />
+    <meta property="og:title" content="bareConfig Workbench" />
+    <meta property="og:description" content="Unified 4-stage Rust and egui configuration, calibration, and diagnostics workbench for BareFOC brushless motor controllers." />
+    <link data-trunk rel="rust" data-bin="bareconfig" />
     <style>
         html, body {
             margin: 0;
@@ -12,8 +15,8 @@
             width: 100%;
             height: 100%;
             overflow: hidden;
-            background-color: #121212;
-            color: #E0E0E0;
+            background-color: #171212;
+            color: #EAE9E9;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
         }
         #bareconfig_canvas {
@@ -28,9 +31,10 @@
             left: 50%;
             transform: translate(-50%, -50%);
             text-align: center;
-            font-size: 16px;
-            letter-spacing: 1px;
-            color: #888888;
+            font-size: 15px;
+            letter-spacing: 0.6px;
+            color: #9CA3AF;
+            pointer-events: none;
         }
     </style>
 </head>
@@ -38,11 +42,13 @@
     <div id="loading_splash">Loading bareConfig Workbench...</div>
     <canvas id="bareconfig_canvas"></canvas>
     <script>
-        window.addEventListener("DOMContentLoaded", () => {
+        const removeSplash = () => {
             const splash = document.getElementById("loading_splash");
-            if (splash) {
-                setTimeout(() => splash.remove(), 1000);
-            }
+            if (splash) splash.remove();
+        };
+        window.addEventListener("TrunkApplicationStarted", removeSplash);
+        window.addEventListener("DOMContentLoaded", () => {
+            setTimeout(removeSplash, 3000);
         });
     </script>
 </body>
