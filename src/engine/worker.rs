@@ -77,6 +77,46 @@ pub enum WorkerCommand {
         ini_path: Option<String>,
         save_to_flash: bool,
     },
+    DriveOpenLoop {
+        node_id: u8,
+        motor_slot: usize,
+        voltage: f32,
+        velocity_rad_s: f32,
+    },
+    WriteMotorSlotConfig {
+        node_id: u8,
+        motor_slot: usize,
+        pole_pairs: u16,
+        phase_resistance: f32,
+        phase_inductance: f32,
+        kv_rating: f32,
+        voltage_align: f32,
+        pwm_frequency_hz: u32,
+    },
+    TriggerSlotAlignment {
+        node_id: u8,
+        motor_slot: usize,
+        expected_pole_pairs: u16,
+        align_voltage: f32,
+    },
+    ApplyJointKinematics {
+        node_id: u8,
+        coupling_mask: u8,
+        sensor_map: [u8; 4],
+        gear_ratio: f32,
+        diff_matrix: [f32; 4],
+        linkage_lengths: [f32; 4],
+        soft_min_rad: f32,
+        soft_max_rad: f32,
+        homing_offset: f32,
+    },
+    DriveJointTarget {
+        node_id: u8,
+        joint_index: usize,
+        motor_slots: Vec<usize>,
+        targets_rad: Vec<f32>,
+        velocity_mode: bool,
+    },
     Shutdown,
 }
 
@@ -102,6 +142,10 @@ pub struct TelemetryData {
     pub mag_field_magnitude: f32,
     pub mag_status_flags: u8,
     pub sensor_crc_errors: u16,
+    pub sensor_angles: [f32; 4],
+    pub sensor_mag_fields: [f32; 4],
+    pub motor_positions: [f32; 4],
+    pub motor_velocities: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +202,15 @@ pub enum UiEvent {
     RegisterValue { node_id: u8, address: u16, data: Vec<u8> },
     AlignmentComplete {
         node_id: u8,
+        success: bool,
+        zero_angle: f32,
+        direction: i8,
+        measured_pp: u8,
+        message: String,
+    },
+    SlotAlignmentComplete {
+        node_id: u8,
+        motor_slot: usize,
         success: bool,
         zero_angle: f32,
         direction: i8,
@@ -279,6 +332,14 @@ struct WasmSimWorker {
     sim_target_pos: f32,
     sim_target_vel: f32,
     sim_velocity_mode: bool,
+    sim_motor_pos: [f32; 4],
+    sim_motor_vel: [f32; 4],
+    sim_motor_target_pos: [f32; 4],
+    sim_motor_target_vel: [f32; 4],
+    sim_motor_vel_mode: [bool; 4],
+    sim_motor_open_loop: [bool; 4],
+    sim_motor_voltage: [f32; 4],
+    sim_active_slot: usize,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -291,8 +352,16 @@ impl WasmSimWorker {
         sim_table[registers::REG_FIRMWARE_VERSION as usize] = 0x01;
         sim_table[registers::REG_PROTOCOL_VERSION as usize] = 0x02;
         sim_table[registers::REG_BOARD_NODE_ID as usize] = 1;
-        sim_table[registers::REG_MOTOR0_POLE_PAIRS as usize] = 7;
+        for slot in 0..4 {
+            let base = registers::REG_MOTOR0_BASE as usize + slot * 0x20;
+            sim_table[base..base + 2].copy_from_slice(&7u16.to_le_bytes());
+            sim_table[base + 0x14..base + 0x18].copy_from_slice(&1.5f32.to_le_bytes());
+        }
+        sim_table[registers::REG_PWM_FREQUENCY_HZ as usize..registers::REG_PWM_FREQUENCY_HZ as usize + 4]
+            .copy_from_slice(&24_000u32.to_le_bytes());
         sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+        sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
+            .copy_from_slice(&[0, 1, 2, 3]);
 
         sim_table[registers::REG_CURRENT_LIMIT as usize..registers::REG_CURRENT_LIMIT as usize + 4]
             .copy_from_slice(&2.5f32.to_le_bytes());
@@ -330,6 +399,14 @@ impl WasmSimWorker {
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
             sim_velocity_mode: true,
+            sim_motor_pos: [0.0, 0.42, -0.35, 0.90],
+            sim_motor_vel: [0.0; 4],
+            sim_motor_target_pos: [0.0, 0.42, -0.35, 0.90],
+            sim_motor_target_vel: [0.0; 4],
+            sim_motor_vel_mode: [true; 4],
+            sim_motor_open_loop: [false; 4],
+            sim_motor_voltage: [0.0; 4],
+            sim_active_slot: 0,
         }
     }
 
@@ -438,6 +515,9 @@ impl WasmSimWorker {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
                 if !enable {
                     self.sim_target_vel = 0.0;
+                    self.sim_motor_target_vel = [0.0; 4];
+                    self.sim_motor_open_loop = [false; 4];
+                    self.sim_motor_voltage = [0.0; 4];
                 }
                 let msg = if enable { "Motor armed" } else { "Motor disarmed (coast)" };
                 let _ = self.event_tx.send(UiEvent::Status(msg.to_string()));
@@ -451,6 +531,9 @@ impl WasmSimWorker {
             WorkerCommand::SetGoalVelocity { velocity, .. } => {
                 self.sim_target_vel = velocity;
                 self.sim_velocity_mode = true;
+                self.sim_motor_target_vel[self.sim_active_slot] = velocity;
+                self.sim_motor_vel_mode[self.sim_active_slot] = true;
+                self.sim_motor_open_loop[self.sim_active_slot] = false;
                 self.sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Velocity as u8;
                 let idx = registers::REG_GOAL_VELOCITY as usize;
                 self.sim_table[idx..idx + 4].copy_from_slice(&velocity.to_le_bytes());
@@ -464,6 +547,9 @@ impl WasmSimWorker {
             WorkerCommand::SetGoalPosition { position, .. } => {
                 self.sim_target_pos = position;
                 self.sim_velocity_mode = false;
+                self.sim_motor_target_pos[self.sim_active_slot] = position;
+                self.sim_motor_vel_mode[self.sim_active_slot] = false;
+                self.sim_motor_open_loop[self.sim_active_slot] = false;
                 self.sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Position as u8;
                 let idx = registers::REG_GOAL_POSITION as usize;
                 self.sim_table[idx..idx + 4].copy_from_slice(&position.to_le_bytes());
@@ -584,6 +670,18 @@ impl WasmSimWorker {
                         bus_addr_or_cs: 0x36,
                         max_freq_hz: 400_000,
                     },
+                    DiscoveredSensorInfo {
+                        sensor_type: "TMAG5273 (I2C)".to_string(),
+                        sensor_type_id: registers::SensorType::Tmag5273 as u8,
+                        bus_addr_or_cs: 0x35,
+                        max_freq_hz: 1_000_000,
+                    },
+                    DiscoveredSensorInfo {
+                        sensor_type: "MT6701 (SSI/SPI)".to_string(),
+                        sensor_type_id: registers::SensorType::Mt6701 as u8,
+                        bus_addr_or_cs: 0x01,
+                        max_freq_hz: 1_000_000,
+                    },
                 ];
                 let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
                     node_id,
@@ -600,18 +698,169 @@ impl WasmSimWorker {
                 profile_name,
                 ..
             } => {
+                let slot = motor_slot.min(3);
+                if let Some(off) = registers::reg_sensor_type(slot) {
+                    self.sim_table[off] = sensor_type;
+                }
+                if let Some(off) = registers::reg_sensor_bus_addr(slot) {
+                    self.sim_table[off] = bus_addr_or_cs;
+                }
                 let ty_name = registers::SensorType::try_from(sensor_type)
                     .map(|t| format!("{t:?}"))
                     .unwrap_or_else(|_| format!("Sensor({sensor_type})"));
                 let ini_path = format!("{board_name}.{profile_name}.ini");
                 let _ = self.event_tx.send(UiEvent::SensorAssigned {
                     node_id,
-                    motor_slot,
+                    motor_slot: slot,
                     sensor_type: ty_name.clone(),
                     bus_addr_or_cs,
                     ini_path: ini_path.clone(),
-                    message: format!("Assigned {ty_name} (0x{bus_addr_or_cs:02X}) to Motor {motor_slot}."),
+                    message: format!("Assigned {ty_name} (0x{bus_addr_or_cs:02X}) to Motor {slot}."),
                 });
+            }
+            WorkerCommand::DriveOpenLoop {
+                motor_slot,
+                voltage,
+                velocity_rad_s,
+                ..
+            } => {
+                let slot = motor_slot.min(3);
+                self.sim_active_slot = slot;
+                let active = velocity_rad_s.abs() > 1e-4 && voltage.abs() > 1e-4;
+                self.sim_motor_open_loop[slot] = active;
+                self.sim_motor_voltage[slot] = if active { voltage } else { 0.0 };
+                self.sim_motor_vel_mode[slot] = true;
+                self.sim_motor_target_vel[slot] = if active { velocity_rad_s } else { 0.0 };
+                if active {
+                    self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                    self.sim_table[registers::REG_OPERATING_MODE as usize] =
+                        registers::OperatingMode::OpenLoopVelocity as u8;
+                    let v_idx = registers::REG_GOAL_VOLTAGE as usize;
+                    self.sim_table[v_idx..v_idx + 4].copy_from_slice(&voltage.to_le_bytes());
+                }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &velocity_rad_s.to_le_bytes(),
+                    &format!("OPEN_LOOP M{slot}: {voltage:.1}V @ {velocity_rad_s:+.1} rad/s"),
+                );
+            }
+            WorkerCommand::WriteMotorSlotConfig {
+                motor_slot,
+                pole_pairs,
+                phase_resistance,
+                phase_inductance,
+                kv_rating,
+                voltage_align,
+                pwm_frequency_hz,
+                ..
+            } => {
+                let slot = motor_slot.min(3);
+                let base = registers::REG_MOTOR0_BASE as usize + slot * 0x20;
+                self.sim_table[base..base + 2].copy_from_slice(&pole_pairs.to_le_bytes());
+                self.sim_table[base + 0x02..base + 0x06].copy_from_slice(&phase_resistance.to_le_bytes());
+                self.sim_table[base + 0x06..base + 0x0A].copy_from_slice(&phase_inductance.to_le_bytes());
+                self.sim_table[base + 0x0A..base + 0x0E].copy_from_slice(&kv_rating.to_le_bytes());
+                self.sim_table[base + 0x14..base + 0x18].copy_from_slice(&voltage_align.to_le_bytes());
+                let pwm_idx = registers::REG_PWM_FREQUENCY_HZ as usize;
+                self.sim_table[pwm_idx..pwm_idx + 4].copy_from_slice(&pwm_frequency_hz.to_le_bytes());
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Updated Motor {slot} driver config ({pole_pairs} PP, {pwm_frequency_hz} Hz PWM)."
+                )));
+            }
+            WorkerCommand::TriggerSlotAlignment {
+                node_id,
+                motor_slot,
+                expected_pole_pairs,
+                align_voltage,
+            } => {
+                let slot = motor_slot.min(3);
+                let zero_angle: f32 = 0.84 + (slot as f32) * 0.41;
+                let direction = if slot % 2 == 0 { 1i8 } else { -1i8 };
+                let measured_pp = expected_pole_pairs.clamp(1, 64) as u8;
+                let base = registers::REG_MOTOR0_BASE as usize + slot * 0x20;
+                self.sim_table[base..base + 2].copy_from_slice(&(measured_pp as u16).to_le_bytes());
+                self.sim_table[base + 0x0E..base + 0x12].copy_from_slice(&zero_angle.to_le_bytes());
+                self.sim_table[base + 0x12] = direction as u8;
+                self.sim_table[base + 0x14..base + 0x18].copy_from_slice(&align_voltage.to_le_bytes());
+                self.sim_table[registers::REG_CALIBRATION_VALID as usize] = 1;
+                let dir_label = if direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
+                let msg = format!(
+                    "Motor {slot} aligned: Zero {:.1} deg, {dir_label}, {measured_pp} PP.",
+                    zero_angle.to_degrees()
+                );
+                let _ = self.event_tx.send(UiEvent::SlotAlignmentComplete {
+                    node_id,
+                    motor_slot: slot,
+                    success: true,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message: msg.clone(),
+                });
+                let _ = self.event_tx.send(UiEvent::AlignmentComplete {
+                    node_id,
+                    success: true,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message: msg,
+                });
+            }
+            WorkerCommand::ApplyJointKinematics {
+                coupling_mask,
+                sensor_map,
+                soft_min_rad,
+                soft_max_rad,
+                homing_offset,
+                ..
+            } => {
+                self.sim_table[registers::REG_COUPLING_MASK as usize] = coupling_mask;
+                self.sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
+                    .copy_from_slice(&sensor_map);
+                let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
+                let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
+                let home_idx = registers::REG_HOMING_OFFSET as usize;
+                self.sim_table[min_idx..min_idx + 4].copy_from_slice(&soft_min_rad.to_le_bytes());
+                self.sim_table[max_idx..max_idx + 4].copy_from_slice(&soft_max_rad.to_le_bytes());
+                self.sim_table[home_idx..home_idx + 4].copy_from_slice(&homing_offset.to_le_bytes());
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[coupling_mask, sensor_map[0], sensor_map[1], sensor_map[2], sensor_map[3]],
+                    &format!("JOINT_KINEMATICS mask=0x{coupling_mask:02X}"),
+                );
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Applied joint kinematics (coupling mask 0x{coupling_mask:02X})."
+                )));
+            }
+            WorkerCommand::DriveJointTarget {
+                motor_slots,
+                targets_rad,
+                velocity_mode,
+                ..
+            } => {
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
+                    let idx = (*slot).min(3);
+                    self.sim_active_slot = idx;
+                    self.sim_motor_open_loop[idx] = false;
+                    self.sim_motor_vel_mode[idx] = velocity_mode;
+                    if velocity_mode {
+                        self.sim_motor_target_vel[idx] = *target;
+                    } else {
+                        self.sim_motor_target_pos[idx] = *target;
+                    }
+                }
+                if let Some(&first_slot) = motor_slots.first() {
+                    let s = first_slot.min(3);
+                    self.sim_velocity_mode = velocity_mode;
+                    if velocity_mode {
+                        self.sim_target_vel = self.sim_motor_target_vel[s];
+                    } else {
+                        self.sim_target_pos = self.sim_motor_target_pos[s];
+                    }
+                }
             }
             WorkerCommand::Shutdown => {}
         }
@@ -632,26 +881,35 @@ impl WasmSimWorker {
         self.telemetry_accum_s = 0.0;
 
         let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
-        if is_armed {
-            if self.sim_velocity_mode {
-                let alpha = (step_dt * 10.0).min(1.0);
-                self.sim_vel += (self.sim_target_vel - self.sim_vel) * alpha;
-                self.sim_pos += self.sim_vel * step_dt;
-                self.sim_target_pos = self.sim_pos;
+        for slot in 0..4 {
+            if is_armed || self.sim_motor_open_loop[slot] {
+                if self.sim_motor_vel_mode[slot] {
+                    let alpha = (step_dt * 10.0).min(1.0);
+                    self.sim_motor_vel[slot] +=
+                        (self.sim_motor_target_vel[slot] - self.sim_motor_vel[slot]) * alpha;
+                    self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * step_dt;
+                    self.sim_motor_target_pos[slot] = self.sim_motor_pos[slot];
+                } else {
+                    let pos_diff = self.sim_motor_target_pos[slot] - self.sim_motor_pos[slot];
+                    let desired_vel = (pos_diff * 10.0).clamp(-150.0, 150.0);
+                    let alpha = (step_dt * 14.0).min(1.0);
+                    self.sim_motor_vel[slot] += (desired_vel - self.sim_motor_vel[slot]) * alpha;
+                    self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * step_dt;
+                }
             } else {
-                let pos_diff = self.sim_target_pos - self.sim_pos;
-                let desired_vel = (pos_diff * 10.0).clamp(-150.0, 150.0);
-                let alpha = (step_dt * 14.0).min(1.0);
-                self.sim_vel += (desired_vel - self.sim_vel) * alpha;
-                self.sim_pos += self.sim_vel * step_dt;
+                self.sim_motor_vel[slot] *= 0.92;
+                if self.sim_motor_vel[slot].abs() < 0.01 {
+                    self.sim_motor_vel[slot] = 0.0;
+                }
+                self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * step_dt;
             }
-        } else {
-            self.sim_vel *= 0.92;
-            if self.sim_vel.abs() < 0.01 {
-                self.sim_vel = 0.0;
-            }
-            self.sim_pos += self.sim_vel * step_dt;
         }
+
+        let active = self.sim_active_slot.min(3);
+        self.sim_pos = self.sim_motor_pos[active];
+        self.sim_vel = self.sim_motor_vel[active];
+        self.sim_target_pos = self.sim_motor_target_pos[active];
+        self.sim_target_vel = self.sim_motor_target_vel[active];
 
         let pos_idx = registers::REG_PRESENT_POSITION as usize;
         let vel_idx = registers::REG_PRESENT_VELOCITY as usize;
@@ -682,6 +940,10 @@ impl WasmSimWorker {
         let phase_v = v_mod * (theta_e - 2.09439).cos() * 12.0;
         let phase_w = v_mod * (theta_e + 2.09439).cos() * 12.0;
 
+        // Physical sensor angles follow the physical shaft of each motor slot
+        let sensor_angles = self.sim_motor_pos;
+        let sensor_mag_fields = [44.2, 41.8, 39.5, 43.0];
+
         let sample = TelemetryData {
             timestamp_s: self.elapsed_s,
             node_id: 1,
@@ -703,6 +965,10 @@ impl WasmSimWorker {
             mag_field_magnitude: 42.5,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
+            sensor_angles,
+            sensor_mag_fields,
+            motor_positions: self.sim_motor_pos,
+            motor_velocities: self.sim_motor_vel,
         };
         let _ = self.event_tx.send(UiEvent::Telemetry(sample));
     }
@@ -721,6 +987,13 @@ struct WorkerState {
     sim_target_pos: f32,
     sim_target_vel: f32,
     sim_velocity_mode: bool,
+    sim_motor_pos: [f32; 4],
+    sim_motor_vel: [f32; 4],
+    sim_motor_target_pos: [f32; 4],
+    sim_motor_target_vel: [f32; 4],
+    sim_motor_vel_mode: [bool; 4],
+    sim_motor_open_loop: [bool; 4],
+    sim_active_slot: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -764,6 +1037,13 @@ impl WorkerState {
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
             sim_velocity_mode: false,
+            sim_motor_pos: [0.0, 0.42, -0.35, 0.90],
+            sim_motor_vel: [0.0; 4],
+            sim_motor_target_pos: [0.0, 0.42, -0.35, 0.90],
+            sim_motor_target_vel: [0.0; 4],
+            sim_motor_vel_mode: [true; 4],
+            sim_motor_open_loop: [false; 4],
+            sim_active_slot: 0,
         }
     }
 
@@ -1265,6 +1545,212 @@ impl WorkerState {
                     }
                 }
             }
+            WorkerCommand::DriveOpenLoop {
+                node_id,
+                motor_slot,
+                voltage,
+                velocity_rad_s,
+            } => {
+                let slot = motor_slot.min(3);
+                self.sim_active_slot = slot;
+                let active = velocity_rad_s.abs() > 1e-4 && voltage.abs() > 1e-4;
+                if let Some(client) = &mut self.client {
+                    if active {
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_OPERATING_MODE,
+                            &[registers::OperatingMode::OpenLoopVelocity as u8],
+                        );
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_GOAL_VOLTAGE,
+                            &voltage.to_le_bytes(),
+                        );
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_GOAL_VELOCITY,
+                            &velocity_rad_s.to_le_bytes(),
+                        );
+                        let _ = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[1]);
+                    } else {
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_GOAL_VELOCITY,
+                            &0.0f32.to_le_bytes(),
+                        );
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_GOAL_VOLTAGE,
+                            &0.0f32.to_le_bytes(),
+                        );
+                    }
+                } else {
+                    self.sim_motor_open_loop[slot] = active;
+                    self.sim_motor_vel_mode[slot] = true;
+                    self.sim_motor_target_vel[slot] = if active { velocity_rad_s } else { 0.0 };
+                    if active {
+                        self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                    }
+                }
+            }
+            WorkerCommand::WriteMotorSlotConfig {
+                node_id,
+                motor_slot,
+                pole_pairs,
+                phase_resistance,
+                phase_inductance,
+                kv_rating,
+                voltage_align,
+                pwm_frequency_hz,
+            } => {
+                let slot = motor_slot.min(3);
+                let base = registers::REG_MOTOR0_BASE + (slot as u16) * 0x20;
+                if let Some(client) = &mut self.client {
+                    let _ = client.transport_mut().write(node_id, base, &pole_pairs.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, base + 0x02, &phase_resistance.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, base + 0x06, &phase_inductance.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, base + 0x0A, &kv_rating.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, base + 0x14, &voltage_align.to_le_bytes());
+                    let _ = client.transport_mut().write(
+                        node_id,
+                        registers::REG_PWM_FREQUENCY_HZ,
+                        &pwm_frequency_hz.to_le_bytes(),
+                    );
+                } else {
+                    let b = base as usize;
+                    self.sim_table[b..b + 2].copy_from_slice(&pole_pairs.to_le_bytes());
+                    self.sim_table[b + 0x02..b + 0x06].copy_from_slice(&phase_resistance.to_le_bytes());
+                    self.sim_table[b + 0x06..b + 0x0A].copy_from_slice(&phase_inductance.to_le_bytes());
+                    self.sim_table[b + 0x0A..b + 0x0E].copy_from_slice(&kv_rating.to_le_bytes());
+                    self.sim_table[b + 0x14..b + 0x18].copy_from_slice(&voltage_align.to_le_bytes());
+                    let p = registers::REG_PWM_FREQUENCY_HZ as usize;
+                    self.sim_table[p..p + 4].copy_from_slice(&pwm_frequency_hz.to_le_bytes());
+                }
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Updated Motor {slot} driver settings ({pole_pairs} PP, {pwm_frequency_hz} Hz)."
+                )));
+            }
+            WorkerCommand::TriggerSlotAlignment {
+                node_id,
+                motor_slot,
+                expected_pole_pairs,
+                align_voltage,
+            } => {
+                let slot = motor_slot.min(3);
+                let base = registers::REG_MOTOR0_BASE + (slot as u16) * 0x20;
+                let (zero_angle, direction, measured_pp) = if let Some(client) = &mut self.client {
+                    let _ = client.transport_mut().write(node_id, base, &expected_pole_pairs.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, base + 0x14, &align_voltage.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, registers::REG_CMD_RUN_CALIBRATION, &[1]);
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    let mut z = [0u8; 4];
+                    let mut d = [0u8; 1];
+                    let mut pp = [0u8; 2];
+                    let _ = client.transport_mut().read(node_id, base + 0x0E, &mut z);
+                    let _ = client.transport_mut().read(node_id, base + 0x12, &mut d);
+                    let _ = client.transport_mut().read(node_id, base, &mut pp);
+                    (f32::from_le_bytes(z), d[0] as i8, u16::from_le_bytes(pp) as u8)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let z = 0.84 + (slot as f32) * 0.41;
+                    let d = if slot % 2 == 0 { 1i8 } else { -1i8 };
+                    let pp = expected_pole_pairs.clamp(1, 64) as u8;
+                    let b = base as usize;
+                    self.sim_table[b + 0x0E..b + 0x12].copy_from_slice(&z.to_le_bytes());
+                    self.sim_table[b + 0x12] = d as u8;
+                    (z, d, pp)
+                };
+                let dir_label = if direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
+                let msg = format!(
+                    "Motor {slot} aligned: Zero {:.1} deg, {dir_label}, {measured_pp} PP.",
+                    zero_angle.to_degrees()
+                );
+                let _ = self.event_tx.send(UiEvent::SlotAlignmentComplete {
+                    node_id,
+                    motor_slot: slot,
+                    success: true,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message: msg.clone(),
+                });
+                let _ = self.event_tx.send(UiEvent::AlignmentComplete {
+                    node_id,
+                    success: true,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message: msg,
+                });
+            }
+            WorkerCommand::ApplyJointKinematics {
+                node_id,
+                coupling_mask,
+                sensor_map,
+                soft_min_rad,
+                soft_max_rad,
+                homing_offset,
+                ..
+            } => {
+                if let Some(client) = &mut self.client {
+                    let _ = client.transport_mut().write(node_id, registers::REG_COUPLING_MASK, &[coupling_mask]);
+                    let _ = client.transport_mut().write(node_id, registers::REG_SENSOR_MAP, &sensor_map);
+                    let _ = client.transport_mut().write(node_id, registers::REG_MIN_POSITION_LIMIT, &soft_min_rad.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, registers::REG_MAX_POSITION_LIMIT, &soft_max_rad.to_le_bytes());
+                    let _ = client.transport_mut().write(node_id, registers::REG_HOMING_OFFSET, &homing_offset.to_le_bytes());
+                } else {
+                    self.sim_table[registers::REG_COUPLING_MASK as usize] = coupling_mask;
+                    self.sim_table[registers::REG_SENSOR_MAP as usize..registers::REG_SENSOR_MAP as usize + 4]
+                        .copy_from_slice(&sensor_map);
+                    let min_idx = registers::REG_MIN_POSITION_LIMIT as usize;
+                    let max_idx = registers::REG_MAX_POSITION_LIMIT as usize;
+                    let home_idx = registers::REG_HOMING_OFFSET as usize;
+                    self.sim_table[min_idx..min_idx + 4].copy_from_slice(&soft_min_rad.to_le_bytes());
+                    self.sim_table[max_idx..max_idx + 4].copy_from_slice(&soft_max_rad.to_le_bytes());
+                    self.sim_table[home_idx..home_idx + 4].copy_from_slice(&homing_offset.to_le_bytes());
+                }
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Applied joint kinematics (coupling mask 0x{coupling_mask:02X})."
+                )));
+            }
+            WorkerCommand::DriveJointTarget {
+                node_id,
+                motor_slots,
+                targets_rad,
+                velocity_mode,
+                ..
+            } => {
+                if let Some(client) = &mut self.client {
+                    let mode = if velocity_mode {
+                        registers::OperatingMode::Velocity as u8
+                    } else {
+                        registers::OperatingMode::Position as u8
+                    };
+                    let _ = client.transport_mut().write(node_id, registers::REG_OPERATING_MODE, &[mode]);
+                    let _ = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[1]);
+                    if let Some(&first_target) = targets_rad.first() {
+                        let reg = if velocity_mode {
+                            registers::REG_GOAL_VELOCITY
+                        } else {
+                            registers::REG_GOAL_POSITION
+                        };
+                        let _ = client.transport_mut().write(node_id, reg, &first_target.to_le_bytes());
+                    }
+                } else {
+                    self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+                    for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
+                        let idx = (*slot).min(3);
+                        self.sim_active_slot = idx;
+                        self.sim_motor_open_loop[idx] = false;
+                        self.sim_motor_vel_mode[idx] = velocity_mode;
+                        if velocity_mode {
+                            self.sim_motor_target_vel[idx] = *target;
+                        } else {
+                            self.sim_motor_target_pos[idx] = *target;
+                        }
+                    }
+                }
+            }
             WorkerCommand::Shutdown => {}
         }
     }
@@ -1521,26 +2007,36 @@ impl WorkerState {
                 mag_field_magnitude: 0.0,
                 mag_status_flags: 0x00,
                 sensor_crc_errors: 0,
+                sensor_angles: [pos, 0.0, 0.0, 0.0],
+                sensor_mag_fields: [42.0, 0.0, 0.0, 0.0],
+                motor_positions: [pos, 0.0, 0.0, 0.0],
+                motor_velocities: [vel, 0.0, 0.0, 0.0],
             };
             let _ = self.event_tx.send(UiEvent::Telemetry(sample));
             return;
         }
 
         let is_armed = self.sim_table[registers::REG_TORQUE_ENABLE as usize] != 0;
-        if is_armed {
-            if self.sim_velocity_mode {
-                self.sim_vel += (self.sim_target_vel - self.sim_vel) * 0.2;
-                self.sim_pos += self.sim_vel * 0.016;
-                self.sim_target_pos = self.sim_pos;
+        for slot in 0..4 {
+            if is_armed || self.sim_motor_open_loop[slot] {
+                if self.sim_motor_vel_mode[slot] {
+                    self.sim_motor_vel[slot] +=
+                        (self.sim_motor_target_vel[slot] - self.sim_motor_vel[slot]) * 0.2;
+                    self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * 0.016;
+                    self.sim_motor_target_pos[slot] = self.sim_motor_pos[slot];
+                } else {
+                    let pos_diff = self.sim_motor_target_pos[slot] - self.sim_motor_pos[slot];
+                    self.sim_motor_vel[slot] = (pos_diff * 12.0).clamp(-150.0, 150.0);
+                    self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * 0.016;
+                }
             } else {
-                let pos_diff = self.sim_target_pos - self.sim_pos;
-                self.sim_vel = (pos_diff * 12.0).clamp(-150.0, 150.0);
-                self.sim_pos += self.sim_vel * 0.016;
+                self.sim_motor_vel[slot] *= 0.95;
+                self.sim_motor_pos[slot] += self.sim_motor_vel[slot] * 0.016;
             }
-        } else {
-            self.sim_vel *= 0.95;
-            self.sim_pos += self.sim_vel * 0.016;
         }
+        let active = self.sim_active_slot.min(3);
+        self.sim_pos = self.sim_motor_pos[active];
+        self.sim_vel = self.sim_motor_vel[active];
 
         let pos_idx = registers::REG_PRESENT_POSITION as usize;
         let vel_idx = registers::REG_PRESENT_VELOCITY as usize;
@@ -1584,6 +2080,10 @@ impl WorkerState {
             mag_field_magnitude: 42.5,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
+            sensor_angles: self.sim_motor_pos,
+            sensor_mag_fields: [44.2, 41.8, 39.5, 43.0],
+            motor_positions: self.sim_motor_pos,
+            motor_velocities: self.sim_motor_vel,
         };
 
         let _ = self.event_tx.send(UiEvent::Telemetry(sample));

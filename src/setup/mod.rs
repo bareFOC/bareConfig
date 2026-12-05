@@ -269,14 +269,14 @@ impl SetupState {
                                     .color(theme.success()),
                             );
                             ui.label(
-                                RichText::new("Already flashed? Skip straight to Step 3 to calibrate your sensor and motor—or update firmware below.")
+                                RichText::new("Already flashed? Continue to Step 3 to configure motor drivers, map sensors, and auto-align—or update firmware below.")
                                     .size(12.0)
                                     .color(text_muted),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let skip_btn = egui::Button::new(
-                                RichText::new("Continue to 3. Calibrate")
+                                RichText::new("Continue to 3. Board Setup")
                                     .size(13.0)
                                     .strong()
                                     .color(theme.primary_content()),
@@ -284,7 +284,7 @@ impl SetupState {
                             .fill(theme.primary())
                             .stroke(Stroke::new(1.0, theme.primary()))
                             .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([184.0, 34.0], skip_btn).clicked() {
+                            if ui.add_sized([198.0, 34.0], skip_btn).clicked() {
                                 action = SetupAction::ContinueToCalibrate;
                             }
                         });

@@ -1,7 +1,7 @@
 //! Main Application for bareConfig Workbench.
 //!
 //! Provides a single unified, opinionated 4-stage workflow:
-//! `1. Connect` -> `2. Board & Flash` -> `3. Calibrate` -> `4. Drive & Tune`
+//! `1. Connect` -> `2. Board & Flash` -> `3. Board Setup` -> `4. Joints & Drive`
 //! with zero hidden tabs, persistent connection controls, desktop MCP settings,
 //! and DaisyUI `fantasy` / `forest` theme cycling.
 
@@ -110,6 +110,11 @@ impl Default for BareconfigApp {
             (None, false)
         };
 
+        let mut studio = StudioState::default();
+        if !setup.selected_bsp_name.is_empty() {
+            studio.calibration.assign_board_name = setup.selected_bsp_name.clone();
+        }
+
         Self {
             worker,
             mode: AppMode::Connect,
@@ -117,7 +122,7 @@ impl Default for BareconfigApp {
             theme: ThemeMode::ForestDark,
             home: HomeState::default(),
             setup,
-            studio: StudioState::default(),
+            studio,
             #[cfg(not(target_arch = "wasm32"))]
             mcp_server,
             mcp_config_copied: false,
@@ -149,6 +154,7 @@ impl BareconfigApp {
             .cloned()
         {
             self.setup.selected_bsp_name = entry.config.board.name.clone();
+            self.studio.calibration.assign_board_name = entry.config.board.name.clone();
             if let Some(path) = &entry.path {
                 let _ = self.setup.cfg_editor.load_file(&path.to_string_lossy());
             } else if let Some(raw) = &entry.raw_cfg {
@@ -323,12 +329,33 @@ impl App for BareconfigApp {
                     message,
                     ..
                 } => {
-                    self.studio.calibration.align_in_progress = false;
-                    self.studio.calibration.align_complete = success;
-                    self.studio.calibration.discovered_zero_angle = zero_angle;
-                    self.studio.calibration.discovered_direction = direction;
-                    self.studio.calibration.validated_pole_pairs = measured_pp;
-                    self.studio.calibration.align_message = message;
+                    let slot = self.studio.calibration.selected_motor_slot;
+                    self.studio.calibration.handle_slot_alignment(
+                        slot,
+                        success,
+                        zero_angle,
+                        direction,
+                        measured_pp,
+                        message,
+                    );
+                }
+                UiEvent::SlotAlignmentComplete {
+                    motor_slot,
+                    success,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message,
+                    ..
+                } => {
+                    self.studio.calibration.handle_slot_alignment(
+                        motor_slot,
+                        success,
+                        zero_angle,
+                        direction,
+                        measured_pp,
+                        message,
+                    );
                 }
                 UiEvent::StepBenchmarkFinished {
                     rise_time_ms,
@@ -355,17 +382,14 @@ impl App for BareconfigApp {
                 }
                 UiEvent::RuntimeProfileBackedUp { message, .. } => {
                     self.setup.app_flasher.logs.push(format!("[ini-backup] {message}"));
+                    self.studio.calibration.save_status = message.clone();
+                    self.studio.joints.save_status = message;
                 }
                 UiEvent::RuntimeProfileRestored { message, .. } => {
                     self.setup.app_flasher.logs.push(format!("[ini-restore] {message}"));
                 }
                 UiEvent::SensorsDiscovered { sensors, .. } => {
-                    self.studio.calibration.scan_in_progress = false;
-                    self.studio.calibration.scan_status = format!(
-                        "Discovered {} sensor(s). Select a motor slot and click Assign.",
-                        sensors.len()
-                    );
-                    self.studio.calibration.discovered_sensors = sensors;
+                    self.studio.calibration.apply_discovered_sensors(sensors);
                 }
                 UiEvent::SensorSlotMasks { masks, .. } => {
                     self.studio.calibration.slot_supported_masks = masks;
@@ -378,7 +402,8 @@ impl App for BareconfigApp {
         }
 
         let node_ready = self.is_connected && self.barefoc_node_verified;
-        let cal_done = self.studio.calibration.align_complete && self.studio.calibration.nvm_committed;
+        let cal_done =
+            self.studio.calibration.any_motor_calibrated() && self.studio.calibration.nvm_committed;
 
         // =====================================================================
         // UNIFIED 4-STAGE TOP BAR (ZERO HIDDEN TABS)
@@ -407,8 +432,8 @@ impl App for BareconfigApp {
                     let stages: &[(AppMode, &str, bool)] = &[
                         (AppMode::Connect, "1. Connect", self.is_connected),
                         (AppMode::BoardFlash, "2. Board & Flash", node_ready),
-                        (AppMode::Calibrate, "3. Calibrate", cal_done),
-                        (AppMode::DriveTune, "4. Drive & Tune", false),
+                        (AppMode::Calibrate, "3. Board Setup", cal_done),
+                        (AppMode::DriveTune, "4. Joints & Drive", false),
                     ];
 
                     for (stage_mode, label, completed) in stages {
@@ -706,20 +731,20 @@ impl App for BareconfigApp {
                 }
                 AppMode::Calibrate => {
                     if !node_ready {
-                        self.render_disconnected_prompt(ui, "Calibration");
+                        self.render_disconnected_prompt(ui, "Board Setup");
                     } else {
                         let action = self
                             .studio
                             .render_calibrate_stage(ui, &self.worker, &self.theme);
                         if action == CalibrationAction::ContinueToDrive {
-                            self.studio.active_workspace = MotorWorkspace::Drive;
+                            self.studio.active_workspace = MotorWorkspace::JointSetup;
                             self.mode = AppMode::DriveTune;
                         }
                     }
                 }
                 AppMode::DriveTune => {
                     if !node_ready {
-                        self.render_disconnected_prompt(ui, "Drive & Tune");
+                        self.render_disconnected_prompt(ui, "Joints & Drive");
                     } else {
                         self.studio.render(
                             ui,

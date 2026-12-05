@@ -209,14 +209,14 @@ cs_pin: !PA11
                                                 .color(theme.success()),
                                         );
                                         ui.label(
-                                            RichText::new("Your actuator is responding. Continue to calibrate or jump straight into Drive & Tune.")
+                                            RichText::new("Your actuator is responding. Continue to Board Setup to map drivers & sensors, or jump into Joints & Drive.")
                                                 .size(12.0)
                                                 .color(text_muted),
                                         );
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let cal_btn = egui::Button::new(
-                                            RichText::new("Continue to 3. Calibrate")
+                                            RichText::new("Continue to 3. Board Setup")
                                                 .size(13.0)
                                                 .strong()
                                                 .color(theme.primary_content()),
@@ -224,7 +224,7 @@ cs_pin: !PA11
                                         .fill(theme.primary())
                                         .stroke(Stroke::new(1.0, theme.primary()))
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([185.0, 36.0], cal_btn).clicked() {
+                                        if ui.add_sized([200.0, 36.0], cal_btn).clicked() {
                                             action = HomeAction::LaunchCalibrate;
                                         }
 
@@ -360,12 +360,12 @@ cs_pin: !PA11
 
                     if sim_active {
                         let drive_btn = egui::Button::new(
-                            RichText::new("Open Drive & Tune").size(12.5).color(text_main),
+                            RichText::new("Open Joints & Drive").size(12.5).color(text_main),
                         )
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, theme.base_300()))
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([145.0, 36.0], drive_btn).clicked() {
+                        if ui.add_sized([155.0, 36.0], drive_btn).clicked() {
                             action = Some(HomeAction::LaunchStudio);
                         }
                     }
