@@ -3357,9 +3357,38 @@ pub fn validate_slot_sensor_assignment(
     Ok(())
 }
 
+/// Patch `bytes` into a burst-block buffer at absolute register `reg`.
+///
+/// `buf` must hold the full block span (`block.len` bytes starting at
+/// `block.offset`); foreign bytes outside the patched registers are
+/// preserved by the caller's read-modify-write.
+#[cfg(not(target_arch = "wasm32"))]
+fn patch_block_bytes(
+    buf: &mut [u8],
+    block: registers::BurstBlock,
+    reg: u16,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let rel = block
+        .relative_offset(reg)
+        .ok_or_else(|| format!("register 0x{reg:04X} outside burst block '{}'", block.name))?;
+    let start = rel as usize;
+    let end = start + bytes.len();
+    if end > buf.len() {
+        return Err(format!(
+            "patch at 0x{reg:04X} ({} bytes) overflows burst block '{}' buffer",
+            bytes.len(),
+            block.name
+        ));
+    }
+    buf[start..end].copy_from_slice(bytes);
+    Ok(())
+}
+
 /// Parse a runtime INI profile, validate board compatibility and per-slot sensor capabilities
-/// against the connected target, write all runtime registers to `ControlTable`, and optionally
-/// commit to Flash via `CMD_SAVE_CONFIG` (`0x55`).
+/// against the connected target, write all runtime registers to `ControlTable` in three
+/// contiguous burst blocks (`RUNTIME_PROFILE_BURST_BLOCKS`), trigger the transactional
+/// `CMD_APPLY_CONFIG`, and optionally commit to Flash via `CMD_SAVE_CONFIG` (`0x55`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn apply_runtime_profile_from_ini(
     client: &mut Option<ControlTableClient<HardwareTransport>>,
@@ -3393,151 +3422,73 @@ pub fn apply_runtime_profile_from_ini(
         validate_slot_sensor_assignment(slot, ty, raw_mask, current_ty)?;
     }
 
-    // Write [defaults]
-    write_bytes_to_target(
+    // Write the profile in three contiguous burst blocks
+    // (read-modify-write so unrelated bytes in each span survive),
+    // then trigger the transactional apply. Patch order mirrors the
+    // previous per-register sequence exactly, including the legacy
+    // overlapping-register quirks (calibration_valid at 0x25 is
+    // overwritten by the calibration_voltage f32 at 0x24; velocity
+    // I/D gains share 0x11C, last write wins).
+    let mut sensor_block = [0u8; registers::BURST_BLOCK_SENSOR_BUS.len as usize];
+    read_bytes_from_target(
         client,
         sim_table,
         node_id,
-        registers::REG_MOTOR0_POLE_PAIRS,
-        &profile.defaults.pole_pairs.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
+        registers::BURST_BLOCK_SENSOR_BUS.offset,
+        &mut sensor_block,
+    );
+    let mut motor_block = [0u8; registers::BURST_BLOCK_MOTOR_BANK.len as usize];
+    read_bytes_from_target(
         client,
         sim_table,
         node_id,
-        registers::REG_VOLTAGE_LIMIT,
-        &profile.defaults.voltage_limit.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
+        registers::BURST_BLOCK_MOTOR_BANK.offset,
+        &mut motor_block,
+    );
+    let mut limits_block = [0u8; registers::BURST_BLOCK_LIMITS_GAINS.len as usize];
+    read_bytes_from_target(
         client,
         sim_table,
         node_id,
-        registers::REG_CURRENT_LIMIT,
-        &profile.defaults.current_limit.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_VELOCITY_LIMIT,
-        &profile.defaults.velocity_limit.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_VEL_P_GAIN,
-        &profile.defaults.pid_velocity_p.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_VEL_I_GAIN,
-        &profile.defaults.pid_velocity_i.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_VEL_D_GAIN,
-        &profile.defaults.pid_velocity_d.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_POS_P_GAIN,
-        &profile.defaults.pid_angle_p.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_POS_I_GAIN,
-        &profile.defaults.pid_angle_i.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_POS_D_GAIN,
-        &profile.defaults.pid_angle_d.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_PWM_FREQUENCY_HZ,
-        &profile.defaults.pwm_frequency_hz.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_BUS_FREQ_HZ,
-        &profile.defaults.bus_freq_hz.to_le_bytes(),
-    )?;
+        registers::BURST_BLOCK_LIMITS_GAINS.offset,
+        &mut limits_block,
+    );
 
-    // Write [sensor s0..s3]
+    // [sensor s0..s3] types/bus addresses (types live in the motor bank).
     for (slot, s) in profile.sensors.iter().enumerate() {
         let ty = registers::SensorType::from_str_name(&s.sensor_type)
             .unwrap_or(registers::SensorType::None);
         if let Some(off) = registers::reg_sensor_type(slot) {
-            write_bytes_to_target(client, sim_table, node_id, off as u16, &[ty as u8])?;
+            patch_block_bytes(
+                &mut motor_block,
+                registers::BURST_BLOCK_MOTOR_BANK,
+                off as u16,
+                &[ty as u8],
+            )?;
         }
         if let Some(off) = registers::reg_sensor_bus_addr(slot) {
-            write_bytes_to_target(client, sim_table, node_id, off as u16, &[s.addr_or_cs])?;
+            patch_block_bytes(
+                &mut sensor_block,
+                registers::BURST_BLOCK_SENSOR_BUS,
+                off as u16,
+                &[s.addr_or_cs],
+            )?;
         }
     }
     let s0 = &profile.sensors[0];
-    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_RANGE, &[s0.range])?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_AVERAGING,
-        &[s0.averaging],
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_CRC_ENABLE,
-        &[u8::from(s0.crc_enable)],
-    )?;
-    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_TEMPCO, &[s0.tempco])?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_READ_MODE,
-        &[s0.read_mode],
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_GAIN_CHANNEL,
-        &[s0.gain_channel],
-    )?;
-    write_bytes_to_target(client, sim_table, node_id, registers::REG_SENSOR_GAIN, &[s0.gain])?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_OFFSET_1,
-        &[s0.offset_1 as u8],
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_SENSOR_OFFSET_2,
-        &[s0.offset_2 as u8],
-    )?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_RANGE, &[s0.range])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_AVERAGING, &[s0.averaging])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_CRC_ENABLE, &[u8::from(s0.crc_enable)])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_TEMPCO, &[s0.tempco])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_READ_MODE, &[s0.read_mode])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_GAIN_CHANNEL, &[s0.gain_channel])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_GAIN, &[s0.gain])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_OFFSET_1, &[s0.offset_1 as u8])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_OFFSET_2, &[s0.offset_2 as u8])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_SENSOR_BUS_FREQ_HZ, &profile.defaults.bus_freq_hz.to_le_bytes())?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_PWM_FREQUENCY_HZ, &profile.defaults.pwm_frequency_hz.to_le_bytes())?;
 
-    // Write [kinematics j0..j3]
+    // [kinematics j0..j3] joint addresses live in the sensor-bus span.
     let joint_addr_regs = [
         registers::REG_JOINT0_ADDR,
         registers::REG_JOINT1_ADDR,
@@ -3545,69 +3496,70 @@ pub fn apply_runtime_profile_from_ini(
         registers::REG_JOINT3_ADDR,
     ];
     for (slot, k) in profile.kinematics.iter().enumerate() {
-        write_bytes_to_target(client, sim_table, node_id, joint_addr_regs[slot], &[k.addr])?;
+        patch_block_bytes(
+            &mut sensor_block,
+            registers::BURST_BLOCK_SENSOR_BUS,
+            joint_addr_regs[slot],
+            &[k.addr],
+        )?;
     }
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_MIN_POSITION_LIMIT,
-        &profile.kinematics[0].soft_limit_min_rad.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_MAX_POSITION_LIMIT,
-        &profile.kinematics[0].soft_limit_max_rad.to_le_bytes(),
-    )?;
 
-    // Write [calibration]
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_CALIBRATION_VALID,
-        &[u8::from(profile.calibration.valid)],
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_CALIBRATION_VOLTAGE,
-        &profile.calibration.calibration_voltage.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_HOMING_OFFSET,
-        &profile.calibration.homing_offset.to_le_bytes(),
-    )?;
-    write_bytes_to_target(
-        client,
-        sim_table,
-        node_id,
-        registers::REG_COUPLING_MASK,
-        &[profile.calibration.coupling_mask],
-    )?;
+    // [calibration] voltage/valid in the sensor-bus span; coupling,
+    // homing and per-motor zero/direction in limits/motor spans.
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_CALIBRATION_VALID, &[u8::from(profile.calibration.valid)])?;
+    patch_block_bytes(&mut sensor_block, registers::BURST_BLOCK_SENSOR_BUS, registers::REG_CALIBRATION_VOLTAGE, &profile.calibration.calibration_voltage.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_COUPLING_MASK, &[profile.calibration.coupling_mask])?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_HOMING_OFFSET, &profile.calibration.homing_offset.to_le_bytes())?;
     for slot in 0..4 {
         let base = registers::REG_MOTOR0_BASE + (slot as u16) * 32;
-        write_bytes_to_target(
-            client,
-            sim_table,
-            node_id,
-            base + 0x0E,
-            &profile.calibration.zero_electric_angle[slot].to_le_bytes(),
-        )?;
-        write_bytes_to_target(
-            client,
-            sim_table,
-            node_id,
-            base + 0x12,
-            &[profile.calibration.sensor_direction[slot]],
-        )?;
+        patch_block_bytes(&mut motor_block, registers::BURST_BLOCK_MOTOR_BANK, base + 0x0E, &profile.calibration.zero_electric_angle[slot].to_le_bytes())?;
+        patch_block_bytes(&mut motor_block, registers::BURST_BLOCK_MOTOR_BANK, base + 0x12, &[profile.calibration.sensor_direction[slot]])?;
     }
+
+    // [defaults] limits + gains in the limits/gains span; pole pairs in
+    // the motor bank. Soft position limits come from kinematics[0].
+    patch_block_bytes(&mut motor_block, registers::BURST_BLOCK_MOTOR_BANK, registers::REG_MOTOR0_POLE_PAIRS, &profile.defaults.pole_pairs.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VOLTAGE_LIMIT, &profile.defaults.voltage_limit.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_CURRENT_LIMIT, &profile.defaults.current_limit.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VELOCITY_LIMIT, &profile.defaults.velocity_limit.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_P_GAIN, &profile.defaults.pid_velocity_p.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_I_GAIN, &profile.defaults.pid_velocity_i.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_D_GAIN, &profile.defaults.pid_velocity_d.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_P_GAIN, &profile.defaults.pid_angle_p.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_I_GAIN, &profile.defaults.pid_angle_i.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_D_GAIN, &profile.defaults.pid_angle_d.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_MIN_POSITION_LIMIT, &profile.kinematics[0].soft_limit_min_rad.to_le_bytes())?;
+    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_MAX_POSITION_LIMIT, &profile.kinematics[0].soft_limit_max_rad.to_le_bytes())?;
+
+    // Three burst writes, then the atomic apply trigger.
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::BURST_BLOCK_SENSOR_BUS.offset,
+        &sensor_block,
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::BURST_BLOCK_MOTOR_BANK.offset,
+        &motor_block,
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::BURST_BLOCK_LIMITS_GAINS.offset,
+        &limits_block,
+    )?;
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_CMD_APPLY_CONFIG,
+        &[registers::CMD_APPLY_CONFIG],
+    )?;
 
     if save_to_flash {
         write_bytes_to_target(
@@ -3839,6 +3791,15 @@ mod tests {
         sim2[registers::REG_BOARD_NAME as usize..registers::REG_BOARD_NAME as usize + copy_len]
             .copy_from_slice(&name[..copy_len]);
 
+        // Foreign bytes inside the burst spans (not part of the profile)
+        // must survive the read-modify-write bursts.
+        sim2[registers::REG_KP_VELOCITY as usize..registers::REG_KP_VELOCITY as usize + 4]
+            .copy_from_slice(&9.5f32.to_le_bytes());
+        // (Offset +7 avoids the calibration-voltage register at 0x24,
+        // which overlaps the joint-name field in the legacy map layout.)
+        let joint0_name = registers::REG_JOINT0_NAME as usize + 7;
+        sim2[joint0_name..joint0_name + 4].copy_from_slice(b"ank!");
+
         apply_runtime_profile_from_ini(&mut client, &mut sim2, &[0x7FFF; 4], 64, &tmp_str, "", true)
             .expect("same-board restore must succeed");
         assert_eq!(
@@ -3850,6 +3811,21 @@ mod tests {
             sim2[registers::REG_SAVE_CONFIG_CMD as usize],
             registers::CMD_SAVE_CONFIG
         );
+        // Transactional apply trigger fired after the burst writes.
+        assert_eq!(
+            sim2[registers::REG_CMD_APPLY_CONFIG as usize],
+            registers::CMD_APPLY_CONFIG
+        );
+        // Foreign span bytes preserved by read-modify-write.
+        assert_eq!(
+            f32::from_le_bytes(
+                sim2[registers::REG_KP_VELOCITY as usize..registers::REG_KP_VELOCITY as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            9.5
+        );
+        assert_eq!(&sim2[joint0_name..joint0_name + 4], b"ank!");
 
         // Cross-board restore onto Microspora is rejected before writing any registers.
         let mut microspora_sim = vec![0u8; registers::CONTROL_TABLE_SIZE];

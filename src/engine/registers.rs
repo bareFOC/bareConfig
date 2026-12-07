@@ -5,16 +5,18 @@
 
 pub use barefoc_registers::bus::*;
 pub use barefoc_registers::{
-    decode_scan_freq_hz, decode_slot_supported_mask, encode_scan_freq_hz,
+    burst_block_motor, decode_scan_freq_hz, decode_slot_supported_mask, encode_scan_freq_hz,
     encode_slot_supported_mask, error_flags, reg_scan_sensor, reg_sensor_bus_addr,
-    reg_sensor_supported_mask, reg_sensor_type, CommandBlock, OperatingMode, SensorStatus,
+    reg_sensor_supported_mask, reg_sensor_type, BurstBlock, BURST_BLOCK_LIMITS_GAINS,
+    BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, CommandBlock, OperatingMode, SensorStatus,
     SensorTransport, SensorType, BROADCAST_ID, CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE,
     CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS, CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING,
-    CAP_TEMPERATURE, CAP_WATCHDOG, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS, COMMAND_BLOCK_LEN,
-    CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG, ERR_EXT_MAGNET_FAULT,
-    ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED, INST_ACTION, INST_PING,
-    INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS, SCAN_SENSOR_RECORD_SIZE,
-    SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT,
+    CAP_TEMPERATURE, CAP_WATCHDOG, CMD_APPLY_CONFIG, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS,
+    COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
+    ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED,
+    INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS,
+    RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
+    SENSOR_MASK_LOCKED_BIT,
 };
 
 /// Returns `(register_name, description)` for any byte address in the canonical
