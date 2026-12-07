@@ -7,17 +7,21 @@ pub use barefoc_registers::bus::*;
 pub use barefoc_registers::{
     burst_block_motor, decode_driver_capable_motor_mask, decode_scan_freq_hz,
     decode_slot_supported_mask, encode_driver_capable_motor_mask, encode_scan_freq_hz,
-    encode_slot_supported_mask, error_flags, reg_driver_capable_motor_mask,
-    reg_driver_half_bridge_count, reg_motor_type, reg_scan_sensor, reg_sensor_bus_addr,
-    reg_sensor_supported_mask, reg_sensor_type, BurstBlock, BURST_BLOCK_LIMITS_GAINS,
-    BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, CommandBlock, MotorType, OperatingMode,
-    SensorStatus, SensorTransport, SensorType, BROADCAST_ID, CAP_BRAKE_CHOPPER,
+    encode_slot_supported_mask, error_flags, reg_adrc_b0, reg_adrc_joint_base, reg_adrc_limit,
+    reg_adrc_omega_c, reg_adrc_omega_o, reg_driver_capable_motor_mask,
+    reg_driver_half_bridge_count, reg_motor_type, reg_outer_controller_mode, reg_scan_sensor,
+    reg_sensor_bus_addr, reg_sensor_supported_mask, reg_sensor_type, BurstBlock,
+    BURST_BLOCK_LIMITS_GAINS, BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, CommandBlock,
+    MotorType, OperatingMode, OuterControllerMode, SensorStatus, SensorTransport, SensorType,
+    BROADCAST_ID, CAP_BRAKE_CHOPPER, DEFAULT_ADRC_B0, DEFAULT_ADRC_LIMIT, DEFAULT_ADRC_OMEGA_C,
+    DEFAULT_ADRC_OMEGA_O,
     CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS, CAP_POWER_TELEMETRY,
     CAP_RTOS_PROFILING, CAP_TEMPERATURE, CAP_WATCHDOG, CMD_APPLY_CONFIG, CMD_SAVE_CONFIG,
     CMD_SCAN_SENSORS, COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER,
     ERR_EXT_BUS_WATCHDOG, ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS,
     ERR_EXT_STALL_DETECTED, INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE,
-    MAX_JOINTS, MOTOR_MASK_LOCKED_BIT, RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE,
+    MAX_JOINTS, MOTOR_MASK_LOCKED_BIT, OUTER_CONTROLLER_ADRC, OUTER_CONTROLLER_PID,
+    RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE,
     SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT,
 };
 
@@ -209,6 +213,26 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         REG_DRIVER1_HALF_BRIDGE_COUNT => ("REG_DRIVER1_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 1 (0=indexed STEP/DIR)"),
         REG_DRIVER2_HALF_BRIDGE_COUNT => ("REG_DRIVER2_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 2 (0=indexed STEP/DIR)"),
         REG_DRIVER3_HALF_BRIDGE_COUNT => ("REG_DRIVER3_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 3 (0=indexed STEP/DIR)"),
+        0x264 => ("REG_OUTER_CONTROLLER0_MODE", "u8 joint 0 outer controller (0=PID,1=ADRC)"),
+        0x265 => ("REG_OUTER_CONTROLLER1_MODE", "u8 joint 1 outer controller (0=PID,1=ADRC)"),
+        0x266 => ("REG_OUTER_CONTROLLER2_MODE", "u8 joint 2 outer controller (0=PID,1=ADRC)"),
+        0x267 => ("REG_OUTER_CONTROLLER3_MODE", "u8 joint 3 outer controller (0=PID,1=ADRC)"),
+        0x268..=0x26B => ("REG_JOINT0_ADRC_OMEGA_C", "f32 ADRC omega_c joint 0 (rad/s)"),
+        0x26C..=0x26F => ("REG_JOINT0_ADRC_OMEGA_O", "f32 ADRC omega_o joint 0 (rad/s)"),
+        0x270..=0x273 => ("REG_JOINT0_ADRC_B0", "f32 ADRC b0 joint 0"),
+        0x274..=0x277 => ("REG_JOINT0_ADRC_LIMIT", "f32 ADRC output limit joint 0 (0=unlimited)"),
+        0x278..=0x27B => ("REG_JOINT1_ADRC_OMEGA_C", "f32 ADRC omega_c joint 1 (rad/s)"),
+        0x27C..=0x27F => ("REG_JOINT1_ADRC_OMEGA_O", "f32 ADRC omega_o joint 1 (rad/s)"),
+        0x280..=0x283 => ("REG_JOINT1_ADRC_B0", "f32 ADRC b0 joint 1"),
+        0x284..=0x287 => ("REG_JOINT1_ADRC_LIMIT", "f32 ADRC output limit joint 1 (0=unlimited)"),
+        0x288..=0x28B => ("REG_JOINT2_ADRC_OMEGA_C", "f32 ADRC omega_c joint 2 (rad/s)"),
+        0x28C..=0x28F => ("REG_JOINT2_ADRC_OMEGA_O", "f32 ADRC omega_o joint 2 (rad/s)"),
+        0x290..=0x293 => ("REG_JOINT2_ADRC_B0", "f32 ADRC b0 joint 2"),
+        0x294..=0x297 => ("REG_JOINT2_ADRC_LIMIT", "f32 ADRC output limit joint 2 (0=unlimited)"),
+        0x298..=0x29B => ("REG_JOINT3_ADRC_OMEGA_C", "f32 ADRC omega_c joint 3 (rad/s)"),
+        0x29C..=0x29F => ("REG_JOINT3_ADRC_OMEGA_O", "f32 ADRC omega_o joint 3 (rad/s)"),
+        0x2A0..=0x2A3 => ("REG_JOINT3_ADRC_B0", "f32 ADRC b0 joint 3"),
+        0x2A4..=0x2A7 => ("REG_JOINT3_ADRC_LIMIT", "f32 ADRC output limit joint 3 (0=unlimited)"),
         _ => ("RESERVED", "Unmapped / reserved byte"),
     }
 }
@@ -225,7 +249,9 @@ pub fn is_known_register(addr: u16) -> bool {
             | 0x184 | 0x188 | 0x18C | 0x190 | 0x194 | 0x198 | 0x19C | 0x1B0 | 0x1B4 | 0x1B8
             | 0x1BC | 0x1BE | 0x1C0 | 0x1D0 | 0x1D4 | 0x1D5 | 0x1D6 | 0x1F8 | 0x230 | 0x234
             | 0x238 | 0x23C | 0x248 | 0x250 | 0x254 | 0x258 | 0x25C | 0x260 | 0x261 | 0x262
-            | 0x263 | 0x12E | 0x12F
+            | 0x263 | 0x12E | 0x12F | 0x264 | 0x265 | 0x266 | 0x267 | 0x268 | 0x26C | 0x270
+            | 0x274 | 0x278 | 0x27C | 0x280 | 0x284 | 0x288 | 0x28C | 0x290 | 0x294 | 0x298
+            | 0x29C | 0x2A0 | 0x2A4
     )
 }
 
@@ -270,6 +296,14 @@ mod tests {
         assert_eq!(REG_DRIVER0_HALF_BRIDGE_COUNT, 0x260);
         assert_eq!(reg_motor_type(2), Some(REG_MOTOR2_TYPE as usize));
         assert_eq!(reg_motor_type(4), None);
+        // ADRC extended block (0x264..0x2A8), after driver half-bridges.
+        assert_eq!(REG_OUTER_CONTROLLER0_MODE, 0x264);
+        assert_eq!(reg_outer_controller_mode(3), Some(0x267));
+        assert_eq!(reg_adrc_omega_c(0), Some(0x268));
+        assert_eq!(reg_adrc_limit(3), Some(0x2A4));
+        assert_eq!(reg_adrc_b0(4), None);
+        assert!(is_known_register(0x268));
+        assert!(is_known_register(0x2A4));
     }
 
     #[test]

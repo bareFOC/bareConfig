@@ -3259,6 +3259,37 @@ pub fn read_runtime_profile_to_ini(
             soft_limit_max_rad: max_pos,
             ..Default::default()
         };
+        // Per-joint outer-controller + ADRC tuning (extended registers).
+        // The simulated table has no extended space, so an all-zero read
+        // keeps the DEFAULT_ADRC_* staging from `Default`.
+        let mode_raw = registers::reg_outer_controller_mode(slot)
+            .map(|off| read_u8_target(client, sim_table, node_id, off as u16))
+            .unwrap_or(0);
+        profile.kinematics[slot].outer_controller = registers::OuterControllerMode::try_from(mode_raw)
+            .unwrap_or(registers::OuterControllerMode::Pid)
+            .as_str()
+            .to_string();
+        let mut oc = registers::reg_adrc_omega_c(slot)
+            .map(|off| read_f32_target(client, sim_table, node_id, off as u16))
+            .unwrap_or(0.0);
+        let mut oo = registers::reg_adrc_omega_o(slot)
+            .map(|off| read_f32_target(client, sim_table, node_id, off as u16))
+            .unwrap_or(0.0);
+        let mut b0 = registers::reg_adrc_b0(slot)
+            .map(|off| read_f32_target(client, sim_table, node_id, off as u16))
+            .unwrap_or(0.0);
+        let lim = registers::reg_adrc_limit(slot)
+            .map(|off| read_f32_target(client, sim_table, node_id, off as u16))
+            .unwrap_or(0.0);
+        if oc == 0.0 && oo == 0.0 && b0 == 0.0 {
+            oc = registers::DEFAULT_ADRC_OMEGA_C;
+            oo = registers::DEFAULT_ADRC_OMEGA_O;
+            b0 = registers::DEFAULT_ADRC_B0;
+        }
+        profile.kinematics[slot].adrc_omega_c = oc;
+        profile.kinematics[slot].adrc_omega_o = oo;
+        profile.kinematics[slot].adrc_b0 = b0;
+        profile.kinematics[slot].adrc_limit = lim;
     }
 
     let mut zero_angles = [0.0f32; 4];
@@ -3530,6 +3561,32 @@ pub fn apply_runtime_profile_from_ini(
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_D_GAIN, &profile.defaults.pid_angle_d.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_MIN_POSITION_LIMIT, &profile.kinematics[0].soft_limit_min_rad.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_MAX_POSITION_LIMIT, &profile.kinematics[0].soft_limit_max_rad.to_le_bytes())?;
+
+    // [kinematics j0..j3] outer-controller mode + ADRC tuning live in the
+    // extended register space (0x264..0x2A8), written per-register before
+    // the atomic apply trigger so firmware validates them together with
+    // the burst-staged profile. Unknown mode strings reject up front.
+    for (slot, k) in profile.kinematics.iter().enumerate() {
+        let mode = registers::OuterControllerMode::from_str_name(&k.outer_controller).ok_or_else(|| {
+            format!(
+                "Unknown outer_controller '{}' in [kinematics j{slot}] (expected pid|adrc)",
+                k.outer_controller
+            )
+        })?;
+        if let Some(off) = registers::reg_outer_controller_mode(slot) {
+            write_bytes_to_target(client, sim_table, node_id, off as u16, &[mode as u8])?;
+        }
+        for (off, v) in [
+            (registers::reg_adrc_omega_c(slot), k.adrc_omega_c),
+            (registers::reg_adrc_omega_o(slot), k.adrc_omega_o),
+            (registers::reg_adrc_b0(slot), k.adrc_b0),
+            (registers::reg_adrc_limit(slot), k.adrc_limit),
+        ] {
+            if let Some(off) = off {
+                write_bytes_to_target(client, sim_table, node_id, off as u16, &v.to_le_bytes())?;
+            }
+        }
+    }
 
     // Three burst writes, then the atomic apply trigger.
     write_bytes_to_target(

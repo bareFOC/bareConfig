@@ -542,7 +542,7 @@ impl StudioState {
                                         let inner_w = (left_w - 34.0).max(200.0);
                                         ui.set_width(inner_w);
                                         ui.set_max_width(inner_w);
-                                        col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme);
+                                        col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme, active_motor as usize);
                                     });
                             },
                         );
@@ -565,7 +565,7 @@ impl StudioState {
                             let inner_w = (content_w - 34.0).max(200.0);
                             ui.set_width(inner_w);
                             ui.set_max_width(inner_w);
-                            col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme);
+                            col1_diagram::render_cascaded_diagram(&mut self.diagram, ui, worker, theme, active_motor as usize);
                         });
                     ui.add_space(12.0);
                     self.render_safety_limits_card(ui, worker, theme, content_w);

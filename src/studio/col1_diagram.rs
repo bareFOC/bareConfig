@@ -6,6 +6,17 @@ use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::theme::ThemeMode;
 
 pub struct CascadedDiagramState {
+    /// Outer-loop selector for the active joint: `false` = PID, `true` = ADRC.
+    pub outer_adrc: bool,
+    /// ADRC controller bandwidth ωc (rad/s) for the active joint.
+    pub adrc_omega_c: f32,
+    /// ADRC observer bandwidth ωo (rad/s) for the active joint.
+    pub adrc_omega_o: f32,
+    /// ADRC nominal control gain b0 for the active joint.
+    pub adrc_b0: f32,
+    /// ADRC symmetric output limit (`0` = unlimited) for the active joint.
+    pub adrc_limit: f32,
+
     pub pos_p: f32,
     pub pos_i: f32,
     pub pos_d: f32,
@@ -24,6 +35,12 @@ pub struct CascadedDiagramState {
 impl Default for CascadedDiagramState {
     fn default() -> Self {
         Self {
+            outer_adrc: false,
+            adrc_omega_c: registers::DEFAULT_ADRC_OMEGA_C,
+            adrc_omega_o: registers::DEFAULT_ADRC_OMEGA_O,
+            adrc_b0: registers::DEFAULT_ADRC_B0,
+            adrc_limit: registers::DEFAULT_ADRC_LIMIT,
+
             pos_p: 25.0,
             pos_i: 0.0,
             pos_d: 0.05,
@@ -46,10 +63,66 @@ pub fn render_cascaded_diagram(
     ui: &mut Ui,
     worker: &WorkerHandles,
     theme: &ThemeMode,
+    active_joint: usize,
 ) {
     ui.heading("Cascaded Control Loop Diagram");
     ui.label("Interactive block diagram with live gain pills. Adjusting pills writes to actuator RAM.");
     ui.add_space(6.0);
+
+    // Outer joint-loop selector: PID (default) or 2nd-order LADRC.
+    // Writes target the active joint's extended registers
+    // (OuterController{i}Mode / Adrc*{i} at 0x264..0x2A8).
+    let joint_slot = active_joint.min(3);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Outer Joint Loop").strong().color(theme.info()));
+            let mode_reg = registers::reg_outer_controller_mode(joint_slot)
+                .map(|off| off as u16)
+                .unwrap_or(registers::REG_OUTER_CONTROLLER0_MODE);
+            if ui
+                .checkbox(&mut state.outer_adrc, "ADRC (ESO)")
+                .changed()
+            {
+                let mode = if state.outer_adrc {
+                    registers::OUTER_CONTROLLER_ADRC
+                } else {
+                    registers::OUTER_CONTROLLER_PID
+                };
+                worker.send(WorkerCommand::WriteRegister {
+                    node_id: 1,
+                    address: mode_reg,
+                    data: vec![mode],
+                });
+            }
+            ui.label(if state.outer_adrc { "LADRC active" } else { "PID active" });
+        });
+        if state.outer_adrc {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("u = (kp·(θref−z1) − kd·z2 − z3)/b0 · kp=ωc², kd=2ωc, β={3ωo, 3ωo², ωo³} · ESO anti-windup via u_sat")
+                    .size(11.0)
+                    .color(theme.text_muted()),
+            );
+            ui.add_space(4.0);
+            let pill = |ui: &mut Ui,
+                        state: &mut CascadedDiagramState,
+                        name: &str,
+                        get: fn(&mut CascadedDiagramState) -> &mut f32,
+                        range: std::ops::RangeInclusive<f32>,
+                        reg: Option<usize>,
+                        worker: &WorkerHandles,
+                        theme: &ThemeMode| {
+                render_gain_pill(ui, name, get(state), range, worker, reg.map(|o| o as u16).unwrap_or(0), theme);
+            };
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, state, "ωc (rad/s)", |s| &mut s.adrc_omega_c, 1.0..=100.0, registers::reg_adrc_omega_c(joint_slot), worker, theme);
+                pill(ui, state, "ωo (rad/s)", |s| &mut s.adrc_omega_o, 5.0..=250.0, registers::reg_adrc_omega_o(joint_slot), worker, theme);
+                pill(ui, state, "b0", |s| &mut s.adrc_b0, 0.05..=20.0, registers::reg_adrc_b0(joint_slot), worker, theme);
+                pill(ui, state, "Limit", |s| &mut s.adrc_limit, 0.0..=200.0, registers::reg_adrc_limit(joint_slot), worker, theme);
+            });
+        }
+    });
+    ui.add_space(8.0);
 
     // Loop 1: Position Loop Block
     egui::Frame::group(ui.style()).show(ui, |ui| {
