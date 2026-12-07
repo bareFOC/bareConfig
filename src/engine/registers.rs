@@ -5,19 +5,83 @@
 
 pub use barefoc_registers::bus::*;
 pub use barefoc_registers::{
-    burst_block_motor, decode_scan_freq_hz, decode_slot_supported_mask, encode_scan_freq_hz,
-    encode_slot_supported_mask, error_flags, reg_scan_sensor, reg_sensor_bus_addr,
+    burst_block_motor, decode_driver_capable_motor_mask, decode_scan_freq_hz,
+    decode_slot_supported_mask, encode_driver_capable_motor_mask, encode_scan_freq_hz,
+    encode_slot_supported_mask, error_flags, reg_driver_capable_motor_mask,
+    reg_driver_half_bridge_count, reg_motor_type, reg_scan_sensor, reg_sensor_bus_addr,
     reg_sensor_supported_mask, reg_sensor_type, BurstBlock, BURST_BLOCK_LIMITS_GAINS,
-    BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, CommandBlock, OperatingMode, SensorStatus,
-    SensorTransport, SensorType, BROADCAST_ID, CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE,
-    CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS, CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING,
-    CAP_TEMPERATURE, CAP_WATCHDOG, CMD_APPLY_CONFIG, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS,
-    COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
-    ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED,
-    INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS,
-    RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
-    SENSOR_MASK_LOCKED_BIT,
+    BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, CommandBlock, MotorType, OperatingMode,
+    SensorStatus, SensorTransport, SensorType, BROADCAST_ID, CAP_BRAKE_CHOPPER,
+    CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS, CAP_POWER_TELEMETRY,
+    CAP_RTOS_PROFILING, CAP_TEMPERATURE, CAP_WATCHDOG, CMD_APPLY_CONFIG, CMD_SAVE_CONFIG,
+    CMD_SCAN_SENSORS, COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER,
+    ERR_EXT_BUS_WATCHDOG, ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS,
+    ERR_EXT_STALL_DETECTED, INST_ACTION, INST_PING, INST_READ, INST_SYNC_WRITE, INST_WRITE,
+    MAX_JOINTS, MOTOR_MASK_LOCKED_BIT, RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE,
+    SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT,
 };
+
+/// Motor-type options offered for a driver slot: the capable types in
+/// `capable_motor_mask`, restricted to `None` only when the slot is locked
+/// (a locked slot's type is fixed by its preset — no dropdown).
+pub fn motor_type_options(capable_motor_mask: u16, runtime_configurable: bool) -> Vec<MotorType> {
+    if !runtime_configurable {
+        return MotorType::ALL
+            .iter()
+            .copied()
+            .filter(|ty| capable_motor_mask & ty.bit() != 0)
+            .collect();
+    }
+    let mut out = vec![MotorType::None];
+    out.extend(
+        MotorType::ALL
+            .iter()
+            .copied()
+            .filter(|ty| *ty != MotorType::None && capable_motor_mask & ty.bit() != 0),
+    );
+    out
+}
+
+/// Display label for a motor type on a driver without per-phase shunts
+/// (BLDC degrades to voltage / total-current mode; locked slots annotated).
+pub fn motor_type_label(motor_type: MotorType, runtime_configurable: bool, has_per_phase_shunts: bool) -> String {
+    let base = match motor_type {
+        MotorType::None => "None",
+        MotorType::Bldc => "BLDC",
+        MotorType::Dc => "DC",
+        MotorType::Stepper => "Stepper",
+    };
+    if !runtime_configurable {
+        return format!("{base} (Locked)");
+    }
+    if motor_type == MotorType::Bldc && !has_per_phase_shunts {
+        return "BLDC (Voltage / Total-Current Mode)".to_string();
+    }
+    base.to_string()
+}
+
+/// Half-bridge budget bar label, e.g.
+/// `[Stepper (4)][DC (2)][DC (2)]  8 / 8 Half-Bridges Used`.
+/// Mirrors the `ControlTable` budget rule (indexed slots claim nothing).
+pub fn half_bridge_budget_label(motor_types: &[MotorType], half_bridge_counts: &[u8]) -> String {
+    let (claimed, total) = bare_bsp::total_half_bridge_claim(motor_types, half_bridge_counts);
+    let mut bar = String::new();
+    for (i, ty) in motor_types.iter().enumerate() {
+        if half_bridge_counts.get(i).copied().unwrap_or(0) > 0 && *ty != MotorType::None {
+            bar.push_str(&format!(
+                "[{} ({})]",
+                match ty {
+                    MotorType::Bldc => "BLDC",
+                    MotorType::Dc => "DC",
+                    MotorType::Stepper => "Stepper",
+                    MotorType::None => "None",
+                },
+                ty.half_bridge_claim()
+            ));
+        }
+    }
+    format!("{bar}  {claimed} / {total} Half-Bridges Used")
+}
 
 /// Returns `(register_name, description)` for any byte address in the canonical
 /// 512-byte control table (plus MultiBus extended offsets).
@@ -78,6 +142,8 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         0x128..=0x12B => ("REG_PROFILE_ACCELERATION", "f32 trapezoidal profile acceleration (rad/s^2)"),
         0x12C => ("REG_TORQUE_ENABLE", "u8 bridge enable (0=coast, 1=armed)"),
         0x12D => ("REG_OPERATING_MODE", "u8 OperatingMode (0=torque..7=open_angle)"),
+        0x12E => ("REG_MOTOR0_TYPE", "u8 runtime motor type slot 0 (0=None,1=BLDC,2=DC,3=Stepper)"),
+        0x12F => ("REG_MOTOR1_TYPE", "u8 runtime motor type slot 1 (0=None,1=BLDC,2=DC,3=Stepper)"),
         0x130..=0x133 => ("REG_GOAL_POSITION", "f32 target position (rad)"),
         0x134..=0x137 => ("REG_GOAL_VELOCITY", "f32 target velocity (rad/s)"),
         0x138..=0x13B => ("REG_GOAL_CURRENT", "f32 target current / torque (A)"),
@@ -123,6 +189,8 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         0x1D0..=0x1D1 => ("REG_LOOP_TIME_US", "u16 FOC loop execution time (us)"),
         0x1D2..=0x1D3 => ("REG_MAX_LOOP_JITTER_US", "u16 max FOC loop jitter (us)"),
         0x1D4 => ("REG_CPU_LOAD_PCT", "u8 RTOS CPU load (%)"),
+        0x1D5 => ("REG_MOTOR2_TYPE", "u8 runtime motor type slot 2 (0=None,1=BLDC,2=DC,3=Stepper)"),
+        0x1D6 => ("REG_MOTOR3_TYPE", "u8 runtime motor type slot 3 (0=None,1=BLDC,2=DC,3=Stepper)"),
         0x1D8..=0x1DB => ("REG_HARDWARE_ERROR_STATUS_EXT", "u32 extended fault flags"),
         0x1DC..=0x1DF => ("REG_TOTAL_OPERATING_HOURS", "f32 lifetime operating hours"),
         0x1E0..=0x1E7 => ("REG_TOTAL_REVOLUTIONS", "f64 lifetime shaft revolutions"),
@@ -133,6 +201,14 @@ pub fn describe_register(addr: u16) -> (&'static str, &'static str) {
         REG_SENSOR2_SUPPORTED_MASK..=0x239 => ("REG_SENSOR2_SUPPORTED_MASK", "u16 slot 2 capability bitmask + lock bit"),
         REG_SENSOR3_SUPPORTED_MASK..=0x23D => ("REG_SENSOR3_SUPPORTED_MASK", "u16 slot 3 capability bitmask + lock bit"),
         REG_SENSOR_MAP..=0x24B => ("REG_SENSOR_MAP", "4B runtime sensor-to-motor slot map"),
+        REG_DRIVER0_CAPABLE_MOTOR_MASK..=0x251 => ("REG_DRIVER0_CAPABLE_MOTOR_MASK", "u16 capable motor types + lock bit, driver slot 0"),
+        REG_DRIVER1_CAPABLE_MOTOR_MASK..=0x255 => ("REG_DRIVER1_CAPABLE_MOTOR_MASK", "u16 capable motor types + lock bit, driver slot 1"),
+        REG_DRIVER2_CAPABLE_MOTOR_MASK..=0x259 => ("REG_DRIVER2_CAPABLE_MOTOR_MASK", "u16 capable motor types + lock bit, driver slot 2"),
+        REG_DRIVER3_CAPABLE_MOTOR_MASK..=0x25D => ("REG_DRIVER3_CAPABLE_MOTOR_MASK", "u16 capable motor types + lock bit, driver slot 3"),
+        REG_DRIVER0_HALF_BRIDGE_COUNT => ("REG_DRIVER0_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 0 (0=indexed STEP/DIR)"),
+        REG_DRIVER1_HALF_BRIDGE_COUNT => ("REG_DRIVER1_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 1 (0=indexed STEP/DIR)"),
+        REG_DRIVER2_HALF_BRIDGE_COUNT => ("REG_DRIVER2_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 2 (0=indexed STEP/DIR)"),
+        REG_DRIVER3_HALF_BRIDGE_COUNT => ("REG_DRIVER3_HALF_BRIDGE_COUNT", "u8 half-bridge count, driver slot 3 (0=indexed STEP/DIR)"),
         _ => ("RESERVED", "Unmapped / reserved byte"),
     }
 }
@@ -147,8 +223,9 @@ pub fn is_known_register(addr: u16) -> bool {
             | 0x124 | 0x128 | 0x12C | 0x12D | 0x130 | 0x134 | 0x138 | 0x13C | 0x140 | 0x142
             | 0x144 | 0x148 | 0x14C | 0x150 | 0x154 | 0x16A | 0x16E | 0x172 | 0x176 | 0x180
             | 0x184 | 0x188 | 0x18C | 0x190 | 0x194 | 0x198 | 0x19C | 0x1B0 | 0x1B4 | 0x1B8
-            | 0x1BC | 0x1BE | 0x1C0 | 0x1D0 | 0x1D4 | 0x1F8 | 0x230 | 0x234 | 0x238 | 0x23C
-            | 0x248
+            | 0x1BC | 0x1BE | 0x1C0 | 0x1D0 | 0x1D4 | 0x1D5 | 0x1D6 | 0x1F8 | 0x230 | 0x234
+            | 0x238 | 0x23C | 0x248 | 0x250 | 0x254 | 0x258 | 0x25C | 0x260 | 0x261 | 0x262
+            | 0x263 | 0x12E | 0x12F
     )
 }
 
@@ -184,5 +261,61 @@ mod tests {
         assert_eq!(REG_SENSOR2_SUPPORTED_MASK, 0x238);
         assert_eq!(REG_SENSOR3_SUPPORTED_MASK, 0x23C);
         assert_eq!(REG_SENSOR_MAP, 0x248);
+        assert_eq!(REG_MOTOR0_TYPE, 0x12E);
+        assert_eq!(REG_MOTOR1_TYPE, 0x12F);
+        assert_eq!(REG_MOTOR2_TYPE, 0x1D5);
+        assert_eq!(REG_MOTOR3_TYPE, 0x1D6);
+        assert_eq!(REG_DRIVER0_CAPABLE_MOTOR_MASK, 0x250);
+        assert_eq!(REG_DRIVER3_CAPABLE_MOTOR_MASK, 0x25C);
+        assert_eq!(REG_DRIVER0_HALF_BRIDGE_COUNT, 0x260);
+        assert_eq!(reg_motor_type(2), Some(REG_MOTOR2_TYPE as usize));
+        assert_eq!(reg_motor_type(4), None);
+    }
+
+    #[test]
+    fn motor_type_options_filter_by_mask_and_lock() {
+        let bldc_dc = MotorType::Bldc.bit() | MotorType::Dc.bit();
+        assert_eq!(
+            motor_type_options(bldc_dc, true),
+            vec![MotorType::None, MotorType::Bldc, MotorType::Dc]
+        );
+        // Locked tmc2209: Stepper only, no None/dropdown freedom.
+        assert_eq!(
+            motor_type_options(MotorType::Stepper.bit(), false),
+            vec![MotorType::Stepper]
+        );
+        assert_eq!(
+            motor_type_label(MotorType::Stepper, false, false),
+            "Stepper (Locked)"
+        );
+        assert_eq!(
+            motor_type_label(MotorType::Bldc, true, false),
+            "BLDC (Voltage / Total-Current Mode)"
+        );
+        assert_eq!(motor_type_label(MotorType::Bldc, true, true), "BLDC");
+
+        let raw = encode_driver_capable_motor_mask(MotorType::Stepper.bit(), false);
+        assert_eq!(raw & MOTOR_MASK_LOCKED_BIT, MOTOR_MASK_LOCKED_BIT);
+        assert_eq!(
+            decode_driver_capable_motor_mask(raw),
+            (MotorType::Stepper.bit(), false)
+        );
+    }
+
+    #[test]
+    fn half_bridge_budget_label_counts_claims() {
+        let label = half_bridge_budget_label(
+            &[
+                MotorType::Stepper,
+                MotorType::Dc,
+                MotorType::Dc,
+                MotorType::Stepper,
+            ],
+            &[4, 3, 3, 0],
+        );
+        assert_eq!(
+            label,
+            "[Stepper (4)][DC (2)][DC (2)]  8 / 10 Half-Bridges Used"
+        );
     }
 }

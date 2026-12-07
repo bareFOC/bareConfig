@@ -7,6 +7,7 @@
 use std::path::Path;
 use egui::{CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextFormat, Ui};
 use egui::text::LayoutJob;
+use barefoc_registers::MotorType;
 use crate::bsp::discovery::DiscoveredBoard;
 use crate::bsp::schema::{parse_bareboot_cfg, parse_barefoc_cfg};
 use crate::icons;
@@ -133,13 +134,19 @@ impl CfgEditorState {
                 Ok(cfg) => {
                     self.is_valid = true;
                     self.validation_status = "Valid runtime INI profile".to_string();
+                    let motor_types: Vec<String> = cfg
+                        .motors
+                        .iter()
+                        .map(|m| m.motor_type.clone())
+                        .collect();
                     self.inferred_summary = format!(
-                        "Board: {} (0x{:04X}) | Node: {} | Sensor0: {} (0x{:02X})",
+                        "Board: {} (0x{:04X}) | Node: {} | Sensor0: {} (0x{:02X}) | Motors: {}",
                         cfg.identity.board_name,
                         cfg.identity.model_number,
                         cfg.identity.node_id,
                         cfg.sensors[0].sensor_type,
                         cfg.sensors[0].addr_or_cs,
+                        motor_types.join("/"),
                     );
                 }
                 Err(e) => {
@@ -177,7 +184,31 @@ impl CfgEditorState {
                         .motor_driver
                         .values()
                         .next()
-                        .map(|g| format!("PWM: {} kHz ({})", g.pwm_frequency_hz / 1000, g.driver_type))
+                        .map(|g| {
+                            let preset_note =
+                                bare_bsp::lookup_driver_preset(&g.driver_type)
+                                    .map(|p| {
+                                        if p.runtime_configurable {
+                                            format!(
+                                                " [{} HB, {} capable]",
+                                                p.half_bridge_count,
+                                                [MotorType::Bldc, MotorType::Dc, MotorType::Stepper]
+                                                    .iter()
+                                                    .filter(|t| p.supports(**t))
+                                                    .map(|t| t.as_str().to_ascii_uppercase())
+                                                    .collect::<Vec<_>>()
+                                                    .join("|")
+                                            )
+                                        } else {
+                                            " [Locked]".to_string()
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                            format!(
+                                "PWM: {} kHz ({}{})",
+                                g.pwm_frequency_hz / 1000, g.driver_type, preset_note
+                            )
+                        })
                         .unwrap_or_else(|| "PWM: auto".to_string());
                     let mem_str = format!(
                         "Flash {}KB / App 0x{:08X}",
