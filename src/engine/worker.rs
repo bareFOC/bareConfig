@@ -267,6 +267,7 @@ pub enum UiEvent {
     Error(String),
     Progress(u8),
     NodeDiscovered(DiscoveredNode),
+    BusScanComplete { found_count: usize },
     Telemetry(TelemetryData),
     ControlTableData { node_id: u8, table: Vec<u8> },
     RegisterValue { node_id: u8, address: u16, data: Vec<u8> },
@@ -763,6 +764,16 @@ impl WasmSimWorker {
     }
 
     fn emit_discovery(&self) {
+        let is_sim = matches!(self.active_transport, Some(TransportConfig::Simulated { .. }));
+        if !is_sim {
+            // Physical serial / bus / SWD links in browser preview without a verified BareFOC reply
+            // finish probing cleanly with 0 nodes so the inline blank-board Build & Flash flow triggers.
+            let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 0 });
+            let _ = self
+                .event_tx
+                .send(UiEvent::Status("Bus scan complete: no BareFOC firmware responded".to_string()));
+            return;
+        }
         let node = DiscoveredNode {
             node_id: 1,
             model_number: 0x0100,
@@ -770,6 +781,7 @@ impl WasmSimWorker {
             uid: [0x32, 0x58, 0x30, 0x36, 0x35, 0x30, 0x18, 0x00, 0x24, 0x00, 0x48, 0x00],
         };
         let _ = self.event_tx.send(UiEvent::NodeDiscovered(node));
+        let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 1 });
         let _ = self.event_tx.send(UiEvent::ControlTableData {
             node_id: 1,
             table: self.sim_table.to_vec(),
@@ -789,10 +801,10 @@ impl WasmSimWorker {
                 let info = match &transport {
                     TransportConfig::Simulated { node_id } => format!("Simulation #{node_id}"),
                     TransportConfig::Serial { port, baud } => format!("Web Serial ({port} @ {baud})"),
-                    TransportConfig::I2c { bus, address } => format!("Sim I2C ({bus} 0x{address:02X})"),
-                    TransportConfig::I3c { bus, address } => format!("Sim I3C ({bus} 0x{address:02X})"),
-                    TransportConfig::Can { interface, bitrate } => format!("Sim CAN ({interface} @ {bitrate})"),
-                    TransportConfig::ProbeRs { chip, .. } => format!("Sim SWD ({chip})"),
+                    TransportConfig::I2c { bus, address } => format!("I2C ({bus} 0x{address:02X})"),
+                    TransportConfig::I3c { bus, address } => format!("I3C ({bus} 0x{address:02X})"),
+                    TransportConfig::Can { interface, bitrate } => format!("CAN ({interface} @ {bitrate})"),
+                    TransportConfig::ProbeRs { chip, .. } => format!("SWD Probe ({chip})"),
                 };
                 self.active_transport = Some(transport);
                 let _ = self.event_tx.send(UiEvent::Connected { info });
@@ -2800,7 +2812,14 @@ impl WorkerState {
                     found += 1;
                 }
             }
+            let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: found });
             let _ = self.event_tx.send(UiEvent::Status(format!("Bus scan complete: found {found} node(s)")));
+        } else if matches!(self.active_transport, Some(TransportConfig::ProbeRs { .. })) {
+            // SWD probe connects at the debug/MCU layer where a brand-new board has no BareFOC app yet.
+            let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 0 });
+            let _ = self.event_tx.send(UiEvent::Status(
+                "SWD target connected — no BareFOC firmware detected; select a board config to build & flash".to_string(),
+            ));
         } else {
             let node = DiscoveredNode {
                 node_id: 1,
@@ -2809,6 +2828,7 @@ impl WorkerState {
                 uid: [0x32, 0x58, 0x30, 0x36, 0x35, 0x30, 0x18, 0x00, 0x24, 0x00, 0x48, 0x00],
             };
             let _ = self.event_tx.send(UiEvent::NodeDiscovered(node));
+            let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 1 });
             let _ = self.event_tx.send(UiEvent::Status("Found 1 actuator node (Node 1)".to_string()));
             self.record_sniffer(
                 PacketDirection::NodeToHost,

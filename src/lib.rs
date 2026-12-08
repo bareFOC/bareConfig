@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod setup;
 pub mod studio;
 pub mod theme;
+pub mod ui_kit;
 
 pub use app::{AppMode, BareconfigApp};
 pub use home::{HomeAction, HomeState};

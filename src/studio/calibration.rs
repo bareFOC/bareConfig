@@ -14,7 +14,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, RichText, Stroke, Ui, UiBuilder, Vec2};
 
 use crate::bsp::schema::BarefocBoardConfig;
 use crate::engine::registers::SensorType;
@@ -22,6 +22,7 @@ use crate::engine::worker::{DiscoveredSensorInfo, TelemetryData, WorkerCommand, 
 use crate::icons;
 use crate::studio::col3_vector_scope::{self, VectorScopeState};
 use crate::theme::ThemeMode;
+use crate::ui_kit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibrationAction {
@@ -990,290 +991,126 @@ pub fn render_calibration(
         state.selected_motor_slot = 0;
     }
 
-    let total_rect = ui.available_rect_before_wrap();
-    let footer_h = 52.0;
-    let gap = 12.0;
-
-    let footer_rect = Rect::from_min_size(
-        Pos2::new(total_rect.left(), (total_rect.bottom() - footer_h).max(total_rect.top() + 200.0)),
-        Vec2::new(total_rect.width(), footer_h),
+    let outer_w = (ui.available_width() - 4.0).max(260.0);
+    let (cal_count, enabled_count) = state.aligned_enabled_counts();
+    let subtitle = format!(
+        "{enabled_count}/{} motors enabled · {cal_count} aligned · Configure drivers, rotor sensors, alignment & external sensors.",
+        state.motors.len()
     );
-    let body_h = (footer_rect.top() - gap - total_rect.top()).max(200.0);
-    let body_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), body_h));
+    let save_label = if state.dirty {
+        "Save to Board & Profile *"
+    } else {
+        "Save to Board & Profile"
+    };
+    let status_text = state.save_status.clone();
+    let mut do_save = false;
+    let mut do_continue = false;
 
-    ui.allocate_rect(total_rect, egui::Sense::hover());
+    // =========================================================================
+    // UNIFIED WORKSPACE PAGE HEADER (Primary Save Action TOP-RIGHT)
+    // =========================================================================
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        outer_w,
+        "settings",
+        "Motors & Hardware",
+        &subtitle,
+        if status_text.is_empty() {
+            None
+        } else {
+            Some((status_text.as_str(), success))
+        },
+        |ui| {
+            if ui_kit::primary_button(ui, theme, save_label, true).clicked() {
+                do_save = true;
+            }
+            if ui_kit::accent_button(ui, theme, "Joints & Drive ->", true).clicked() {
+                do_continue = true;
+            }
+        },
+    );
+    if do_save {
+        state.save_board_and_profile(worker);
+    }
+    if do_continue {
+        state.stop_open_loop(worker);
+        action = CalibrationAction::ContinueToDrive;
+    }
+
+    ui.add_space(10.0);
 
     // -------------------------------------------------------------------------
-    // SCROLLABLE TWO-SECTION WORKSPACE
+    // FULL-HEIGHT SCROLLABLE TWO-SECTION WORKSPACE
     // -------------------------------------------------------------------------
-    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("board_setup_stacked_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let content_w = (ui.available_width() - 4.0).max(260.0);
-                ui.set_max_width(content_w);
+    egui::ScrollArea::vertical()
+        .id_salt("board_setup_stacked_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - 4.0).max(260.0);
+            ui.set_max_width(content_w);
 
-                // =============================================================
-                // SECTION 1: MOTORS & HARDWARE (Motor Driver + Bound Rotor Sensor + Diagnostics)
-                // =============================================================
-                Frame::new()
-                    .fill(surface)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(16))
-                    .show(ui, |ui| {
-                        let sec_inner_w = (content_w - 34.0).max(220.0);
-                        ui.set_width(sec_inner_w);
-                        ui.set_max_width(sec_inner_w);
+            // Dynamic 1..N Motor Rail
+            render_motor_channel_rail(
+                state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
+                content_w,
+            );
 
-                        // Section header
-                        ui.horizontal(|ui| {
-                            icons::render_icon(ui, "cpu", 16.0, theme.primary());
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Motors & Hardware")
-                                    .size(15.5)
-                                    .strong()
-                                    .color(text_main),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (cal_count, enabled_count) = state.aligned_enabled_counts();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{enabled_count}/{} enabled · {cal_count} aligned",
-                                        state.motors.len()
-                                    ))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(if cal_count > 0 && cal_count == enabled_count {
-                                        success
-                                    } else {
-                                        text_muted
-                                    }),
-                                );
-                            });
-                        });
+            ui.add_space(ui_kit::COL_GAP);
 
+            // 2-Pane Split inside Motors & Hardware (single-elevation ui_kit cards):
+            // Left (52%): Driver Enable, Specs, Open-Loop Spin & Auto-Alignment
+            // Right (48%): Selected Motor's Rotor Sensor | Selected Motor's FOC Diagnostics
+            let inner_surface = theme.base_100();
+            ui_kit::two_column_split_with(
+                ui,
+                content_w,
+                0.52,
+                state,
+                |state, ui, left_w| {
+                    ui_kit::section_card(ui, theme, left_w, |ui, _inner_w| {
+                        render_motor_bringup_pane(
+                            state, ui, worker, theme, border, text_main, text_muted, accent,
+                            success, warning,
+                        );
+                    });
+                },
+                |state, ui, right_w| {
+                    ui_kit::section_card(ui, theme, right_w, |ui, _inner_w| {
+                        render_motor_right_header(
+                            state, ui, theme, border, text_main, text_muted, accent,
+                        );
                         ui.add_space(10.0);
-
-                        // Dynamic 1..N Motor Rail
-                        render_motor_channel_rail(
-                            state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
-                            sec_inner_w,
-                        );
-
-                        ui.add_space(14.0);
-
-                        // 2-Pane Split inside Motors & Hardware:
-                        // Left (52%): Driver Enable, Specs, Open-Loop Spin & Auto-Alignment
-                        // Right (48%): Selected Motor's Rotor Sensor | Selected Motor's FOC Diagnostics
-                        let two_pane = sec_inner_w >= 780.0;
-
-                        if two_pane {
-                            let col_gap = 12.0;
-                            let left_w = ((sec_inner_w - col_gap - 2.0) * 0.52).floor();
-                            let right_w = (sec_inner_w - col_gap - 2.0 - left_w).floor().max(240.0);
-                            let left_inner_w = (left_w - 30.0).max(160.0);
-                            let right_inner_w = (right_w - 30.0).max(160.0);
-
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = col_gap;
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_max_width(left_w);
-                                        Frame::new()
-                                            .fill(theme.base_100())
-                                            .stroke(Stroke::new(1.0, border))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(14))
-                                            .show(ui, |ui| {
-                                                ui.set_width(left_inner_w);
-                                                ui.set_max_width(left_inner_w);
-                                                render_motor_bringup_pane(
-                                                    state, ui, worker, theme, border, text_main, text_muted, accent,
-                                                    success, warning,
-                                                );
-                                            });
-                                    },
+                        match state.right_tab {
+                            BoardSetupRightTab::RotorSensor => {
+                                render_motor_rotor_sensor_pane(
+                                    state, ui, worker, theme, inner_surface, border, text_main,
+                                    text_muted, accent, success, warning,
                                 );
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(right_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_max_width(right_w);
-                                        Frame::new()
-                                            .fill(theme.base_100())
-                                            .stroke(Stroke::new(1.0, border))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(14))
-                                            .show(ui, |ui| {
-                                                ui.set_width(right_inner_w);
-                                                ui.set_max_width(right_inner_w);
-                                                render_motor_right_header(
-                                                    state, ui, theme, border, text_main, text_muted, accent,
-                                                );
-                                                ui.add_space(10.0);
-                                                match state.right_tab {
-                                                    BoardSetupRightTab::RotorSensor => {
-                                                        render_motor_rotor_sensor_pane(
-                                                            state, ui, worker, theme, surface, border, text_main,
-                                                            text_muted, accent, success, warning,
-                                                        );
-                                                    }
-                                                    BoardSetupRightTab::MotorDiagnostics => {
-                                                        render_motor_diagnostics_pane(
-                                                            state, vector_scope, ui, theme, surface, border, text_main,
-                                                            text_muted, accent, success, warning,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                    },
+                            }
+                            BoardSetupRightTab::MotorDiagnostics => {
+                                render_motor_diagnostics_pane(
+                                    state, vector_scope, ui, theme, inner_surface, border, text_main,
+                                    text_muted, accent, success, warning,
                                 );
-                            });
-                        } else {
-                            let pane_inner_w = (sec_inner_w - 30.0).max(160.0);
-                            Frame::new()
-                                .fill(theme.base_100())
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(pane_inner_w);
-                                    ui.set_max_width(pane_inner_w);
-                                    render_motor_bringup_pane(
-                                        state, ui, worker, theme, border, text_main, text_muted, accent, success,
-                                        warning,
-                                    );
-                                });
-                            ui.add_space(10.0);
-                            Frame::new()
-                                .fill(theme.base_100())
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(pane_inner_w);
-                                    ui.set_max_width(pane_inner_w);
-                                    render_motor_right_header(
-                                        state, ui, theme, border, text_main, text_muted, accent,
-                                    );
-                                    ui.add_space(10.0);
-                                    match state.right_tab {
-                                        BoardSetupRightTab::RotorSensor => {
-                                            render_motor_rotor_sensor_pane(
-                                                state, ui, worker, theme, surface, border, text_main, text_muted,
-                                                accent, success, warning,
-                                            );
-                                        }
-                                        BoardSetupRightTab::MotorDiagnostics => {
-                                            render_motor_diagnostics_pane(
-                                                state, vector_scope, ui, theme, surface, border, text_main,
-                                                text_muted, accent, success, warning,
-                                            );
-                                        }
-                                    }
-                                });
+                            }
                         }
                     });
+                },
+            );
 
-                ui.add_space(14.0);
+            ui.add_space(14.0);
 
-                // =============================================================
-                // SECTION 2: EXTERNAL & JOINT SENSORS (Stacked Below Motors)
-                // =============================================================
-                render_external_sensors_section(
-                    state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
-                    content_w,
-                );
+            // =================================================================
+            // SECTION 2: EXTERNAL & JOINT SENSORS (Stacked Below Motors)
+            // =================================================================
+            render_external_sensors_section(
+                state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
+                content_w,
+            );
 
-                ui.add_space(8.0);
-            });
-    });
-
-    // -------------------------------------------------------------------------
-    // PINNED BOTTOM ACTION BAR (Responsive — CTA buttons never clip)
-    // -------------------------------------------------------------------------
-    ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
-        Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                let inner_w = (footer_rect.width() - 26.0).max(200.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                let save_w = if inner_w < 460.0 { 138.0 } else { 184.0 };
-                let next_w = if inner_w < 460.0 { 150.0 } else { 186.0 };
-                let mid_w = inner_w - save_w - next_w - 24.0;
-
-                ui.horizontal(|ui| {
-                    let save_label = if inner_w < 460.0 {
-                        if state.dirty { "Save Board *" } else { "Save Board" }
-                    } else if state.dirty {
-                        "Save to Board & Profile *"
-                    } else {
-                        "Save to Board & Profile"
-                    };
-                    let save_btn = egui::Button::new(
-                        RichText::new(save_label)
-                            .size(12.0)
-                            .strong()
-                            .color(if state.dirty { theme.primary_content() } else { text_main }),
-                    )
-                    .fill(if state.dirty { theme.primary() } else { theme.base_100() })
-                    .stroke(Stroke::new(1.0, if state.dirty { theme.primary() } else { border }))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([save_w, 34.0], save_btn).clicked() {
-                        state.save_board_and_profile(worker);
-                    }
-
-                    if mid_w >= 80.0 {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(mid_w, 34.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_max_width(mid_w);
-                                let (txt, col) = if !state.save_status.is_empty() {
-                                    (state.save_status.as_str(), success)
-                                } else {
-                                    (
-                                        "Writes motor drivers, rotor sensors, external sensors & alignment to flash + INI",
-                                        text_muted,
-                                    )
-                                };
-                                ui.add(egui::Label::new(RichText::new(txt).size(11.5).color(col)).truncate());
-                            },
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let next_lbl = if inner_w < 460.0 {
-                            "Joints & Drive ->"
-                        } else {
-                            "Continue to Joints & Drive"
-                        };
-                        let next_btn = egui::Button::new(
-                            RichText::new(next_lbl)
-                                .size(12.0)
-                                .strong()
-                                .color(theme.primary_content()),
-                        )
-                        .fill(theme.primary())
-                        .stroke(Stroke::new(1.0, theme.primary()))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([next_w, 34.0], next_btn).clicked() {
-                            state.stop_open_loop(worker);
-                            action = CalibrationAction::ContinueToDrive;
-                        }
-                    });
-                });
-            });
-    });
+            ui.add_space(8.0);
+        });
 
     action
 }
@@ -1302,9 +1139,9 @@ fn render_motor_channel_rail(
             .map(|s| s.short_chip.clone())
             .unwrap_or_else(|| "None".to_string());
         Frame::new()
-            .fill(theme.base_100())
+            .fill(surface)
             .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 let inner_w = (avail_w - 26.0).max(160.0);
@@ -1374,7 +1211,7 @@ fn render_motor_channel_rail(
                     } else if resp.hovered() {
                         theme.base_300()
                     } else {
-                        theme.base_100()
+                        surface
                     };
                     let stroke_col = if selected {
                         theme.primary()
@@ -1464,7 +1301,7 @@ fn render_motor_right_header(
                     .strong()
                     .color(if active { accent } else { text_muted }),
             )
-            .fill(if active { theme.base_200() } else { egui::Color32::TRANSPARENT })
+            .fill(if active { theme.base_100() } else { egui::Color32::TRANSPARENT })
             .stroke(Stroke::new(1.0, if active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
             if ui.add_sized([btn_w, 30.0], btn).clicked() {
@@ -1516,7 +1353,7 @@ fn render_motor_bringup_pane(
             let toggle_btn = egui::Button::new(
                 RichText::new(toggle_lbl).size(11.5).strong().color(toggle_col),
             )
-            .fill(theme.base_200())
+            .fill(theme.base_100())
             .stroke(Stroke::new(1.0, toggle_col))
             .corner_radius(CornerRadius::same(5));
             if ui.add_sized([116.0, 26.0], toggle_btn).clicked() {
@@ -1550,7 +1387,7 @@ fn render_motor_bringup_pane(
     let motor_enabled = state.motors[slot].enabled;
     if !motor_enabled {
         Frame::new()
-            .fill(theme.base_200())
+            .fill(theme.base_100())
             .stroke(Stroke::new(1.0, warning))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(12, 8))
@@ -1593,7 +1430,7 @@ fn render_motor_bringup_pane(
                                 .size(11.5)
                                 .color(if active { theme.primary_content() } else { text_main }),
                         )
-                        .fill(if active { theme.primary() } else { theme.base_200() })
+                        .fill(if active { theme.primary() } else { theme.base_100() })
                         .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
                         .corner_radius(CornerRadius::same(5));
                         if ui.add_sized([34.0, 24.0], b).clicked() {
@@ -1786,7 +1623,7 @@ fn render_motor_bringup_pane(
                     .strong()
                     .color(if ccw_active { theme.primary_content() } else { text_main }),
             )
-            .fill(if ccw_active { accent } else { theme.base_200() })
+            .fill(if ccw_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if ccw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
             if ui.add_sized([dir_w, 36.0], ccw_btn).is_pointer_button_down_on() {
@@ -1796,7 +1633,7 @@ fn render_motor_bringup_pane(
             let stop_btn = egui::Button::new(
                 RichText::new("STOP").size(12.0).strong().color(theme.error()),
             )
-            .fill(theme.base_200())
+            .fill(theme.base_100())
             .stroke(Stroke::new(1.0, theme.error()))
             .corner_radius(CornerRadius::same(6));
             if ui.add_sized([stop_w, 36.0], stop_btn).clicked() {
@@ -1811,7 +1648,7 @@ fn render_motor_bringup_pane(
                     .strong()
                     .color(if cw_active { theme.primary_content() } else { text_main }),
             )
-            .fill(if cw_active { accent } else { theme.base_200() })
+            .fill(if cw_active { accent } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if cw_active { accent } else { border }))
             .corner_radius(CornerRadius::same(6));
             if ui.add_sized([dir_w, 36.0], cw_btn).is_pointer_button_down_on() {
@@ -1901,7 +1738,7 @@ fn render_motor_bringup_pane(
                     .strong()
                     .color(if align_enabled { theme.primary_content() } else { text_muted }),
             )
-            .fill(if align_enabled { theme.primary() } else { theme.base_200() })
+            .fill(if align_enabled { theme.primary() } else { theme.base_100() })
             .stroke(Stroke::new(1.0, if align_enabled { theme.primary() } else { border }))
             .corner_radius(CornerRadius::same(6));
 

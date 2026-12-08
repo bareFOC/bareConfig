@@ -10,8 +10,8 @@ use egui::text::LayoutJob;
 use barefoc_registers::MotorType;
 use crate::bsp::discovery::DiscoveredBoard;
 use crate::bsp::schema::{parse_bareboot_cfg, parse_barefoc_cfg};
-use crate::icons;
 use crate::theme::ThemeMode;
+use crate::ui_kit;
 
 pub const DEFAULT_MINIATA_SAMPLE: &str = include_str!("../../../bareFOC/examples/miniata/barefoc.cfg");
 
@@ -238,150 +238,111 @@ pub fn render_cfg_editor(
     ui: &mut Ui,
     theme: &ThemeMode,
     discovered_boards: &[DiscoveredBoard],
+    content_w: f32,
 ) {
-    let bg_card = theme.bg_surface();
-    let border_color = theme.border();
-    let text_main = theme.text_primary();
+    let border_color = theme.base_300();
     let text_muted = theme.text_muted();
     let accent_cyan = theme.accent_barefoc();
-    let success_color = theme.success();
-    let error_color = theme.error();
 
     ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            icons::render_icon(ui, "document-text", 20.0, accent_cyan);
-            ui.add_space(6.0);
-            ui.heading(
-                RichText::new("Config Editor")
-                    .size(18.0)
-                    .strong()
-                    .color(text_main),
-            );
-            if state.dirty {
-                ui.label(RichText::new("(unsaved)").size(11.0).color(theme.warning()));
-            }
-        });
-        ui.label(
-            RichText::new("Open, edit, validate (with MCU/timer inference), and save Klipper-style barefoc.cfg or bareboot.cfg files.")
-                .size(12.0)
-                .color(text_muted),
-        );
-        ui.add_space(8.0);
+        // File controls & inference toolbar card
+        ui_kit::section_card(ui, theme, content_w, |ui, inner_w| {
+            let input_w = (inner_w * 0.34).clamp(150.0, 280.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("File:").size(12.0).color(text_muted));
+                ui.add(egui::TextEdit::singleline(&mut state.file_path).desired_width(input_w));
 
-        // File controls toolbar
-        Frame::new()
-            .fill(bg_card)
-            .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                let tb_w = ui.available_width().max(220.0);
-                let input_w = (tb_w * 0.34).clamp(140.0, 260.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("File:").color(text_muted));
-                    ui.add(egui::TextEdit::singleline(&mut state.file_path).desired_width(input_w));
-
-                    if ui.button("Open / Load").clicked() {
-                        let path = state.file_path.clone();
-                        if let Err(err) = state.load_file(&path) {
-                            state.validation_status = err;
-                            state.is_valid = false;
-                        }
+                if ui_kit::compact_button(ui, theme, "Open / Load", false).clicked() {
+                    let path = state.file_path.clone();
+                    if let Err(err) = state.load_file(&path) {
+                        state.validation_status = err;
+                        state.is_valid = false;
                     }
+                }
 
-                    if ui.button("Save").clicked() {
-                        if let Err(err) = state.save_file() {
-                            state.validation_status = err;
-                            state.is_valid = false;
-                        }
-                    }
-
-                    if ui.button("Validate").clicked() {
-                        state.validate();
-                    }
-
-                    egui::ComboBox::from_id_salt("cfg_preset_quickload")
-                        .selected_text("Quick-Load Board...")
-                        .width(145.0)
-                        .show_ui(ui, |ui| {
-                            for entry in discovered_boards {
-                                let label = format!("{} ({})", entry.config.board.name, entry.config.board.mcu);
-                                if ui.selectable_label(false, label).clicked() {
-                                    if let Some(path) = &entry.path {
-                                        let p = path.to_string_lossy().to_string();
-                                        let _ = state.load_file(&p);
-                                    } else if let Some(raw) = &entry.raw_cfg {
-                                        state.load_raw(
-                                            &format!("bareFOC/examples/{}/barefoc.cfg", entry.config.board.name),
-                                            raw.clone(),
-                                        );
-                                    } else {
-                                        state.content = DEFAULT_MINIATA_SAMPLE.to_string();
-                                        state.is_bareboot = false;
-                                        state.validate();
-                                    }
+                egui::ComboBox::from_id_salt("cfg_preset_quickload")
+                    .selected_text("Quick-Load Board...")
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for entry in discovered_boards {
+                            let label = format!("{} ({})", entry.config.board.name, entry.config.board.mcu);
+                            if ui.selectable_label(false, label).clicked() {
+                                if let Some(path) = &entry.path {
+                                    let p = path.to_string_lossy().to_string();
+                                    let _ = state.load_file(&p);
+                                } else if let Some(raw) = &entry.raw_cfg {
+                                    state.load_raw(
+                                        &format!("bareFOC/examples/{}/barefoc.cfg", entry.config.board.name),
+                                        raw.clone(),
+                                    );
+                                } else {
+                                    state.content = DEFAULT_MINIATA_SAMPLE.to_string();
+                                    state.is_bareboot = false;
+                                    state.validate();
                                 }
                             }
-                        });
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Save As:").color(text_muted));
-                    ui.add(egui::TextEdit::singleline(&mut state.save_as_path).desired_width(input_w));
-                    if ui.button("Save As").clicked() {
-                        let target = state.save_as_path.clone();
-                        if let Err(err) = state.save_as(&target) {
-                            state.validation_status = err;
-                            state.is_valid = false;
-                        }
-                    }
-
-                    ui.checkbox(&mut state.is_bareboot, "bareboot.cfg mode");
-
-                    let status_col = if state.is_valid { success_color } else { error_color };
-                    ui.label(RichText::new(&state.validation_status).size(11.0).color(status_col));
-                });
-
-                if !state.inferred_summary.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&state.inferred_summary)
-                            .size(11.0)
-                            .monospace()
-                            .color(accent_cyan),
-                    );
-                }
-            });
-
-        ui.add_space(8.0);
-
-        // Raw Text Editor with Klipper .cfg syntax highlighting
-        let editor_h = (ui.available_height() - 16.0).max(200.0);
-        Frame::new()
-            .fill(theme.bg_base())
-            .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(editor_h)
-                    .show(ui, |ui| {
-                        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                            let layout_job = highlight_cfg_layout(text.as_str(), theme, wrap_width);
-                            ui.fonts_mut(|f| f.layout_job(layout_job))
-                        };
-                        let edit = egui::TextEdit::multiline(&mut state.content)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(22)
-                            .layouter(&mut layouter);
-                        if ui.add(edit).changed() {
-                            state.dirty = true;
-                            state.validate();
                         }
                     });
             });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Save As:").size(12.0).color(text_muted));
+                ui.add(egui::TextEdit::singleline(&mut state.save_as_path).desired_width(input_w));
+                if ui_kit::compact_button(ui, theme, "Save As", false).clicked() {
+                    let target = state.save_as_path.clone();
+                    if let Err(err) = state.save_as(&target) {
+                        state.validation_status = err;
+                        state.is_valid = false;
+                    }
+                }
+
+                ui.checkbox(&mut state.is_bareboot, "bareboot.cfg mode");
+            });
+
+            if !state.inferred_summary.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&state.inferred_summary)
+                        .size(11.5)
+                        .monospace()
+                        .color(accent_cyan),
+                );
+            }
+        });
+
+        ui.add_space(ui_kit::COL_GAP);
+
+        // Raw Text Editor with Klipper .cfg syntax highlighting inside a standard card
+        let editor_h = (ui.available_height() - 28.0).max(220.0);
+        ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
+            Frame::new()
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, border_color))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(editor_h)
+                        .show(ui, |ui| {
+                            let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let layout_job = highlight_cfg_layout(text.as_str(), theme, wrap_width);
+                                ui.fonts_mut(|f| f.layout_job(layout_job))
+                            };
+                            let edit = egui::TextEdit::multiline(&mut state.content)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(22)
+                                .layouter(&mut layouter);
+                            if ui.add(edit).changed() {
+                                state.dirty = true;
+                                state.validate();
+                            }
+                        });
+                });
+        });
     });
 }
 

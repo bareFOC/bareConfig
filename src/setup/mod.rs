@@ -20,6 +20,7 @@ use crate::bsp::schema::{
 use crate::engine::worker::{TransportConfig, WorkerCommand, WorkerHandles};
 use crate::icons;
 use crate::theme::ThemeMode;
+use crate::ui_kit;
 
 pub use app_flasher::AppFlasherState;
 pub use bootloader_flasher::BootloaderFlasherState;
@@ -84,6 +85,15 @@ pub struct SetupState {
 }
 
 impl SetupState {
+    /// Board-neutral startup state: no board profile is pre-loaded until detected from
+    /// connected hardware, chosen for a blank board, or launched in Offline Simulation.
+    pub fn new_empty() -> Self {
+        Self {
+            unified_preserve_nvm: true,
+            ..Self::default()
+        }
+    }
+
     pub fn new_synced() -> Self {
         let mut s = Self {
             unified_preserve_nvm: true,
@@ -226,119 +236,93 @@ impl SetupState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    fn trigger_primary_flash(&mut self, worker: &WorkerHandles) {
+        let is_bareboot = self.project_kind == ProjectKind::Bareboot;
+        self.show_flash_logs = true;
+        if is_bareboot {
+            self.bootloader_flasher.flash_in_progress = true;
+            self.app_flasher.logs.push(format!(
+                "[bootloader] Flashing {} to {}",
+                self.bootloader_flasher.bootloader_bin, self.app_flasher.chip_name
+            ));
+            worker.send(WorkerCommand::MakeFlash {
+                manifest_path: "bareBoot/Cargo.toml".to_string(),
+                target_bin: Some(self.bootloader_flasher.bootloader_bin.clone()),
+                preserve_nvm: self.unified_preserve_nvm,
+                chip_name: self.app_flasher.chip_name.clone(),
+            });
+        } else {
+            self.app_flasher.flash_in_progress = true;
+            self.app_flasher.logs.push(format!(
+                "[flash] Deploying BareFOC app for {} (preserve_nvm={})",
+                self.app_flasher.chip_name, self.unified_preserve_nvm
+            ));
+            worker.send(WorkerCommand::MakeFlash {
+                manifest_path: "bareFOC/Cargo.toml".to_string(),
+                target_bin: None,
+                preserve_nvm: self.unified_preserve_nvm,
+                chip_name: self.app_flasher.chip_name.clone(),
+            });
+        }
+    }
+
+    fn trigger_apply_bus(&self, worker: &WorkerHandles) {
+        let cfg = match self.host_comm.active_bus {
+            1 => TransportConfig::I2c {
+                bus: "/dev/i2c-1".to_string(),
+                address: self.host_comm.i2c_address,
+            },
+            2 => TransportConfig::Can {
+                interface: "can0".to_string(),
+                bitrate: self.host_comm.can_bitrate,
+            },
+            3 => TransportConfig::ProbeRs {
+                chip: self.app_flasher.chip_name.clone(),
+                probe_selector: None,
+            },
+            _ => TransportConfig::Serial {
+                port: "/dev/ttyACM0".to_string(),
+                baud: self.host_comm.uart_baud,
+            },
+        };
+        worker.send(WorkerCommand::Connect(cfg));
+    }
+
+    fn render_target_strip(
         &mut self,
         ui: &mut Ui,
-        available_boards: &[BarefocBoardConfig],
         discovered_boards: &[DiscoveredBoard],
-        worker: &WorkerHandles,
         theme: &ThemeMode,
+        content_w: f32,
         node_verified: bool,
-    ) -> SetupAction {
-        let mut action = SetupAction::None;
-        let bg_card = theme.base_200();
-        let border_color = theme.base_300();
-        let text_muted = theme.text_muted();
-
+    ) -> bool {
+        let mut board_changed = false;
         let is_bareboot = self.project_kind == ProjectKind::Bareboot;
-        let mode_label = if is_bareboot { "BareBOOT Target" } else { "BareFOC Board" };
+        let mode_label = if is_bareboot { "BareBOOT Target" } else { "Board Profile" };
         let mode_color = if is_bareboot {
             theme.accent_bareboot()
         } else {
             theme.accent_barefoc()
         };
         let mode_icon = if is_bareboot { "bolt" } else { "cpu" };
+        let text_muted = theme.text_muted();
 
-        let avail_w = ui.available_width().max(260.0);
-
-        // Optional Skip-to-Calibrate Readiness Banner when controller is already verified
-        if node_verified {
-            Frame::new()
-                .fill(bg_card)
-                .stroke(Stroke::new(1.0, theme.success()))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    let inner_w = (avail_w - 30.0).max(200.0);
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    let render_skip_btn = |ui: &mut Ui, action: &mut SetupAction| {
-                        let skip_btn = egui::Button::new(
-                            RichText::new("Continue to Board Setup")
-                                .size(12.5)
-                                .strong()
-                                .color(theme.primary_content()),
-                        )
-                        .fill(theme.primary())
-                        .stroke(Stroke::new(1.0, theme.primary()))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([178.0, 32.0], skip_btn).clicked() {
-                            *action = SetupAction::ContinueToCalibrate;
-                        }
-                    };
-                    if inner_w >= 660.0 {
-                        ui.horizontal(|ui| {
-                            icons::render_icon(ui, "check-circle", 18.0, theme.success());
-                            ui.add_space(4.0);
-                            ui.allocate_ui(egui::Vec2::new((inner_w - 220.0).max(160.0), 0.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Board firmware is online and verified")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(theme.success()),
-                                    );
-                                    ui.label(
-                                        RichText::new("Already flashed? Continue to Board Setup to configure drivers, map sensors, and auto-align.")
-                                            .size(11.5)
-                                            .color(text_muted),
-                                    );
-                                });
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                render_skip_btn(ui, &mut action);
-                            });
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            icons::render_icon(ui, "check-circle", 18.0, theme.success());
-                            ui.label(
-                                RichText::new("Board firmware is online and verified")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(theme.success()),
-                            );
-                        });
-                        ui.label(
-                            RichText::new("Already flashed? Continue to Board Setup or update firmware below.")
-                                .size(11.5)
-                                .color(text_muted),
-                        );
-                        ui.add_space(6.0);
-                        render_skip_btn(ui, &mut action);
-                    }
-                });
-            ui.add_space(8.0);
-        }
-
-        // Compact Target Header Strip (sub-pages live in Global Left Sidebar)
         Frame::new()
-            .fill(bg_card)
-            .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
+            .fill(theme.base_200())
+            .stroke(Stroke::new(1.0, theme.base_300()))
+            .corner_radius(CornerRadius::same(ui_kit::CARD_RADIUS))
+            .inner_margin(Margin::symmetric(14, 8))
             .show(ui, |ui| {
-                let inner_w = (avail_w - 26.0).max(200.0);
+                let inner_w = (content_w - 30.0).max(200.0);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
                 ui.horizontal_wrapped(|ui| {
-                    icons::render_icon(ui, mode_icon, 16.0, mode_color);
-                    ui.label(RichText::new(mode_label).size(13.0).strong().color(mode_color));
+                    icons::render_icon(ui, mode_icon, 15.0, mode_color);
+                    ui.label(RichText::new(mode_label).size(12.5).strong().color(mode_color));
 
                     egui::ComboBox::from_id_salt("setup_active_target_cb")
                         .selected_text(if self.selected_bsp_name.is_empty() {
-                            "Custom Config".to_string()
+                            "Choose a board...".to_string()
                         } else {
                             self.selected_bsp_name.clone()
                         })
@@ -362,7 +346,7 @@ impl SetupState {
                                         );
                                     }
                                     self.sync_from_cfg();
-                                    action = SetupAction::BoardConfigUpdated;
+                                    board_changed = true;
                                 }
                             }
                         });
@@ -398,12 +382,200 @@ impl SetupState {
                             .size(11.5)
                             .color(text_muted),
                         );
+                    } else {
+                        ui.label(
+                            RichText::new("No board profile loaded yet — pick a board or import a .cfg")
+                                .size(11.5)
+                                .color(text_muted),
+                        );
+                    }
+
+                    if node_verified {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Verified Online")
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.success()),
+                            );
+                            icons::render_icon(ui, "check-circle", 14.0, theme.success());
+                        });
                     }
                 });
             });
 
+        board_changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        ui: &mut Ui,
+        available_boards: &[BarefocBoardConfig],
+        discovered_boards: &[DiscoveredBoard],
+        worker: &WorkerHandles,
+        theme: &ThemeMode,
+        node_verified: bool,
+    ) -> SetupAction {
+        let mut action = SetupAction::None;
+        let content_w = (ui.available_width() - 4.0).max(260.0);
+        let is_bareboot = self.project_kind == ProjectKind::Bareboot;
+
+        // =====================================================================
+        // UNIFIED WORKSPACE PAGE HEADER (Primary Action consistently TOP-RIGHT)
+        // =====================================================================
+        match self.active_page {
+            SetupPage::Flash => {
+                let busy = self.app_flasher.flash_in_progress || self.bootloader_flasher.flash_in_progress;
+                let primary_label = if busy {
+                    "Flashing..."
+                } else if is_bareboot {
+                    "Flash Bootloader"
+                } else {
+                    "Flash BareFOC Firmware"
+                };
+                let log_label = if self.show_flash_logs { "Hide Log" } else { "Show Log" };
+                let mut trigger_flash = false;
+                let mut toggle_logs = false;
+                let mut go_calibrate = false;
+
+                ui_kit::workspace_header(
+                    ui,
+                    theme,
+                    content_w,
+                    "bolt",
+                    if is_bareboot { "Bootloader & Flash" } else { "Firmware & Flash" },
+                    "Build and deploy firmware for your target board while safely preserving saved motor calibration.",
+                    if busy {
+                        Some(("Flash operation in progress...", theme.warning()))
+                    } else {
+                        None
+                    },
+                    |ui| {
+                        if ui_kit::primary_button(ui, theme, primary_label, !busy).clicked() {
+                            trigger_flash = true;
+                        }
+                        if node_verified
+                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true)
+                                .on_hover_text("Firmware is verified — jump to Board Setup (Motors & Sensors)")
+                                .clicked()
+                        {
+                            go_calibrate = true;
+                        }
+                        if ui_kit::secondary_button(ui, theme, log_label, true).clicked() {
+                            toggle_logs = true;
+                        }
+                    },
+                );
+                if trigger_flash {
+                    self.trigger_primary_flash(worker);
+                }
+                if toggle_logs {
+                    self.show_flash_logs = !self.show_flash_logs;
+                }
+                if go_calibrate {
+                    action = SetupAction::ContinueToCalibrate;
+                }
+            }
+            SetupPage::OverviewBus => {
+                let mut apply_bus = false;
+                let mut go_calibrate = false;
+
+                ui_kit::workspace_header(
+                    ui,
+                    theme,
+                    content_w,
+                    "cpu",
+                    "Pins & Host Bus",
+                    "Verify MCU alternate-function pin routing, safe boot states, and host communication parameters.",
+                    None,
+                    |ui| {
+                        if ui_kit::primary_button(ui, theme, "Apply Bus & Connect", true).clicked() {
+                            apply_bus = true;
+                        }
+                        if node_verified
+                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true).clicked()
+                        {
+                            go_calibrate = true;
+                        }
+                    },
+                );
+                if apply_bus {
+                    self.trigger_apply_bus(worker);
+                }
+                if go_calibrate {
+                    action = SetupAction::ContinueToCalibrate;
+                }
+            }
+            SetupPage::CfgConfig => {
+                let save_label = if self.cfg_editor.dirty {
+                    "Save Config *"
+                } else {
+                    "Save Config"
+                };
+                let status_col = if self.cfg_editor.is_valid {
+                    theme.success()
+                } else {
+                    theme.error()
+                };
+                let status_text = self.cfg_editor.validation_status.clone();
+                let mut do_save = false;
+                let mut do_validate = false;
+                let mut go_calibrate = false;
+
+                ui_kit::workspace_header(
+                    ui,
+                    theme,
+                    content_w,
+                    "code",
+                    "Config (.cfg)",
+                    "Edit, validate, and save Klipper-style barefoc.cfg, bareboot.cfg, or runtime INI files.",
+                    if status_text.is_empty() {
+                        None
+                    } else {
+                        Some((status_text.as_str(), status_col))
+                    },
+                    |ui| {
+                        if ui_kit::primary_button(ui, theme, save_label, true).clicked() {
+                            do_save = true;
+                        }
+                        if ui_kit::secondary_button(ui, theme, "Validate", true).clicked() {
+                            do_validate = true;
+                        }
+                        if node_verified
+                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true).clicked()
+                        {
+                            go_calibrate = true;
+                        }
+                    },
+                );
+                if do_save {
+                    if let Err(err) = self.cfg_editor.save_file() {
+                        self.cfg_editor.validation_status = err;
+                        self.cfg_editor.is_valid = false;
+                    }
+                    self.sync_from_cfg();
+                    action = SetupAction::BoardConfigUpdated;
+                }
+                if do_validate {
+                    self.cfg_editor.validate();
+                }
+                if go_calibrate {
+                    action = SetupAction::ContinueToCalibrate;
+                }
+            }
+        }
+
         ui.add_space(10.0);
-        if self.render_active_page(ui, available_boards, discovered_boards, worker, theme)
+        if self.render_target_strip(ui, discovered_boards, theme, content_w, node_verified)
+            && action == SetupAction::None
+        {
+            action = SetupAction::BoardConfigUpdated;
+        }
+
+        ui.add_space(10.0);
+        if self.render_active_page(ui, available_boards, discovered_boards, worker, theme, content_w)
             && action == SetupAction::None
         {
             action = SetupAction::BoardConfigUpdated;
@@ -419,6 +591,7 @@ impl SetupState {
         discovered_boards: &[DiscoveredBoard],
         worker: &WorkerHandles,
         theme: &ThemeMode,
+        content_w: f32,
     ) -> bool {
         let mut cfg_updated = false;
         match self.active_page {
@@ -426,7 +599,7 @@ impl SetupState {
                 self.render_unified_flash(ui, discovered_boards, worker, theme);
             }
             SetupPage::OverviewBus => {
-                self.render_overview_and_bus(ui, available_boards, worker, theme);
+                self.render_overview_and_bus(ui, available_boards, theme);
             }
             SetupPage::CfgConfig => {
                 let prev_content = self.cfg_editor.content.clone();
@@ -436,6 +609,7 @@ impl SetupState {
                     ui,
                     theme,
                     discovered_boards,
+                    content_w,
                 );
                 if self.cfg_editor.content != prev_content || self.cfg_editor.file_path != prev_path {
                     self.sync_from_cfg();
@@ -462,78 +636,76 @@ impl SetupState {
         &mut self,
         ui: &mut Ui,
         available_boards: &[BarefocBoardConfig],
-        worker: &WorkerHandles,
         theme: &ThemeMode,
     ) {
-        let scroll_h = (ui.available_height() - 8.0).max(200.0);
+        let scroll_h = (ui.available_height() - 4.0).max(200.0);
         egui::ScrollArea::vertical()
+            .id_salt("setup_overview_bus_scroll")
             .auto_shrink([false, false])
             .max_height(scroll_h)
             .show(ui, |ui| {
-                if self.project_kind == ProjectKind::Bareboot {
-                    Frame::new()
-                        .fill(theme.base_200())
-                        .stroke(Stroke::new(1.0, theme.base_300()))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("BareBOOT Bootloader Target Overview").size(16.0).strong());
-                            ui.add_space(4.0);
-                            if let Some(cfg) = &self.parsed_bareboot {
-                                ui.label(format!(
-                                    "MCU: {} ({}) | Clock: {} MHz",
-                                    cfg.board.mcu,
-                                    cfg.board.family,
-                                    cfg.board.system_clock_hz / 1_000_000
-                                ));
-                                ui.label(format!("Validation: {}", self.cfg_editor.validation_status));
-                            } else {
-                                ui.label(RichText::new(&self.cfg_editor.validation_status).color(theme.warning()));
-                            }
-                        });
-                } else {
-                    let selected_board = self.parsed_barefoc.as_ref().or_else(|| {
-                        available_boards.iter().find(|b| {
-                            b.board.name == self.selected_bsp_name || b.board.name.contains(&self.selected_bsp_name)
-                        })
-                    });
-                    board_pins::render_board_pins(ui, selected_board, theme);
-                }
+                let content_w = (ui.available_width() - 4.0).max(260.0);
+                ui.set_max_width(content_w);
 
-                ui.add_space(12.0);
-                host_comm::render_host_comm(ui, &mut self.host_comm, theme);
-                ui.add_space(10.0);
+                let project_kind = self.project_kind;
+                let parsed_bareboot = self.parsed_bareboot.clone();
+                let parsed_barefoc = self.parsed_barefoc.clone();
+                let selected_bsp_name = self.selected_bsp_name.clone();
+                let validation_status = self.cfg_editor.validation_status.clone();
 
-                let apply_btn = egui::Button::new(
-                    RichText::new("Apply Bus & Connect")
-                        .size(13.0)
-                        .strong()
-                        .color(theme.primary_content()),
-                )
-                .fill(theme.primary())
-                .stroke(Stroke::new(1.0, theme.primary()))
-                .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([175.0, 36.0], apply_btn).clicked() {
-                    let cfg = match self.host_comm.active_bus {
-                        1 => TransportConfig::I2c {
-                            bus: "/dev/i2c-1".to_string(),
-                            address: self.host_comm.i2c_address,
-                        },
-                        2 => TransportConfig::Can {
-                            interface: "can0".to_string(),
-                            bitrate: self.host_comm.can_bitrate,
-                        },
-                        3 => TransportConfig::ProbeRs {
-                            chip: self.app_flasher.chip_name.clone(),
-                            probe_selector: None,
-                        },
-                        _ => TransportConfig::Serial {
-                            port: "/dev/ttyACM0".to_string(),
-                            baud: self.host_comm.uart_baud,
-                        },
-                    };
-                    worker.send(WorkerCommand::Connect(cfg));
-                }
+                ui_kit::two_column_split(
+                    ui,
+                    content_w,
+                    0.54,
+                    |ui, left_w| {
+                        if project_kind == ProjectKind::Bareboot {
+                            ui_kit::section_card_titled(
+                                ui,
+                                theme,
+                                left_w,
+                                "BareBOOT Target Overview",
+                                "Bootloader target MCU clock and schema summary.",
+                                |_| {},
+                                |ui, _inner_w| {
+                                    if let Some(cfg) = &parsed_bareboot {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "MCU: {} ({})  ·  Clock: {} MHz",
+                                                cfg.board.mcu,
+                                                cfg.board.family,
+                                                cfg.board.system_clock_hz / 1_000_000
+                                            ))
+                                            .monospace()
+                                            .size(12.0),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!("Validation: {validation_status}"))
+                                                .size(12.0)
+                                                .color(theme.text_muted()),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&validation_status).color(theme.warning()),
+                                        );
+                                    }
+                                },
+                            );
+                        } else {
+                            let selected_board = parsed_barefoc.as_ref().or_else(|| {
+                                available_boards.iter().find(|b| {
+                                    !selected_bsp_name.is_empty()
+                                        && (b.board.name == selected_bsp_name
+                                            || b.board.name.contains(&selected_bsp_name))
+                                })
+                            });
+                            board_pins::render_board_pins(ui, selected_board, theme, left_w);
+                        }
+                    },
+                    |ui, right_w| {
+                        host_comm::render_host_comm(ui, &mut self.host_comm, theme, right_w);
+                    },
+                );
             });
     }
 
@@ -544,44 +716,39 @@ impl SetupState {
         worker: &WorkerHandles,
         theme: &ThemeMode,
     ) {
-        let bg_card = theme.base_200();
-        let border_color = theme.base_300();
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
         let is_bareboot = self.project_kind == ProjectKind::Bareboot;
 
         egui::ScrollArea::vertical()
+            .id_salt("setup_unified_flash_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Primary Flash Card
-                Frame::new()
-                    .fill(bg_card)
-                    .stroke(Stroke::new(1.0, border_color))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(16))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icons::render_icon(ui, "bolt", 18.0, theme.primary());
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(if is_bareboot {
-                                    "Deploy BareBOOT Bootloader"
-                                } else {
-                                    "Deploy BareFOC Firmware"
-                                })
-                                .size(16.0)
-                                .strong()
-                                .color(text_main),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Build and flash firmware for your selected board while safely preserving existing motor calibration.")
-                                .size(12.5)
-                                .color(text_muted),
-                        );
-                        ui.add_space(12.0);
+                let content_w = (ui.available_width() - 4.0).max(260.0);
+                ui.set_max_width(content_w);
 
+                // Primary Deploy Settings Card (Primary Flash CTA lives consistently in top-right header)
+                let tools_label = if self.show_bootloader_tools {
+                    "Hide Bootloader & Backup Tools"
+                } else {
+                    "Bootloader & Backup Tools"
+                };
+                let mut toggle_tools = false;
+
+                ui_kit::section_card_titled(
+                    ui,
+                    theme,
+                    content_w,
+                    "Deploy Settings",
+                    "Choose flash transport, target MCU, and calibration retention policy.",
+                    |ui| {
+                        if ui_kit::compact_button(ui, theme, tools_label, self.show_bootloader_tools)
+                            .clicked()
+                        {
+                            toggle_tools = true;
+                        }
+                    },
+                    |ui, _inner_w| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Flash Method:").color(text_muted));
                             egui::ComboBox::from_id_salt("unified_flash_transport_cb")
@@ -601,7 +768,7 @@ impl SetupState {
 
                             ui.add_space(10.0);
                             ui.label(RichText::new("Target MCU:").color(text_muted));
-                            ui.add(egui::TextEdit::singleline(&mut self.app_flasher.chip_name).desired_width(150.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.app_flasher.chip_name).desired_width(155.0));
                         });
 
                         if self.unified_flash_transport == 2 {
@@ -647,121 +814,34 @@ impl SetupState {
                                 theme.warning()
                             }),
                         );
+                    },
+                );
 
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let primary_label = if self.app_flasher.flash_in_progress || self.bootloader_flasher.flash_in_progress {
-                                "Flashing..."
-                            } else if is_bareboot {
-                                "Flash Bootloader"
-                            } else {
-                                "Flash BareFOC Firmware"
-                            };
-                            let busy = self.app_flasher.flash_in_progress || self.bootloader_flasher.flash_in_progress;
-                            let flash_btn = egui::Button::new(
-                                RichText::new(primary_label)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(theme.primary_content()),
-                            )
-                            .fill(theme.primary())
-                            .stroke(Stroke::new(1.0, theme.primary()))
-                            .corner_radius(CornerRadius::same(6));
-
-                            if ui.add_enabled(!busy, flash_btn).clicked() {
-                                self.show_flash_logs = true;
-                                if is_bareboot {
-                                    self.bootloader_flasher.flash_in_progress = true;
-                                    self.app_flasher.logs.push(format!(
-                                        "[bootloader] Flashing {} to {}",
-                                        self.bootloader_flasher.bootloader_bin, self.app_flasher.chip_name
-                                    ));
-                                    worker.send(WorkerCommand::MakeFlash {
-                                        manifest_path: "bareBoot/Cargo.toml".to_string(),
-                                        target_bin: Some(self.bootloader_flasher.bootloader_bin.clone()),
-                                        preserve_nvm: self.unified_preserve_nvm,
-                                        chip_name: self.app_flasher.chip_name.clone(),
-                                    });
-                                } else {
-                                    self.app_flasher.flash_in_progress = true;
-                                    self.app_flasher.logs.push(format!(
-                                        "[flash] Deploying BareFOC app for {} (preserve_nvm={})",
-                                        self.app_flasher.chip_name, self.unified_preserve_nvm
-                                    ));
-                                    worker.send(WorkerCommand::MakeFlash {
-                                        manifest_path: "bareFOC/Cargo.toml".to_string(),
-                                        target_bin: None,
-                                        preserve_nvm: self.unified_preserve_nvm,
-                                        chip_name: self.app_flasher.chip_name.clone(),
-                                    });
-                                }
-                            }
-
-                            let tools_label = if self.show_bootloader_tools {
-                                "Hide Bootloader & Backup Tools"
-                            } else {
-                                "Bootloader & Backup Tools"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(tools_label).size(12.5).color(text_main))
-                                        .fill(theme.base_100())
-                                        .stroke(Stroke::new(1.0, border_color))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.show_bootloader_tools = !self.show_bootloader_tools;
-                            }
-
-                            let log_toggle_label = if self.show_flash_logs {
-                                "Hide Log"
-                            } else {
-                                "Show Build Log"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(log_toggle_label).size(12.5).color(text_muted))
-                                        .fill(theme.base_100())
-                                        .stroke(Stroke::new(1.0, border_color))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.show_flash_logs = !self.show_flash_logs;
-                            }
-                        });
-                    });
+                if toggle_tools {
+                    self.show_bootloader_tools = !self.show_bootloader_tools;
+                }
 
                 // Collapsible Bootloader & Runtime Profile Backup Drawer
                 if self.show_bootloader_tools {
-                    ui.add_space(10.0);
-                    Frame::new()
-                        .fill(bg_card)
-                        .stroke(Stroke::new(1.0, border_color))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Bootloader & Runtime Profile Backups")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(text_main),
-                            );
-                            ui.add_space(6.0);
+                    ui.add_space(ui_kit::COL_GAP);
+                    ui_kit::section_card_titled(
+                        ui,
+                        theme,
+                        content_w,
+                        "Bootloader & Runtime Profile Backups",
+                        "Flash Sector 0 Katapult bootloader or export / backup / restore runtime profiles.",
+                        |_| {},
+                        |ui, _inner_w| {
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(RichText::new("Bootloader Image:").color(text_muted));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.bootloader_flasher.bootloader_bin)
                                         .desired_width(240.0),
                                 );
-                                let boot_btn = egui::Button::new(
-                                    RichText::new("Flash Bootloader (Sector 0)").size(12.5).color(text_main),
-                                )
-                                .fill(theme.base_100())
-                                .stroke(Stroke::new(1.0, border_color))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add_sized([185.0, 32.0], boot_btn).clicked() {
+                                if ui_kit::secondary_button(ui, theme, "Flash Bootloader (Sector 0)", true)
+                                    .clicked()
+                                {
                                     self.show_flash_logs = true;
                                     self.bootloader_flasher.flash_in_progress = true;
                                     self.app_flasher.logs.push(format!(
@@ -778,15 +858,12 @@ impl SetupState {
                             });
 
                             if !is_bareboot {
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    let export_btn = egui::Button::new(
-                                        RichText::new("Export Config (.cfg)").size(12.5).color(text_main),
-                                    )
-                                    .fill(theme.base_100())
-                                    .stroke(Stroke::new(1.0, border_color))
-                                    .corner_radius(CornerRadius::same(6));
-                                    if ui.add_sized([145.0, 32.0], export_btn).clicked() {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui_kit::secondary_button(ui, theme, "Export Config (.cfg)", true)
+                                        .clicked()
+                                    {
                                         self.show_flash_logs = true;
                                         let matched = discovered_boards
                                             .iter()
@@ -824,7 +901,9 @@ impl SetupState {
                                         }
                                     }
 
-                                    if ui.add_sized([150.0, 32.0], egui::Button::new("Backup Runtime INI")).clicked() {
+                                    if ui_kit::secondary_button(ui, theme, "Backup Runtime INI", true)
+                                        .clicked()
+                                    {
                                         self.show_flash_logs = true;
                                         let ini_path = bare_bsp::runtime_profile_filename(
                                             &self.selected_bsp_name,
@@ -841,7 +920,9 @@ impl SetupState {
                                         });
                                     }
 
-                                    if ui.add_sized([150.0, 32.0], egui::Button::new("Restore Runtime INI")).clicked() {
+                                    if ui_kit::secondary_button(ui, theme, "Restore Runtime INI", true)
+                                        .clicked()
+                                    {
                                         self.show_flash_logs = true;
                                         let ini_path = if self.cfg_editor.is_runtime_profile {
                                             self.cfg_editor.file_path.clone()
@@ -862,29 +943,45 @@ impl SetupState {
                                     }
                                 });
                             }
-                        });
+                        },
+                    );
                 }
 
                 // Collapsible Build & Flash Log Console
                 if self.show_flash_logs {
-                    ui.add_space(10.0);
-                    Frame::new()
-                        .fill(bg_card)
-                        .stroke(Stroke::new(1.0, border_color))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Build & Flash Log").size(13.0).strong().color(text_main));
-                            ui.add_space(6.0);
+                    ui.add_space(ui_kit::COL_GAP);
+                    ui_kit::section_card_titled(
+                        ui,
+                        theme,
+                        content_w,
+                        "Build & Flash Log",
+                        "",
+                        |_| {},
+                        |ui, _inner_w| {
                             egui::ScrollArea::vertical()
                                 .max_height(180.0)
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
-                                    for line in &self.app_flasher.logs {
-                                        ui.label(RichText::new(line).monospace().size(11.5).color(text_muted));
+                                    if self.app_flasher.logs.is_empty() {
+                                        ui.label(
+                                            RichText::new("No flash output yet.")
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(text_muted),
+                                        );
+                                    } else {
+                                        for line in &self.app_flasher.logs {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(text_muted),
+                                            );
+                                        }
                                     }
                                 });
-                        });
+                        },
+                    );
                 }
             });
     }

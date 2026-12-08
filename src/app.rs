@@ -5,8 +5,8 @@
 //!   ARMED / E-STOP safety controls, connection toggle, and theme/GitHub utilities.
 //! - Stage 1 (`AppMode::Connect`): Full-width Home Dashboard (no sidebar) with readiness cards,
 //!   Simulation vs. Physical Hardware connection, and dynamic Any-Board Library (`Import / Paste .cfg`).
-//! - Stages 2–4 (`BoardFlash`, `Calibrate`, `DriveTune`): Global 220px Left Navigation Sidebar
-//!   (navigation only, with narrow-viewport drawer fallback) + full-height main viewport.
+//! - Stages 2–4 (`BoardFlash`, `Calibrate`, `DriveTune`): Collapsible Global Left Navigation Sidebar
+//!   (216px expanded or 54px icon-only rail with tooltips) + full-height main viewport.
 
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver};
@@ -18,9 +18,16 @@ use egui::{
 
 use crate::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
 use crate::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
-use crate::engine::transports::{auto_detect_adapters, DetectedAdapter};
-use crate::engine::worker::{TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
-use crate::home::{HomeAction, HomeDashboardSummary, HomeState};
+use crate::engine::transports::{
+    scan_all_transports, AdapterKind, DetectedAdapter, TransportAvailability, TransportScanReport,
+    WebSerialEvent,
+};
+#[cfg(target_arch = "wasm32")]
+use crate::engine::transports::{
+    is_webserial_available, spawn_webserial_list_ports, spawn_webserial_request_port,
+};
+use crate::engine::worker::{DiscoveredNode, TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
+use crate::home::{BusProbeState, HomeAction, HomeDashboardSummary, HomeState};
 use crate::icons;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mcp::McpServer;
@@ -53,11 +60,16 @@ pub struct BareconfigApp {
     pub discovered_boards: Vec<DiscoveredBoard>,
     pub available_boards: Vec<BarefocBoardConfig>,
     pub detected_adapters: Vec<DetectedAdapter>,
+    pub transport_scan: TransportScanReport,
+    pub webserial_rx: Option<Receiver<WebSerialEvent>>,
+    pub webserial_scanning: bool,
+    pub webserial_notice: String,
     pub github_fetch_rx: Option<Receiver<Result<Vec<DiscoveredBoard>, String>>>,
     pub github_syncing: bool,
 
-    // Responsive sidebar state for narrow viewports (< 920px)
-    pub sidebar_drawer_open: bool,
+    // Collapsible left sidebar state (expanded 216px vs icon-only 54px rail)
+    pub sidebar_collapsed: bool,
+    pub sidebar_initialized: bool,
 
     // Unified connection state
     pub transport_choice: usize, // 0 = Simulation, 1 = Serial, 2 = I2C, 3 = I3C, 4 = CAN, 5 = probe-rs
@@ -65,7 +77,9 @@ pub struct BareconfigApp {
     pub serial_baud: u32,
     pub is_connected: bool,
     pub barefoc_node_verified: bool,
+    pub bus_probe_state: BusProbeState,
     pub connection_info: String,
+    pub connected_nodes: Vec<DiscoveredNode>,
     pub styled: bool,
 }
 
@@ -90,27 +104,30 @@ impl Default for BareconfigApp {
 
         let available_boards: Vec<BarefocBoardConfig> =
             discovered_boards.iter().map(|d| d.config.clone()).collect();
-        let detected_adapters = auto_detect_adapters();
+        let transport_scan = scan_all_transports(0);
+        let detected_adapters = transport_scan.all_adapters();
+        let mut home = HomeState::default();
+        home.sync_expanded_from_scan(&transport_scan);
 
-        // Connect by default to offline simulation for immediate interactivity
-        worker.send(WorkerCommand::Connect(TransportConfig::Simulated { node_id: 1 }));
+        #[cfg(target_arch = "wasm32")]
+        let (webserial_rx, webserial_scanning) = if is_webserial_available() {
+            let (tx, rx) = mpsc::channel();
+            spawn_webserial_list_ports(tx);
+            (Some(rx), true)
+        } else {
+            (None, false)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (webserial_rx, webserial_scanning) = (None, false);
+
+        // Start offline until user connects physical hardware or starts Offline Simulation.
 
         #[cfg(not(target_arch = "wasm32"))]
         let mcp_server = Some(McpServer::spawn());
 
-        let mut setup = SetupState::new_synced();
-        if let Some(first) = discovered_boards.first() {
-            setup.selected_bsp_name = first.config.board.name.clone();
-            if let Some(path) = &first.path {
-                let _ = setup.cfg_editor.load_file(&path.to_string_lossy());
-            } else if let Some(raw) = &first.raw_cfg {
-                setup.cfg_editor.load_raw(
-                    &format!("bareFOC/examples/{}/barefoc.cfg", first.config.board.name),
-                    raw.clone(),
-                );
-            }
-            setup.sync_from_cfg();
-        }
+        // Keep startup board-neutral: do NOT pre-load a board profile until hardware
+        // is detected, the user chooses a config for a blank board, or Simulation starts.
+        let setup = SetupState::new_empty();
 
         let (github_fetch_rx, github_syncing) = if needs_github_sync {
             let (tx, rx) = mpsc::channel();
@@ -120,19 +137,14 @@ impl Default for BareconfigApp {
             (None, false)
         };
 
-        let mut studio = StudioState::default();
-        if let Some(cfg) = &setup.parsed_barefoc {
-            studio.sync_from_board_config(cfg, &worker);
-        } else if !setup.selected_bsp_name.is_empty() {
-            studio.calibration.assign_board_name = setup.selected_bsp_name.clone();
-        }
+        let studio = StudioState::default();
 
         Self {
             worker,
             mode: AppMode::Connect,
             theme_pref: ThemePreference::System,
             theme: ThemeMode::ForestDark,
-            home: HomeState::default(),
+            home,
             setup,
             studio,
             #[cfg(not(target_arch = "wasm32"))]
@@ -143,16 +155,23 @@ impl Default for BareconfigApp {
             discovered_boards,
             available_boards,
             detected_adapters,
+            transport_scan,
+            webserial_rx,
+            webserial_scanning,
+            webserial_notice: String::new(),
             github_fetch_rx,
             github_syncing,
-            sidebar_drawer_open: false,
+            sidebar_collapsed: false,
+            sidebar_initialized: false,
 
             transport_choice: 0,
             serial_port: "/dev/ttyACM0".to_string(),
             serial_baud: 250000,
-            is_connected: true,
+            is_connected: false,
             barefoc_node_verified: false,
-            connection_info: "Simulation #1".to_string(),
+            bus_probe_state: BusProbeState::Idle,
+            connection_info: String::new(),
+            connected_nodes: Vec::new(),
             styled: false,
         }
     }
@@ -213,15 +232,150 @@ impl BareconfigApp {
         }
     }
 
+    fn auto_detect_board_for_node(&mut self, node: &DiscoveredNode) {
+        if !self.setup.selected_bsp_name.is_empty() {
+            return;
+        }
+        // Match known model IDs or pick the primary reference board profile.
+        let target_name = if node.model_number == 0x0100 {
+            self.discovered_boards
+                .iter()
+                .find(|b| b.config.board.name.to_ascii_lowercase().contains("miniata"))
+                .or_else(|| self.discovered_boards.first())
+                .map(|b| b.config.board.name.clone())
+        } else {
+            self.discovered_boards
+                .first()
+                .map(|b| b.config.board.name.clone())
+        };
+        if let Some(name) = target_name {
+            self.select_board_by_name(&name);
+        }
+    }
+
     fn connect_simulation(&mut self) {
+        if self.setup.selected_bsp_name.is_empty() {
+            if let Some(first_name) = self
+                .discovered_boards
+                .first()
+                .map(|b| b.config.board.name.clone())
+            {
+                self.select_board_by_name(&first_name);
+            }
+        }
         self.transport_choice = 0;
         self.barefoc_node_verified = false;
+        self.bus_probe_state = BusProbeState::Probing;
+        self.connected_nodes.clear();
         self.worker
             .send(WorkerCommand::Connect(TransportConfig::Simulated { node_id: 1 }));
         self.worker.send(WorkerCommand::ConfigureSimBoard {
             motor_count: self.studio.calibration.motors.len().max(1),
             sensor_count: self.studio.calibration.sensors.len().max(1),
         });
+    }
+
+    fn refresh_all_transports(&mut self) {
+        self.transport_scan = scan_all_transports(self.transport_scan.scan_count);
+        self.webserial_notice.clear();
+        self.detected_adapters = self.transport_scan.all_adapters();
+        self.home.sync_expanded_from_scan(&self.transport_scan);
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if is_webserial_available() {
+                let (tx, rx) = mpsc::channel();
+                self.webserial_rx = Some(rx);
+                self.webserial_scanning = true;
+                spawn_webserial_list_ports(tx);
+            } else {
+                self.webserial_scanning = false;
+            }
+        }
+    }
+
+    fn poll_webserial_events(&mut self) {
+        let Some(rx) = &self.webserial_rx else {
+            return;
+        };
+        let Ok(event) = rx.try_recv() else {
+            return;
+        };
+        self.webserial_rx = None;
+        self.webserial_scanning = false;
+
+        match event {
+            WebSerialEvent::AuthorizedPorts(Ok(ports)) => {
+                let count = ports.len();
+                if let Some(serial_entry) = self.transport_scan.entry_mut(AdapterKind::Serial) {
+                    serial_entry.adapters = ports;
+                    if count > 0 {
+                        serial_entry.availability = TransportAvailability::Ready;
+                        serial_entry.status_detail = format!(
+                            "{count} authorized WebSerial device{} ready",
+                            if count == 1 { "" } else { "s" }
+                        );
+                    } else {
+                        serial_entry.availability = TransportAvailability::BrowserPickerReady;
+                        serial_entry.status_detail =
+                            "WebSerial ready — click Select USB Serial Port to authorize hardware"
+                                .to_string();
+                    }
+                }
+                self.transport_scan.status_message = if count > 0 {
+                    format!(
+                        "Checked 5 transports · {count} authorized WebSerial port{} found (I2C/I3C/CAN/SWD require desktop)",
+                        if count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Checked 5 transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD require desktop)".to_string()
+                };
+                self.detected_adapters = self.transport_scan.all_adapters();
+                self.home.sync_expanded_from_scan(&self.transport_scan);
+            }
+            WebSerialEvent::AuthorizedPorts(Err(err)) => {
+                self.webserial_notice = err;
+            }
+            WebSerialEvent::PickedPort(Ok(adapter)) => {
+                self.webserial_notice.clear();
+                if let Some(serial_entry) = self.transport_scan.entry_mut(AdapterKind::Serial) {
+                    if !serial_entry
+                        .adapters
+                        .iter()
+                        .any(|a| a.path_or_id == adapter.path_or_id)
+                    {
+                        serial_entry.adapters.push(adapter.clone());
+                    }
+                    let count = serial_entry.adapters.len();
+                    serial_entry.availability = TransportAvailability::Ready;
+                    serial_entry.status_detail = format!(
+                        "{count} authorized WebSerial device{} ready",
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+                let total = self.transport_scan.total_connectable_devices();
+                self.transport_scan.status_message = format!(
+                    "Checked 5 transports · {total} WebSerial device{} ready",
+                    if total == 1 { "" } else { "s" }
+                );
+                self.detected_adapters = self.transport_scan.all_adapters();
+                self.home.selected_port = adapter.path_or_id.clone();
+
+                // Connect immediately to the user-picked WebSerial port
+                self.transport_choice = 1;
+                self.serial_port = adapter.path_or_id.clone();
+                self.barefoc_node_verified = false;
+                self.bus_probe_state = BusProbeState::Probing;
+                self.connected_nodes.clear();
+                self.worker.send(WorkerCommand::Connect(TransportConfig::Serial {
+                    port: adapter.path_or_id,
+                    baud: self.serial_baud,
+                }));
+            }
+            WebSerialEvent::PickedPort(Err(err)) => {
+                self.webserial_notice = err;
+            }
+        }
     }
 
     fn render_disconnected_prompt(&mut self, ui: &mut Ui, stage_title: &str) {
@@ -283,8 +437,9 @@ impl BareconfigApp {
         });
     }
 
-    /// Renders a single clickable sidebar navigation row with clean icon, label, active indicator,
-    /// and optional dynamic right-aligned badge.
+    /// Renders a single clickable sidebar navigation item.
+    /// When `collapsed` is true, renders a centered icon-only rail tile with hover tooltip;
+    /// when false, renders icon + label + optional right-aligned badge.
     #[allow(clippy::too_many_arguments)]
     fn sidebar_nav_row(
         ui: &mut Ui,
@@ -293,9 +448,15 @@ impl BareconfigApp {
         label: &str,
         badge: Option<&str>,
         active: bool,
+        collapsed: bool,
     ) -> bool {
-        let width = ui.available_width().max(150.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+        let width = if collapsed {
+            ui.available_width().max(36.0)
+        } else {
+            ui.available_width().max(150.0)
+        };
+        let row_h = if collapsed { 34.0 } else { 32.0 };
+        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
         let painter = ui.painter();
 
         let fill = if active {
@@ -318,45 +479,129 @@ impl BareconfigApp {
             painter.rect_filled(bar, CornerRadius::same(2), theme.primary());
         }
 
-        let fg = if active {
-            theme.base_content()
-        } else if resp.hovered() {
+        let fg = if active || resp.hovered() {
             theme.base_content()
         } else {
             theme.text_muted()
         };
         let icon_col = if active { theme.primary() } else { fg };
 
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y),
-            Vec2::splat(15.0),
-        );
-        egui::Image::new(icons::icon(icon_name))
-            .tint(icon_col)
-            .paint_at(ui, icon_rect);
+        if collapsed {
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+            egui::Image::new(icons::icon(icon_name))
+                .tint(icon_col)
+                .paint_at(ui, icon_rect);
 
-        painter.text(
-            Pos2::new(rect.left() + 33.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.5),
-            fg,
-        );
-
-        if let Some(tag) = badge {
-            painter.text(
-                Pos2::new(rect.right() - 8.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                tag,
-                FontId::monospace(10.5),
-                if active { theme.primary() } else { theme.text_muted() },
+            let tip = match badge {
+                Some(tag) => format!("{label} ({tag})"),
+                None => label.to_string(),
+            };
+            resp = resp.on_hover_text(tip);
+        } else {
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 18.0, rect.center().y),
+                Vec2::splat(15.0),
             );
+            egui::Image::new(icons::icon(icon_name))
+                .tint(icon_col)
+                .paint_at(ui, icon_rect);
+
+            painter.text(
+                Pos2::new(rect.left() + 33.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                fg,
+            );
+
+            if let Some(tag) = badge {
+                painter.text(
+                    Pos2::new(rect.right() - 8.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    tag,
+                    FontId::monospace(10.5),
+                    if active { theme.primary() } else { theme.text_muted() },
+                );
+            }
         }
 
         resp.clicked()
     }
 
-    fn render_sidebar_contents(&mut self, ui: &mut Ui, narrow_viewport: bool) {
+    /// Draws a crisp double-chevron collapse/expand toggle button inside the sidebar header.
+    fn sidebar_collapse_button(ui: &mut Ui, theme: &ThemeMode, collapsed: bool) -> bool {
+        let size = if collapsed {
+            Vec2::new(ui.available_width().max(36.0), 30.0)
+        } else {
+            Vec2::new(28.0, 28.0)
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let painter = ui.painter();
+
+        let fill = if resp.hovered() {
+            theme.base_300().gamma_multiply(0.65)
+        } else {
+            theme.base_100()
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme.base_300()),
+            egui::StrokeKind::Inside,
+        );
+
+        let fg = if resp.hovered() {
+            theme.base_content()
+        } else {
+            theme.text_muted()
+        };
+        let stroke = Stroke::new(1.5, fg);
+        let c = rect.center();
+        let dir = if collapsed { 1.0 } else { -1.0 };
+
+        // Two crisp chevrons (<< to collapse, >> to expand)
+        for dx in [-2.6_f32, 2.2_f32] {
+            let cx = c.x + dx;
+            let tip = Pos2::new(cx + 2.4 * dir, c.y);
+            let top = Pos2::new(cx - 2.0 * dir, c.y - 4.0);
+            let bot = Pos2::new(cx - 2.0 * dir, c.y + 4.0);
+            painter.line_segment([top, tip], stroke);
+            painter.line_segment([tip, bot], stroke);
+        }
+
+        let tip = if collapsed {
+            "Expand sidebar"
+        } else {
+            "Collapse to icon rail"
+        };
+        resp.on_hover_text(tip).clicked()
+    }
+
+    fn sidebar_section_divider(ui: &mut Ui, theme: &ThemeMode, title: &str, collapsed: bool) {
+        if collapsed {
+            ui.add_space(6.0);
+            let y = ui.cursor().top();
+            let rect = ui.max_rect();
+            ui.painter().line_segment(
+                [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+                Stroke::new(1.0, theme.base_300()),
+            );
+            ui.add_space(6.0);
+        } else {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(title)
+                    .size(10.5)
+                    .strong()
+                    .color(theme.text_muted()),
+            );
+            ui.add_space(4.0);
+        }
+    }
+
+    fn render_sidebar_contents(&mut self, ui: &mut Ui) {
+        let collapsed = self.sidebar_collapsed;
         let text_muted = self.theme.text_muted();
         let border = self.theme.base_300();
 
@@ -364,31 +609,64 @@ impl BareconfigApp {
         let setup_badge = format!("{aligned_count}/{enabled_count}");
         let joints_badge = format!("{}J", self.studio.joints.joints.len());
 
-        egui::ScrollArea::vertical()
-            .id_salt("global_sidebar_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // Home Dashboard Return Row
-                if Self::sidebar_nav_row(ui, &self.theme, "monitor", "Home Dashboard", None, false) {
-                    self.studio.stop_all_open_loop(&self.worker);
-                    self.mode = AppMode::Connect;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
-                }
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Section 1: BOARD & FLASH
+        // Top sidebar header with persistent Collapse / Expand toggle
+        if collapsed {
+            if Self::sidebar_collapse_button(ui, &self.theme, true) {
+                self.sidebar_collapsed = false;
+            }
+        } else {
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("BOARD & FLASH")
+                    RichText::new("NAVIGATION")
                         .size(10.5)
                         .strong()
                         .color(text_muted),
                 );
-                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if Self::sidebar_collapse_button(ui, &self.theme, false) {
+                        self.sidebar_collapsed = true;
+                    }
+                });
+            });
+        }
+
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("global_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = if collapsed { 4.0 } else { 2.0 };
+
+                // Home Dashboard Return Row
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "monitor",
+                    "Home Dashboard",
+                    None,
+                    false,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::Connect;
+                }
+
+                // Section 1: BOARD & FLASH
+                if collapsed {
+                    Self::sidebar_section_divider(ui, &self.theme, "BOARD & FLASH", true);
+                } else {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("BOARD & FLASH")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 if Self::sidebar_nav_row(
                     ui,
@@ -397,13 +675,11 @@ impl BareconfigApp {
                     "Firmware & Flash",
                     None,
                     self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::Flash,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::BoardFlash;
                     self.setup.active_page = SetupPage::Flash;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -411,14 +687,13 @@ impl BareconfigApp {
                     "cpu",
                     "Pins & Host Bus",
                     None,
-                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::OverviewBus,
+                    self.mode == AppMode::BoardFlash
+                        && self.setup.active_page == SetupPage::OverviewBus,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::BoardFlash;
                     self.setup.active_page = SetupPage::OverviewBus;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -426,26 +701,17 @@ impl BareconfigApp {
                     "code",
                     "Config (.cfg)",
                     None,
-                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::CfgConfig,
+                    self.mode == AppMode::BoardFlash
+                        && self.setup.active_page == SetupPage::CfgConfig,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::BoardFlash;
                     self.setup.active_page = SetupPage::CfgConfig;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
 
-                ui.add_space(12.0);
-
                 // Section 2: BOARD SETUP
-                ui.label(
-                    RichText::new("BOARD SETUP")
-                        .size(10.5)
-                        .strong()
-                        .color(text_muted),
-                );
-                ui.add_space(4.0);
+                Self::sidebar_section_divider(ui, &self.theme, "BOARD SETUP", collapsed);
 
                 if Self::sidebar_nav_row(
                     ui,
@@ -454,24 +720,14 @@ impl BareconfigApp {
                     "Motors & Hardware",
                     Some(&setup_badge),
                     self.mode == AppMode::Calibrate,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::Calibrate;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
 
-                ui.add_space(12.0);
-
                 // Section 3: JOINTS & DRIVE
-                ui.label(
-                    RichText::new("JOINTS & DRIVE")
-                        .size(10.5)
-                        .strong()
-                        .color(text_muted),
-                );
-                ui.add_space(4.0);
+                Self::sidebar_section_divider(ui, &self.theme, "JOINTS & DRIVE", collapsed);
 
                 if Self::sidebar_nav_row(
                     ui,
@@ -481,13 +737,11 @@ impl BareconfigApp {
                     Some(&joints_badge),
                     self.mode == AppMode::DriveTune
                         && self.studio.active_workspace == MotorWorkspace::JointSetup,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::JointSetup;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -497,13 +751,11 @@ impl BareconfigApp {
                     None,
                     self.mode == AppMode::DriveTune
                         && self.studio.active_workspace == MotorWorkspace::LoopTuning,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::LoopTuning;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -516,33 +768,34 @@ impl BareconfigApp {
                             self.studio.active_workspace,
                             MotorWorkspace::Drive | MotorWorkspace::Oscilloscope
                         ),
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::Drive;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
 
-                ui.add_space(14.0);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ui.min_rect().left(), ui.cursor().top()),
-                        Pos2::new(ui.min_rect().right(), ui.cursor().top()),
-                    ],
-                    Stroke::new(1.0, border),
-                );
-                ui.add_space(10.0);
-
-                // Section 4: BOARD TOOLS (Quiet utility links)
-                ui.label(
-                    RichText::new("BOARD TOOLS")
-                        .size(10.5)
-                        .strong()
-                        .color(text_muted),
-                );
-                ui.add_space(4.0);
+                // Section 4: BOARD TOOLS
+                if collapsed {
+                    Self::sidebar_section_divider(ui, &self.theme, "BOARD TOOLS", true);
+                } else {
+                    ui.add_space(14.0);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.min_rect().left(), ui.cursor().top()),
+                            Pos2::new(ui.min_rect().right(), ui.cursor().top()),
+                        ],
+                        Stroke::new(1.0, border),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("BOARD TOOLS")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 if Self::sidebar_nav_row(
                     ui,
@@ -552,13 +805,11 @@ impl BareconfigApp {
                     None,
                     self.mode == AppMode::DriveTune
                         && self.studio.active_workspace == MotorWorkspace::ControlTable,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::ControlTable;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -568,13 +819,11 @@ impl BareconfigApp {
                     None,
                     self.mode == AppMode::DriveTune
                         && self.studio.active_workspace == MotorWorkspace::BusSniffer,
+                    collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::BusSniffer;
-                    if narrow_viewport {
-                        self.sidebar_drawer_open = false;
-                    }
                 }
             });
     }
@@ -620,25 +869,12 @@ impl App for BareconfigApp {
                         .iter()
                         .map(|d| d.config.clone())
                         .collect();
-                    if self.setup.selected_bsp_name.is_empty() {
-                        if let Some(first) = self.discovered_boards.first() {
-                            self.setup.selected_bsp_name = first.config.board.name.clone();
-                            if let Some(raw) = &first.raw_cfg {
-                                self.setup.cfg_editor.load_raw(
-                                    &format!(
-                                        "bareFOC/examples/{}/barefoc.cfg",
-                                        first.config.board.name
-                                    ),
-                                    raw.clone(),
-                                );
-                            }
-                            self.setup.sync_from_cfg();
-                            self.sync_studio_from_active_cfg();
-                        }
-                    }
                 }
             }
         }
+
+        // Poll pending WebSerial enumeration or port-picker result
+        self.poll_webserial_events();
 
         // Drain incoming asynchronous worker events
         while let Some(event) = self.worker.try_recv() {
@@ -650,7 +886,9 @@ impl App for BareconfigApp {
                 UiEvent::Disconnected => {
                     self.is_connected = false;
                     self.barefoc_node_verified = false;
+                    self.bus_probe_state = BusProbeState::Idle;
                     self.connection_info.clear();
+                    self.connected_nodes.clear();
                 }
                 UiEvent::Log(line) => {
                     self.setup.app_flasher.logs.push(line.clone());
@@ -662,8 +900,25 @@ impl App for BareconfigApp {
                 UiEvent::NodeDiscovered(node) => {
                     if node.model_number != 0 {
                         self.barefoc_node_verified = true;
+                        self.bus_probe_state = BusProbeState::BarefocReady;
+                        self.auto_detect_board_for_node(&node);
+                    }
+                    if let Some(existing) = self
+                        .connected_nodes
+                        .iter_mut()
+                        .find(|n| n.node_id == node.node_id)
+                    {
+                        *existing = node.clone();
+                    } else {
+                        self.connected_nodes.push(node.clone());
+                        self.connected_nodes.sort_by_key(|n| n.node_id);
                     }
                     self.studio.update_node(&node);
+                }
+                UiEvent::BusScanComplete { found_count } => {
+                    if found_count == 0 && !self.barefoc_node_verified {
+                        self.bus_probe_state = BusProbeState::NoFirmwareDetected;
+                    }
                 }
                 UiEvent::ControlTableData { table, .. } => {
                     self.studio.hex_inspector.table_bytes = table;
@@ -782,8 +1037,18 @@ impl App for BareconfigApp {
         let node_ready = self.is_connected && self.barefoc_node_verified;
         let viewport_w = ctx.content_rect().width();
         let narrow_viewport = viewport_w < 960.0;
-        let sidebar_w = if viewport_w < 1180.0 { 202.0 } else { 220.0 };
-        let show_sidebar = self.mode != AppMode::Connect && (!narrow_viewport || self.sidebar_drawer_open);
+        if !self.sidebar_initialized && viewport_w > 0.0 {
+            self.sidebar_collapsed = viewport_w < 860.0;
+            self.sidebar_initialized = true;
+        }
+        let sidebar_w = if self.sidebar_collapsed {
+            54.0
+        } else if viewport_w < 1180.0 {
+            202.0
+        } else {
+            218.0
+        };
+        let show_sidebar = self.mode != AppMode::Connect;
 
         // =====================================================================
         // UNIFIED SINGLE-ROW 44px TOP BAR (Brand + Live Telemetry + E-STOP + Conn)
@@ -799,23 +1064,6 @@ impl App for BareconfigApp {
                 ui.set_min_height(32.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-
-                    // Narrow-viewport sidebar toggle
-                    if self.mode != AppMode::Connect && narrow_viewport {
-                        let toggle_btn = egui::Button::new(
-                            RichText::new("Menu").size(12.0).strong().color(self.theme.base_content()),
-                        )
-                        .fill(if self.sidebar_drawer_open {
-                            self.theme.base_300()
-                        } else {
-                            self.theme.base_100()
-                        })
-                        .stroke(Stroke::new(1.0, self.theme.base_300()))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([50.0, 30.0], toggle_btn).clicked() {
-                            self.sidebar_drawer_open = !self.sidebar_drawer_open;
-                        }
-                    }
 
                     // Zone 1: Clickable Brand (returns to Home Dashboard) + Active Board Summary
                     let brand_btn = egui::Button::new(
@@ -837,12 +1085,8 @@ impl App for BareconfigApp {
                         self.mode = AppMode::Connect;
                     }
 
-                    if viewport_w >= 640.0 {
-                        let raw_board = if self.setup.selected_bsp_name.is_empty() {
-                            "custom"
-                        } else {
-                            self.setup.selected_bsp_name.as_str()
-                        };
+                    if viewport_w >= 640.0 && !self.setup.selected_bsp_name.is_empty() {
+                        let raw_board = self.setup.selected_bsp_name.as_str();
                         let short_board = if viewport_w < 860.0 && raw_board.len() > 12 {
                             format!("{}…", &raw_board[..11])
                         } else {
@@ -1085,9 +1329,14 @@ impl App for BareconfigApp {
         }
 
         // =====================================================================
-        // GLOBAL LEFT NAVIGATION SIDEBAR (Stages 2–4 Only, Navigation Only)
+        // COLLAPSIBLE GLOBAL LEFT NAVIGATION SIDEBAR (Stages 2–4 Only)
         // =====================================================================
         if show_sidebar {
+            let side_margin = if self.sidebar_collapsed {
+                Margin::symmetric(6, 10)
+            } else {
+                Margin::symmetric(10, 12)
+            };
             Panel::left("global_sidebar")
                 .exact_size(sidebar_w)
                 .resizable(false)
@@ -1095,10 +1344,10 @@ impl App for BareconfigApp {
                     Frame::new()
                         .fill(self.theme.base_200())
                         .stroke(Stroke::new(1.0, self.theme.base_300()))
-                        .inner_margin(Margin::symmetric(10, 12)),
+                        .inner_margin(side_margin),
                 )
                 .show(ui, |ui| {
-                    self.render_sidebar_contents(ui, narrow_viewport);
+                    self.render_sidebar_contents(ui);
                 });
         }
 
@@ -1127,22 +1376,41 @@ impl App for BareconfigApp {
                         aligned_motor_count,
                         sensor_count: self.studio.calibration.sensors.len(),
                         joint_count: self.studio.joints.joints.len(),
+                        bus_voltage: self.studio.hero_bus_voltage,
                     };
 
                     let action = self.home.render(
                         ui,
                         &self.theme,
                         &self.discovered_boards,
-                        &self.detected_adapters,
+                        &self.transport_scan,
+                        self.webserial_scanning,
+                        &self.webserial_notice,
+                        &self.connected_nodes,
                         &summary,
                         self.is_connected,
-                        self.barefoc_node_verified,
+                        self.bus_probe_state,
                         &self.connection_info,
                         self.github_syncing,
                     );
                     match action {
                         HomeAction::RefreshAdapters => {
-                            self.detected_adapters = auto_detect_adapters();
+                            self.refresh_all_transports();
+                        }
+                        HomeAction::PickWebSerialPort { baud } => {
+                            self.serial_baud = baud;
+                            self.webserial_notice.clear();
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let (tx, rx) = mpsc::channel();
+                                self.webserial_rx = Some(rx);
+                                self.webserial_scanning = true;
+                                spawn_webserial_request_port(tx);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.refresh_all_transports();
+                            }
                         }
                         HomeAction::SyncFromGithub => {
                             let (tx, rx) = mpsc::channel();
@@ -1153,13 +1421,38 @@ impl App for BareconfigApp {
                         HomeAction::StartSimulation => {
                             self.connect_simulation();
                         }
+                        HomeAction::Disconnect => {
+                            self.studio.stop_all_open_loop(&self.worker);
+                            self.worker.send(WorkerCommand::Disconnect);
+                        }
+                        HomeAction::RescanNodes => {
+                            self.bus_probe_state = BusProbeState::Probing;
+                            self.worker.send(WorkerCommand::ScanNodes);
+                        }
                         HomeAction::SelectBoard { board_name } => {
                             self.select_board_by_name(&board_name);
+                        }
+                        HomeAction::BuildAndFlashBoard { board_name } => {
+                            self.select_board_by_name(&board_name);
+                            self.setup.unified_flash_transport = match self.transport_choice {
+                                5 => 0,
+                                1 => 1,
+                                2 | 3 => 2,
+                                4 => 3,
+                                _ => self.setup.unified_flash_transport,
+                            };
+                            self.setup.active_page = SetupPage::Flash;
+                            self.mode = AppMode::BoardFlash;
                         }
                         HomeAction::ImportCfg { name, raw_cfg } => {
                             let display = format!("imported/{name}/barefoc.cfg");
                             self.register_and_load_cfg(&display, raw_cfg);
-                            self.mode = AppMode::Calibrate;
+                            if node_ready {
+                                self.mode = AppMode::Calibrate;
+                            } else {
+                                self.setup.active_page = SetupPage::Flash;
+                                self.mode = AppMode::BoardFlash;
+                            }
                         }
                         HomeAction::OpenBoardCfg {
                             cfg_path,
@@ -1181,11 +1474,20 @@ impl App for BareconfigApp {
                             self.setup.active_page = SetupPage::CfgConfig;
                             self.mode = AppMode::BoardFlash;
                         }
-                        HomeAction::Connect { transport, port, baud } => {
+                        HomeAction::Connect {
+                            transport,
+                            port,
+                            baud,
+                            i2c_addr,
+                            can_bitrate,
+                            probe_chip,
+                        } => {
                             self.transport_choice = transport;
                             self.serial_port = port.clone();
                             self.serial_baud = baud;
                             self.barefoc_node_verified = false;
+                            self.bus_probe_state = BusProbeState::Probing;
+                            self.connected_nodes.clear();
                             let trans_cfg = match transport {
                                 1 => TransportConfig::Serial { port, baud },
                                 2 => TransportConfig::I2c {
@@ -1194,7 +1496,7 @@ impl App for BareconfigApp {
                                     } else {
                                         "/dev/i2c-1".to_string()
                                     },
-                                    address: 0x40,
+                                    address: i2c_addr,
                                 },
                                 3 => TransportConfig::I3c {
                                     bus: if port.starts_with("/dev/i3c") {
@@ -1202,7 +1504,7 @@ impl App for BareconfigApp {
                                     } else {
                                         "/dev/i3c-0".to_string()
                                     },
-                                    address: 0x40,
+                                    address: i2c_addr,
                                 },
                                 4 => TransportConfig::Can {
                                     interface: if port.starts_with("can") || port.starts_with("vcan") {
@@ -1210,12 +1512,23 @@ impl App for BareconfigApp {
                                     } else {
                                         "can0".to_string()
                                     },
-                                    bitrate: 1_000_000,
+                                    bitrate: can_bitrate,
                                 },
-                                5 => TransportConfig::ProbeRs {
-                                    chip: self.setup.app_flasher.chip_name.clone(),
-                                    probe_selector: if port.is_empty() { None } else { Some(port) },
-                                },
+                                5 => {
+                                    let chip = if probe_chip.trim().is_empty() {
+                                        self.setup.app_flasher.chip_name.clone()
+                                    } else {
+                                        probe_chip.trim().to_string()
+                                    };
+                                    TransportConfig::ProbeRs {
+                                        chip,
+                                        probe_selector: if port.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(port)
+                                        },
+                                    }
+                                }
                                 _ => TransportConfig::Simulated { node_id: 1 },
                             };
                             self.worker.send(WorkerCommand::Connect(trans_cfg));
@@ -1306,7 +1619,7 @@ impl App for BareconfigApp {
                 }
             });
 
-        if self.is_connected {
+        if self.is_connected || self.webserial_scanning || self.github_syncing {
             ctx.request_repaint();
         }
     }

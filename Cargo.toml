@@ -16,7 +16,6 @@ eframe = { version = "0.36.2", default-features = false, features = ["default", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
-bare-commons = { path = "../bare-commons" }
 bareboot-client = { path = "../bareBoot/host/bareboot-client" }
 bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
 bare-bsp = { path = "../bare-bsp", features = ["foc"] }

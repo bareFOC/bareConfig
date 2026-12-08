@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use crate::engine::worker::{TelemetryData, WorkerCommand, WorkerHandles};
 use crate::theme::ThemeMode;
+use crate::ui_kit;
 
 const MAX_HISTORY_POINTS: usize = 600; // ~10 seconds at 60 FPS
 
@@ -78,6 +79,15 @@ impl OscilloscopeState {
         self.benchmark_settling_time = Some(settling_ms);
         self.benchmark_overshoot = Some(overshoot);
     }
+
+    fn clear_buffers(&mut self) {
+        self.time_points.clear();
+        self.pos_actual.clear();
+        self.pos_target.clear();
+        self.vel_actual.clear();
+        self.vel_target.clear();
+        self.iq_actual.clear();
+    }
 }
 
 pub fn render_oscilloscope(
@@ -86,68 +96,172 @@ pub fn render_oscilloscope(
     worker: &WorkerHandles,
     theme: &ThemeMode,
 ) {
-    ui.heading("Real-Time 60 FPS Telemetry Oscilloscope");
+    let _ = render_oscilloscope_ex(state, ui, worker, theme, false);
+}
 
-    // Controls bar
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut state.show_position, "Position (rad)");
-        ui.checkbox(&mut state.show_velocity, "Velocity (rad/s)");
-        ui.checkbox(&mut state.show_current, "Current Iq (A)");
+/// Renders the live oscilloscope. When `compact` is true (docked drawer under Drive),
+/// uses a single slim toolbar row with an `Expand` button and returns `true` if clicked.
+pub fn render_oscilloscope_ex(
+    state: &mut OscilloscopeState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+    compact: bool,
+) -> bool {
+    let mut expand_clicked = false;
+    let text_main = theme.base_content();
 
-        ui.add_space(8.0);
-        let pause_label = if state.paused { "Resume Stream" } else { "Pause" };
-        if ui.add_sized([96.0, 34.0], egui::Button::new(pause_label)).clicked() {
-            state.paused = !state.paused;
-        }
+    if compact {
+        // Slim single-row docked toolbar
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Live Scope").size(12.0).strong().color(text_main));
+            ui.add_space(4.0);
 
-        if ui.add_sized([96.0, 34.0], egui::Button::new("Clear Scope")).clicked() {
-            state.time_points.clear();
-            state.pos_actual.clear();
-            state.pos_target.clear();
-            state.vel_actual.clear();
-            state.vel_target.clear();
-            state.iq_actual.clear();
-        }
+            ui.checkbox(&mut state.show_position, RichText::new("Pos").size(11.0));
+            ui.checkbox(&mut state.show_velocity, RichText::new("Vel").size(11.0));
+            ui.checkbox(&mut state.show_current, RichText::new("Iq").size(11.0));
 
-        ui.add_space(8.0);
-        if ui
-            .add_sized(
-                [210.0, 34.0],
-                egui::Button::new(RichText::new("Inject Step Response (+1.0 rad)").strong().color(theme.info())),
-            )
-            .clicked()
-        {
-            worker.send(WorkerCommand::RunStepBenchmark {
-                node_id: 1,
-                step_rad: 1.0,
+            ui.add_space(4.0);
+            let pause_label = if state.paused { "Resume" } else { "Pause" };
+            if ui_kit::compact_button(ui, theme, pause_label, state.paused).clicked() {
+                state.paused = !state.paused;
+            }
+            if ui_kit::compact_button(ui, theme, "Clear", false).clicked() {
+                state.clear_buffers();
+            }
+            if ui_kit::compact_button(ui, theme, "Step +1.0 rad", false).clicked() {
+                worker.send(WorkerCommand::RunStepBenchmark {
+                    node_id: 1,
+                    step_rad: 1.0,
+                });
+            }
+
+            if let (Some(rise), Some(settling), Some(overshoot)) = (
+                state.benchmark_rise_time,
+                state.benchmark_settling_time,
+                state.benchmark_overshoot,
+            ) {
+                ui.label(
+                    RichText::new(format!(
+                        "· Rise {rise:.0}ms · Settle {settling:.0}ms · OS {overshoot:.1}%"
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(theme.success()),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_kit::compact_button(ui, theme, "Expand", false).clicked() {
+                    expand_clicked = true;
+                }
             });
-        }
-    });
+        });
 
-    // Benchmark summary metrics card
-    if let (Some(rise), Some(settling), Some(overshoot)) = (
+        ui.add_space(4.0);
+        let height = ui.available_height().max(90.0);
+        render_plot(state, ui, theme, "foc_telemetry_plot_docked", height);
+        return expand_clicked;
+    }
+
+    // Full-page unified Telemetry Oscilloscope
+    let content_w = ui.available_width().max(320.0);
+    let benchmark_status = match (
         state.benchmark_rise_time,
         state.benchmark_settling_time,
         state.benchmark_overshoot,
     ) {
-        ui.add_space(4.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Step Benchmark:").strong().color(theme.success()));
-                ui.label(format!("Rise Time: {rise:.1} ms"));
-                ui.separator();
-                ui.label(format!("Settling Time: {settling:.1} ms"));
-                ui.separator();
-                ui.label(format!("Overshoot: {overshoot:.1} %"));
+        (Some(rise), Some(settling), Some(overshoot)) => Some((
+            format!(
+                "Step Benchmark · Rise {rise:.1} ms · Settling {settling:.1} ms · Overshoot {overshoot:.1}%"
+            ),
+            theme.success(),
+        )),
+        _ if state.paused => Some((
+            "Stream paused — live telemetry capture is frozen.".to_string(),
+            theme.warning(),
+        )),
+        _ => None,
+    };
+
+    let status_ref = benchmark_status.as_ref().map(|(s, c)| (s.as_str(), *c));
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        content_w,
+        "chart-square",
+        "Telemetry Oscilloscope",
+        "Real-time 60 FPS position, velocity & Iq traces with automated step-response benchmark.",
+        status_ref,
+        |ui| {
+            if ui_kit::primary_button(ui, theme, "Inject Step (+1.0 rad)", true).clicked() {
+                worker.send(WorkerCommand::RunStepBenchmark {
+                    node_id: 1,
+                    step_rad: 1.0,
+                });
+            }
+            let pause_label = if state.paused { "Resume" } else { "Pause" };
+            if ui_kit::secondary_button(ui, theme, pause_label, true).clicked() {
+                state.paused = !state.paused;
+            }
+            if ui_kit::secondary_button(ui, theme, "Clear", !state.time_points.is_empty()).clicked()
+            {
+                state.clear_buffers();
+            }
+        },
+    );
+
+    ui.add_space(ui_kit::COL_GAP);
+
+    ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Traces:")
+                    .size(12.0)
+                    .strong()
+                    .color(theme.text_muted()),
+            );
+            ui.checkbox(
+                &mut state.show_position,
+                RichText::new("Position (rad)").size(12.0),
+            );
+            ui.checkbox(
+                &mut state.show_velocity,
+                RichText::new("Velocity (rad/s)").size(12.0),
+            );
+            ui.checkbox(
+                &mut state.show_current,
+                RichText::new("Current Iq (A)").size(12.0),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} samples", state.time_points.len()))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme.text_muted()),
+                );
             });
         });
-    }
 
-    ui.add_space(6.0);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
 
-    // egui_plot Viewport
-    let height = ui.available_height().max(100.0);
-    Plot::new("foc_telemetry_plot")
+        let height = (ui.available_height() - 4.0).max(260.0);
+        render_plot(state, ui, theme, "foc_telemetry_plot", height);
+    });
+
+    expand_clicked
+}
+
+fn render_plot(
+    state: &OscilloscopeState,
+    ui: &mut Ui,
+    theme: &ThemeMode,
+    plot_id: &str,
+    height: f32,
+) {
+    Plot::new(plot_id)
         .legend(Legend::default())
         .height(height)
         .allow_zoom(true)
@@ -160,38 +274,54 @@ pub fn render_oscilloscope(
             let t_base = *state.time_points.front().unwrap_or(&0.0);
 
             if state.show_position {
-                let actual_pts: Vec<[f64; 2]> = state.time_points.iter()
+                let actual_pts: Vec<[f64; 2]> = state
+                    .time_points
+                    .iter()
                     .zip(state.pos_actual.iter())
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
-                plot_ui.line(Line::new("Present Position", PlotPoints::new(actual_pts))
-                    .stroke(Stroke::new(2.0, theme.info())));
+                plot_ui.line(
+                    Line::new("Present Position", PlotPoints::new(actual_pts))
+                        .stroke(Stroke::new(2.0, theme.info())),
+                );
 
-                let target_pts: Vec<[f64; 2]> = state.time_points.iter()
+                let target_pts: Vec<[f64; 2]> = state
+                    .time_points
+                    .iter()
                     .zip(state.pos_target.iter())
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
-                plot_ui.line(Line::new("Goal Position", PlotPoints::new(target_pts))
-                    .stroke(Stroke::new(1.5, theme.secondary()))
-                    .style(egui_plot::LineStyle::Dashed { length: 6.0 }));
+                plot_ui.line(
+                    Line::new("Goal Position", PlotPoints::new(target_pts))
+                        .stroke(Stroke::new(1.5, theme.secondary()))
+                        .style(egui_plot::LineStyle::Dashed { length: 6.0 }),
+                );
             }
 
             if state.show_velocity {
-                let vel_pts: Vec<[f64; 2]> = state.time_points.iter()
+                let vel_pts: Vec<[f64; 2]> = state
+                    .time_points
+                    .iter()
                     .zip(state.vel_actual.iter())
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
-                plot_ui.line(Line::new("Present Velocity", PlotPoints::new(vel_pts))
-                    .stroke(Stroke::new(1.5, theme.success())));
+                plot_ui.line(
+                    Line::new("Present Velocity", PlotPoints::new(vel_pts))
+                        .stroke(Stroke::new(1.5, theme.success())),
+                );
             }
 
             if state.show_current {
-                let iq_pts: Vec<[f64; 2]> = state.time_points.iter()
+                let iq_pts: Vec<[f64; 2]> = state
+                    .time_points
+                    .iter()
                     .zip(state.iq_actual.iter())
                     .map(|(&t, &y)| [t - t_base, y])
                     .collect();
-                plot_ui.line(Line::new("Iq Current", PlotPoints::new(iq_pts))
-                    .stroke(Stroke::new(1.5, theme.warning())));
+                plot_ui.line(
+                    Line::new("Iq Current", PlotPoints::new(iq_pts))
+                        .stroke(Stroke::new(1.5, theme.warning())),
+                );
             }
         });
 }

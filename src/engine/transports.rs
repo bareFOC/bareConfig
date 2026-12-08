@@ -4,6 +4,7 @@
 //! Linux I3C (`/dev/i3c-*`), Linux SocketCAN (`can*`), and `probe-rs` SWD probe
 //! discovery.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 use barefoc_master::{Transport, TransportError};
@@ -17,11 +18,111 @@ pub enum AdapterKind {
     ProbeRs,
 }
 
+impl AdapterKind {
+    pub const fn all() -> [AdapterKind; 5] {
+        [
+            AdapterKind::Serial,
+            AdapterKind::I2c,
+            AdapterKind::I3c,
+            AdapterKind::Can,
+            AdapterKind::ProbeRs,
+        ]
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            AdapterKind::Serial => "USB Serial (UART)",
+            AdapterKind::I2c => "I2C Bus",
+            AdapterKind::I3c => "I3C Bus",
+            AdapterKind::Can => "SocketCAN",
+            AdapterKind::ProbeRs => "SWD Debug Probe",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            AdapterKind::Serial => "USB CDC-ACM, FTDI, CP210x, CH340 & WebSerial",
+            AdapterKind::I2c => "Linux /dev/i2c-* bus controller (BareBoot & BareFOC)",
+            AdapterKind::I3c => "Linux /dev/i3c-* bus controller (1–12.5 MHz)",
+            AdapterKind::Can => "Linux SocketCAN (can0 / vcan0) FDCAN & Classic CAN",
+            AdapterKind::ProbeRs => "ST-Link, Raspberry Pi Debugprobe, WCH-Link (probe-rs)",
+        }
+    }
+
+    pub const fn transport_id(self) -> usize {
+        match self {
+            AdapterKind::Serial => 1,
+            AdapterKind::I2c => 2,
+            AdapterKind::I3c => 3,
+            AdapterKind::Can => 4,
+            AdapterKind::ProbeRs => 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedAdapter {
     pub kind: AdapterKind,
     pub label: String,
     pub path_or_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportAvailability {
+    /// One or more physical devices/ports detected and ready to connect.
+    Ready,
+    /// Browser WebSerial is available; user can click to pick a physical USB serial port.
+    BrowserPickerReady,
+    /// Transport is supported on this host, but no devices were found on the last scan.
+    NoDevices,
+    /// Transport requires the native desktop binary (not exposed by browser sandbox).
+    DesktopOnly,
+    /// Browser runtime does not expose WebSerial (e.g. Firefox/Safari or restricted context).
+    BrowserUnsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportProbeEntry {
+    pub kind: AdapterKind,
+    pub availability: TransportAvailability,
+    pub status_detail: String,
+    pub adapters: Vec<DetectedAdapter>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TransportScanReport {
+    pub entries: Vec<TransportProbeEntry>,
+    pub scan_count: u32,
+    pub status_message: String,
+}
+
+impl TransportScanReport {
+    pub fn total_connectable_devices(&self) -> usize {
+        self.entries.iter().map(|e| e.adapters.len()).sum()
+    }
+
+    pub fn supported_transport_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e.availability,
+                    TransportAvailability::DesktopOnly | TransportAvailability::BrowserUnsupported
+                )
+            })
+            .count()
+    }
+
+    pub fn entry_mut(&mut self, kind: AdapterKind) -> Option<&mut TransportProbeEntry> {
+        self.entries.iter_mut().find(|e| e.kind == kind)
+    }
+
+    pub fn all_adapters(&self) -> Vec<DetectedAdapter> {
+        self.entries
+            .iter()
+            .flat_map(|e| e.adapters.iter().cloned())
+            .collect()
+    }
 }
 
 /// Scans `/dev` for USB-to-UART / CDC-ACM serial ports.
@@ -94,19 +195,26 @@ pub fn detect_can_interfaces() -> Vec<String> {
 
 /// Queries `probe-rs list` for connected SWD/JTAG debug probes (e.g. Raspberry Pi Debugprobe, ST-Link, WCH-Link).
 pub fn detect_probes() -> Vec<String> {
-    let Ok(output) = Command::new("probe-rs").arg("list").output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("The following") && !line.starts_with("No debug"))
-        .map(ToString::to_string)
-        .collect()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(output) = Command::new("probe-rs").arg("list").output() else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("The following") && !line.starts_with("No debug"))
+            .map(ToString::to_string)
+            .collect()
+    }
 }
 
 /// Auto-detects all physical adapters and debug probes connected to the host.
@@ -148,6 +256,353 @@ pub fn auto_detect_adapters() -> Vec<DetectedAdapter> {
         });
     }
     out
+}
+
+/// Checks whether WebSerial (`navigator.serial`) is exposed in the current browser runtime.
+#[cfg(target_arch = "wasm32")]
+pub fn is_webserial_available() -> bool {
+    use wasm_bindgen::JsValue;
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let nav = win.navigator();
+    js_sys::Reflect::has(&nav, &JsValue::from_str("serial")).unwrap_or(false)
+        && js_sys::Reflect::get(&nav, &JsValue::from_str("serial"))
+            .map(|v| !v.is_undefined() && !v.is_null())
+            .unwrap_or(false)
+}
+
+/// Checks all supported hardware transports and builds a structured availability report.
+pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
+    let scan_count = prev_scan_count.saturating_add(1);
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let webserial_ok = is_webserial_available();
+        let serial_entry = if webserial_ok {
+            TransportProbeEntry {
+                kind: AdapterKind::Serial,
+                availability: TransportAvailability::BrowserPickerReady,
+                status_detail: "WebSerial ready — pick a USB serial port or refresh authorized devices".to_string(),
+                adapters: Vec::new(),
+            }
+        } else {
+            TransportProbeEntry {
+                kind: AdapterKind::Serial,
+                availability: TransportAvailability::BrowserUnsupported,
+                status_detail: "WebSerial not exposed in this browser (use Chrome/Edge or native desktop)".to_string(),
+                adapters: Vec::new(),
+            }
+        };
+
+        let entries = vec![
+            serial_entry,
+            TransportProbeEntry {
+                kind: AdapterKind::I2c,
+                availability: TransportAvailability::DesktopOnly,
+                status_detail: "Desktop app only (Linux /dev/i2c-*)".to_string(),
+                adapters: Vec::new(),
+            },
+            TransportProbeEntry {
+                kind: AdapterKind::I3c,
+                availability: TransportAvailability::DesktopOnly,
+                status_detail: "Desktop app only (Linux /dev/i3c-*)".to_string(),
+                adapters: Vec::new(),
+            },
+            TransportProbeEntry {
+                kind: AdapterKind::Can,
+                availability: TransportAvailability::DesktopOnly,
+                status_detail: "Desktop app only (Linux SocketCAN)".to_string(),
+                adapters: Vec::new(),
+            },
+            TransportProbeEntry {
+                kind: AdapterKind::ProbeRs,
+                availability: TransportAvailability::DesktopOnly,
+                status_detail: "Desktop app only (probe-rs SWD)".to_string(),
+                adapters: Vec::new(),
+            },
+        ];
+
+        let status_message = if webserial_ok {
+            "Checked 5 transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD require desktop)".to_string()
+        } else {
+            "Checked 5 transports · Browser sandbox has no direct hardware bus access".to_string()
+        };
+
+        return TransportScanReport {
+            entries,
+            scan_count,
+            status_message,
+        };
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let serial_adapters: Vec<DetectedAdapter> = detect_serial_ports()
+            .into_iter()
+            .map(|port| DetectedAdapter {
+                kind: AdapterKind::Serial,
+                label: format!("USB Serial ({port})"),
+                path_or_id: port,
+            })
+            .collect();
+        let i2c_adapters: Vec<DetectedAdapter> = detect_i2c_buses()
+            .into_iter()
+            .map(|bus| DetectedAdapter {
+                kind: AdapterKind::I2c,
+                label: format!("I2C Bus ({bus})"),
+                path_or_id: bus,
+            })
+            .collect();
+        let i3c_adapters: Vec<DetectedAdapter> = detect_i3c_buses()
+            .into_iter()
+            .map(|bus| DetectedAdapter {
+                kind: AdapterKind::I3c,
+                label: format!("I3C Bus ({bus})"),
+                path_or_id: bus,
+            })
+            .collect();
+        let can_adapters: Vec<DetectedAdapter> = detect_can_interfaces()
+            .into_iter()
+            .map(|iface| DetectedAdapter {
+                kind: AdapterKind::Can,
+                label: format!("SocketCAN ({iface})"),
+                path_or_id: iface,
+            })
+            .collect();
+        let probe_adapters: Vec<DetectedAdapter> = detect_probes()
+            .into_iter()
+            .map(|probe| DetectedAdapter {
+                kind: AdapterKind::ProbeRs,
+                label: format!("SWD Probe ({probe})"),
+                path_or_id: probe,
+            })
+            .collect();
+
+        let make_entry = |kind: AdapterKind, adapters: Vec<DetectedAdapter>, empty_msg: &str| {
+            let count = adapters.len();
+            if count > 0 {
+                TransportProbeEntry {
+                    kind,
+                    availability: TransportAvailability::Ready,
+                    status_detail: format!("{count} connectable device{} detected", if count == 1 { "" } else { "s" }),
+                    adapters,
+                }
+            } else {
+                TransportProbeEntry {
+                    kind,
+                    availability: TransportAvailability::NoDevices,
+                    status_detail: empty_msg.to_string(),
+                    adapters,
+                }
+            }
+        };
+
+        let entries = vec![
+            make_entry(AdapterKind::Serial, serial_adapters, "No /dev/ttyACM* or /dev/ttyUSB* ports found"),
+            make_entry(AdapterKind::I2c, i2c_adapters, "No /dev/i2c-* buses detected"),
+            make_entry(AdapterKind::I3c, i3c_adapters, "No /dev/i3c-* controllers detected"),
+            make_entry(AdapterKind::Can, can_adapters, "No can* / vcan* SocketCAN interfaces up"),
+            make_entry(AdapterKind::ProbeRs, probe_adapters, "No SWD debug probes reported by probe-rs"),
+        ];
+
+        let total_devices: usize = entries.iter().map(|e| e.adapters.len()).sum();
+        let status_message = if total_devices > 0 {
+            format!(
+                "Checked 5 transports · {total_devices} connectable device{} found",
+                if total_devices == 1 { "" } else { "s" }
+            )
+        } else {
+            "Checked 5 transports · No physical adapters detected yet (plug in hardware and Refresh)".to_string()
+        };
+
+        TransportScanReport {
+            entries,
+            scan_count,
+            status_message,
+        }
+    }
+}
+
+/// Async browser WebSerial discovery / port-picker result delivered back to the UI thread.
+#[derive(Debug, Clone)]
+pub enum WebSerialEvent {
+    AuthorizedPorts(Result<Vec<DetectedAdapter>, String>),
+    PickedPort(Result<DetectedAdapter, String>),
+}
+
+#[cfg(target_arch = "wasm32")]
+fn describe_webserial_port(port: &wasm_bindgen::JsValue, index: usize) -> DetectedAdapter {
+    use wasm_bindgen::JsValue;
+    let mut vid: Option<u32> = None;
+    let mut pid: Option<u32> = None;
+    if let Ok(get_info_fn) = js_sys::Reflect::get(port, &JsValue::from_str("getInfo")) {
+        if let Some(func) = get_info_fn.dyn_ref::<js_sys::Function>() {
+            if let Ok(info) = func.call0(port) {
+                vid = js_sys::Reflect::get(&info, &JsValue::from_str("usbVendorId"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as u32);
+                pid = js_sys::Reflect::get(&info, &JsValue::from_str("usbProductId"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as u32);
+            }
+        }
+    }
+    match (vid, pid) {
+        (Some(v), Some(p)) => DetectedAdapter {
+            kind: AdapterKind::Serial,
+            label: format!("WebSerial USB ({v:04X}:{p:04X})"),
+            path_or_id: format!("webserial://usb/{v:04x}:{p:04x}"),
+        },
+        _ => DetectedAdapter {
+            kind: AdapterKind::Serial,
+            label: format!("WebSerial Port #{}", index + 1),
+            path_or_id: format!("webserial://port/{}", index + 1),
+        },
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+
+/// Enumerates previously-authorized WebSerial ports via `navigator.serial.getPorts()`.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_webserial_list_ports(tx: std::sync::mpsc::Sender<WebSerialEvent>) {
+    use wasm_bindgen::JsValue;
+    if !is_webserial_available() {
+        let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(
+            "WebSerial API is not available in this browser".to_string(),
+        )));
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let nav = win.navigator();
+    let Ok(serial) = js_sys::Reflect::get(&nav, &JsValue::from_str("serial")) else {
+        let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(
+            "Unable to access navigator.serial".to_string(),
+        )));
+        return;
+    };
+    let Ok(get_ports_val) = js_sys::Reflect::get(&serial, &JsValue::from_str("getPorts")) else {
+        let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(
+            "navigator.serial.getPorts is unavailable".to_string(),
+        )));
+        return;
+    };
+    let Some(get_ports_fn) = get_ports_val.dyn_ref::<js_sys::Function>() else {
+        let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(
+            "navigator.serial.getPorts is not callable".to_string(),
+        )));
+        return;
+    };
+    let promise_val = match get_ports_fn.call0(&serial) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = err
+                .as_string()
+                .unwrap_or_else(|| "Failed to query WebSerial ports".to_string());
+            let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(msg)));
+            return;
+        }
+    };
+    let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
+        let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(
+            "WebSerial getPorts did not return a Promise".to_string(),
+        )));
+        return;
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(val) => {
+                let mut ports = Vec::new();
+                if let Some(arr) = val.dyn_ref::<js_sys::Array>() {
+                    for i in 0..arr.length() {
+                        let item = arr.get(i);
+                        ports.push(describe_webserial_port(&item, i as usize));
+                    }
+                }
+                let _ = tx.send(WebSerialEvent::AuthorizedPorts(Ok(ports)));
+            }
+            Err(err) => {
+                let msg = js_sys::Reflect::get(&err, &JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .or_else(|| err.as_string())
+                    .unwrap_or_else(|| "Browser blocked WebSerial port enumeration".to_string());
+                let _ = tx.send(WebSerialEvent::AuthorizedPorts(Err(msg)));
+            }
+        }
+    });
+}
+
+/// Opens the browser's native WebSerial port picker (`navigator.serial.requestPort()`).
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_webserial_request_port(tx: std::sync::mpsc::Sender<WebSerialEvent>) {
+    use wasm_bindgen::JsValue;
+    if !is_webserial_available() {
+        let _ = tx.send(WebSerialEvent::PickedPort(Err(
+            "WebSerial requires Chrome or Edge over HTTPS".to_string(),
+        )));
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let nav = win.navigator();
+    let Ok(serial) = js_sys::Reflect::get(&nav, &JsValue::from_str("serial")) else {
+        let _ = tx.send(WebSerialEvent::PickedPort(Err(
+            "Unable to access navigator.serial".to_string(),
+        )));
+        return;
+    };
+    let Ok(req_val) = js_sys::Reflect::get(&serial, &JsValue::from_str("requestPort")) else {
+        let _ = tx.send(WebSerialEvent::PickedPort(Err(
+            "navigator.serial.requestPort is unavailable".to_string(),
+        )));
+        return;
+    };
+    let Some(req_fn) = req_val.dyn_ref::<js_sys::Function>() else {
+        let _ = tx.send(WebSerialEvent::PickedPort(Err(
+            "navigator.serial.requestPort is not callable".to_string(),
+        )));
+        return;
+    };
+    let promise_val = match req_fn.call0(&serial) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = err
+                .as_string()
+                .unwrap_or_else(|| "Failed to open WebSerial port picker".to_string());
+            let _ = tx.send(WebSerialEvent::PickedPort(Err(msg)));
+            return;
+        }
+    };
+    let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
+        let _ = tx.send(WebSerialEvent::PickedPort(Err(
+            "WebSerial requestPort did not return a Promise".to_string(),
+        )));
+        return;
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(port) => {
+                let adapter = describe_webserial_port(&port, 0);
+                let _ = tx.send(WebSerialEvent::PickedPort(Ok(adapter)));
+            }
+            Err(err) => {
+                let msg = js_sys::Reflect::get(&err, &JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .or_else(|| err.as_string())
+                    .unwrap_or_else(|| "No WebSerial port selected".to_string());
+                let _ = tx.send(WebSerialEvent::PickedPort(Err(msg)));
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------

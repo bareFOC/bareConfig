@@ -1,6 +1,6 @@
-//! Cascaded Loop Block Diagram with interactive P/I/D pills.
+//! Cascaded Loop Tuning Panel (Outer PID / LADRC -> Velocity PID -> FOC Current PI).
 
-use egui::{RichText, Stroke, Ui};
+use egui::{CornerRadius, Margin, RichText, Stroke, Ui};
 use crate::engine::registers;
 use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::theme::ThemeMode;
@@ -65,136 +65,208 @@ pub fn render_cascaded_diagram(
     theme: &ThemeMode,
     active_joint: usize,
 ) {
-    ui.heading("Cascaded Control Loop Diagram");
-    ui.label("Interactive block diagram with live gain pills. Adjusting pills writes to actuator RAM.");
-    ui.add_space(6.0);
-
-    // Outer joint-loop selector: PID (default) or 2nd-order LADRC.
-    // Writes target the active joint's extended registers
-    // (OuterController{i}Mode / Adrc*{i} at 0x264..0x2A8).
+    let border = theme.base_300();
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let accent = theme.info();
     let joint_slot = active_joint.min(3);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Outer Joint Loop").strong().color(theme.info()));
+
+    ui.label(
+        RichText::new("Cascaded Control Loops")
+            .size(15.0)
+            .strong()
+            .color(text_main),
+    );
+    ui.label(
+        RichText::new("Changes write immediately to actuator RAM. Motion & current limits live in the panel on the right.")
+            .size(12.0)
+            .color(text_muted),
+    );
+    ui.add_space(12.0);
+
+    // =========================================================================
+    // STAGE 1: OUTER POSITION LOOP — EXPLICIT [ Position PID | ADRC (ESO) ] TOGGLE
+    // =========================================================================
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Outer Loop").size(13.5).strong().color(accent));
+        ui.label(RichText::new("-> Velocity Target").size(11.5).color(text_muted));
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mode_reg = registers::reg_outer_controller_mode(joint_slot)
                 .map(|off| off as u16)
                 .unwrap_or(registers::REG_OUTER_CONTROLLER0_MODE);
-            if ui
-                .checkbox(&mut state.outer_adrc, "ADRC (ESO)")
-                .changed()
-            {
-                let mode = if state.outer_adrc {
-                    registers::OUTER_CONTROLLER_ADRC
-                } else {
-                    registers::OUTER_CONTROLLER_PID
-                };
-                worker.send(WorkerCommand::WriteRegister {
-                    node_id: 1,
-                    address: mode_reg,
-                    data: vec![mode],
-                });
+
+            for (use_adrc, label) in [(true, "ADRC (ESO)"), (false, "Position PID")] {
+                let active = state.outer_adrc == use_adrc;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(11.5)
+                        .strong()
+                        .color(if active { theme.primary_content() } else { text_main }),
+                )
+                .fill(if active { theme.primary() } else { theme.base_100() })
+                .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
+                .corner_radius(CornerRadius::same(5));
+                if ui.add_sized([92.0, 26.0], btn).clicked() && !active {
+                    state.outer_adrc = use_adrc;
+                    let mode = if use_adrc {
+                        registers::OUTER_CONTROLLER_ADRC
+                    } else {
+                        registers::OUTER_CONTROLLER_PID
+                    };
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: 1,
+                        address: mode_reg,
+                        data: vec![mode],
+                    });
+                }
             }
-            ui.label(if state.outer_adrc { "LADRC active" } else { "PID active" });
         });
-        if state.outer_adrc {
-            ui.add_space(4.0);
+    });
+    ui.add_space(8.0);
+
+    if state.outer_adrc {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("u = (kp·(θref−z1) − kd·z2 − z3)/b0 · kp=ωc², kd=2ωc, β={3ωo, 3ωo², ωo³} · ESO anti-windup via u_sat")
-                    .size(11.0)
-                    .color(theme.text_muted()),
+                RichText::new("2nd-Order LADRC (Extended State Observer)")
+                    .size(11.5)
+                    .color(text_muted),
+            )
+            .on_hover_text(
+                "Control law: u = (kp·(θref − z1) − kd·z2 − z3) / b0\nkp = ωc², kd = 2·ωc, β = {3ωo, 3ωo², ωo³} · ESO anti-windup via u_sat",
             );
-            ui.add_space(4.0);
-            let pill = |ui: &mut Ui,
-                        state: &mut CascadedDiagramState,
-                        name: &str,
-                        get: fn(&mut CascadedDiagramState) -> &mut f32,
-                        range: std::ops::RangeInclusive<f32>,
-                        reg: Option<usize>,
-                        worker: &WorkerHandles,
-                        theme: &ThemeMode| {
-                render_gain_pill(ui, name, get(state), range, worker, reg.map(|o| o as u16).unwrap_or(0), theme);
-            };
-            ui.horizontal_wrapped(|ui| {
-                pill(ui, state, "ωc (rad/s)", |s| &mut s.adrc_omega_c, 1.0..=100.0, registers::reg_adrc_omega_c(joint_slot), worker, theme);
-                pill(ui, state, "ωo (rad/s)", |s| &mut s.adrc_omega_o, 5.0..=250.0, registers::reg_adrc_omega_o(joint_slot), worker, theme);
-                pill(ui, state, "b0", |s| &mut s.adrc_b0, 0.05..=20.0, registers::reg_adrc_b0(joint_slot), worker, theme);
-                pill(ui, state, "Limit", |s| &mut s.adrc_limit, 0.0..=200.0, registers::reg_adrc_limit(joint_slot), worker, theme);
-            });
-        }
+            ui.label(
+                RichText::new("· hover for control law")
+                    .monospace()
+                    .size(10.5)
+                    .color(accent),
+            )
+            .on_hover_text(
+                "Control law: u = (kp·(θref − z1) − kd·z2 − z3) / b0\nkp = ωc², kd = 2·ωc, β = {3ωo, 3ωo², ωo³} · ESO anti-windup via u_sat",
+            );
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            render_gain_input(
+                ui,
+                "ωc",
+                " rad/s",
+                &mut state.adrc_omega_c,
+                1.0..=100.0,
+                0.2,
+                worker,
+                registers::reg_adrc_omega_c(joint_slot).map(|o| o as u16).unwrap_or(0),
+                theme,
+            );
+            render_gain_input(
+                ui,
+                "ωo",
+                " rad/s",
+                &mut state.adrc_omega_o,
+                5.0..=250.0,
+                0.5,
+                worker,
+                registers::reg_adrc_omega_o(joint_slot).map(|o| o as u16).unwrap_or(0),
+                theme,
+            );
+            render_gain_input(
+                ui,
+                "b0",
+                "",
+                &mut state.adrc_b0,
+                0.05..=20.0,
+                0.05,
+                worker,
+                registers::reg_adrc_b0(joint_slot).map(|o| o as u16).unwrap_or(0),
+                theme,
+            );
+            render_gain_input(
+                ui,
+                "Limit",
+                "",
+                &mut state.adrc_limit,
+                0.0..=200.0,
+                0.5,
+                worker,
+                registers::reg_adrc_limit(joint_slot).map(|o| o as u16).unwrap_or(0),
+                theme,
+            );
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            render_gain_input(ui, "Kp", "", &mut state.pos_p, 0.1..=100.0, 0.1, worker, registers::REG_POS_P_GAIN, theme);
+            render_gain_input(ui, "Ki", "", &mut state.pos_i, 0.0..=20.0, 0.05, worker, registers::REG_POS_I_GAIN, theme);
+            render_gain_input(ui, "Kd", "", &mut state.pos_d, 0.0..=2.0, 0.005, worker, registers::REG_POS_D_GAIN, theme);
+        });
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(12.0);
+
+    // =========================================================================
+    // STAGE 2: VELOCITY LOOP (SPEED PID)
+    // =========================================================================
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Velocity Loop (Speed PID)").size(13.5).strong().color(theme.success()));
+        ui.label(RichText::new("-> Torque / Current Target").size(11.5).color(text_muted));
     });
     ui.add_space(8.0);
-
-    // Loop 1: Position Loop Block
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Position Loop (Angle PID)").strong().color(theme.info()));
-            ui.label("-> Velocity Target");
-        });
-        ui.add_space(4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            render_gain_pill(ui, "Kp", &mut state.pos_p, 0.1..=100.0, worker, registers::REG_POS_P_GAIN, theme);
-            render_gain_pill(ui, "Ki", &mut state.pos_i, 0.0..=20.0, worker, registers::REG_POS_I_GAIN, theme);
-            render_gain_pill(ui, "Kd", &mut state.pos_d, 0.0..=2.0, worker, registers::REG_POS_D_GAIN, theme);
-            render_gain_pill(ui, "Limit (rad/s)", &mut state.vel_limit, 10.0..=500.0, worker, registers::REG_VELOCITY_LIMIT, theme);
-        });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+        render_gain_input(ui, "Kp", "", &mut state.vel_p, 0.01..=5.0, 0.01, worker, registers::REG_VEL_P_GAIN, theme);
+        render_gain_input(ui, "Ki", "", &mut state.vel_i, 0.1..=50.0, 0.1, worker, registers::REG_VEL_I_GAIN, theme);
+        render_gain_input(ui, "Kd", "", &mut state.vel_d, 0.0..=0.1, 0.001, worker, registers::REG_VEL_D_GAIN, theme);
     });
 
-    ui.add_space(8.0);
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(12.0);
 
-    // Loop 2: Velocity Loop Block
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Velocity Loop (Speed PID)").strong().color(theme.success()));
-            ui.label("-> Torque / Current Target");
-        });
-        ui.add_space(4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            render_gain_pill(ui, "Kp", &mut state.vel_p, 0.01..=5.0, worker, registers::REG_VEL_P_GAIN, theme);
-            render_gain_pill(ui, "Ki", &mut state.vel_i, 0.1..=50.0, worker, registers::REG_VEL_I_GAIN, theme);
-            render_gain_pill(ui, "Kd", &mut state.vel_d, 0.0..=0.1, worker, registers::REG_VEL_D_GAIN, theme);
-            render_gain_pill(ui, "Ramp", &mut state.vel_ramp, 10.0..=1000.0, worker, registers::REG_PROFILE_ACCELERATION, theme);
-        });
+    // =========================================================================
+    // STAGE 3: CURRENT / FOC LOOP (Iq / Id PI)
+    // =========================================================================
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Current / FOC Loop (Iq / Id PI)").size(13.5).strong().color(theme.warning()));
+        ui.label(RichText::new("-> SVPWM Voltage Modulation").size(11.5).color(text_muted));
     });
-
     ui.add_space(8.0);
-
-    // Loop 3: Current / Torque Loop Block
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Current / FOC Loop (Iq / Id PI)").strong().color(theme.warning()));
-            ui.label("-> SVPWM Voltage Modulation");
-        });
-        ui.add_space(4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            render_gain_pill(ui, "Kp", &mut state.iq_p, 0.1..=20.0, worker, registers::REG_IMPEDANCE_KP, theme);
-            render_gain_pill(ui, "Ki", &mut state.iq_i, 1.0..=500.0, worker, registers::REG_IMPEDANCE_KD, theme);
-            render_gain_pill(ui, "Max I (A)", &mut state.current_limit, 0.2..=20.0, worker, registers::REG_CURRENT_LIMIT, theme);
-        });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+        render_gain_input(ui, "Kp", "", &mut state.iq_p, 0.1..=20.0, 0.05, worker, registers::REG_IMPEDANCE_KP, theme);
+        render_gain_input(ui, "Ki", "", &mut state.iq_i, 1.0..=500.0, 1.0, worker, registers::REG_IMPEDANCE_KD, theme);
     });
 }
 
-fn render_gain_pill(
+#[allow(clippy::too_many_arguments)]
+fn render_gain_input(
     ui: &mut Ui,
     name: &str,
+    suffix: &str,
     val: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    speed: f64,
     worker: &WorkerHandles,
     reg_addr: u16,
     theme: &ThemeMode,
 ) {
     egui::Frame::new()
-        .fill(theme.base_200())
+        .fill(theme.base_100())
         .stroke(Stroke::new(1.0, theme.base_300()))
-        .corner_radius(6.0)
-        .inner_margin(6.0)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(9, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(name).size(12.0).color(theme.text_muted()));
-                let response = ui.add(egui::DragValue::new(val).range(range).speed(0.01));
-                if response.changed() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(name).monospace().size(12.0).color(theme.text_muted()));
+                let mut dv = egui::DragValue::new(val).range(range).speed(speed);
+                if !suffix.is_empty() {
+                    dv = dv.suffix(suffix);
+                }
+                if ui.add(dv).changed() {
                     worker.send(WorkerCommand::WriteRegister {
                         node_id: 1,
                         address: reg_addr,
