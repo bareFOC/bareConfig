@@ -34,8 +34,8 @@ function resolveDistDir() {
 let buildInProgress = false;
 let buildError = null;
 
-function ensureBuiltInBackground() {
-  if (resolveDistDir() || buildInProgress) {
+function ensureBuiltInBackground(forceRetry = false) {
+  if (resolveDistDir() || buildInProgress || (buildError && !forceRetry)) {
     return;
   }
   buildInProgress = true;
@@ -64,6 +64,13 @@ function ensureBuiltInBackground() {
     '  if [ ! -d "../$repo" ]; then git clone --depth 1 "https://github.com/bareFOC/${repo}.git" "../$repo" & fi',
     'done',
     'wait',
+    'if [ ! -d "../bare-commons" ]; then',
+    '  GIT_TERMINAL_PROMPT=0 git clone --depth 1 "https://github.com/bareFOC/bare-commons.git" "../bare-commons" 2>/dev/null || true',
+    'fi',
+    'if [ ! -d "../bare-commons" ] && grep -q "bare-commons" ../bareBoot/crates/bareboot-protocol/Cargo.toml 2>/dev/null; then',
+    '  git -C ../bareBoot fetch --depth=20 origin 2>/dev/null || true',
+    '  git -C ../bareBoot checkout -f f6ea8b8',
+    'fi',
     'trunk build --release --dist /tmp/bareconfig-dist',
   ].join('\n');
 
@@ -99,7 +106,8 @@ function ensureBuiltInBackground() {
 const server = http.createServer((req, res) => {
   const distDir = resolveDistDir();
   if (!distDir) {
-    ensureBuiltInBackground();
+    const forceRetry = (req.url || '').includes('retry=1');
+    ensureBuiltInBackground(forceRetry);
     const statusText = buildError
       ? `Build failed: ${buildError}`
       : 'Compiling bareConfig Rust/egui WebAssembly workbench...';
