@@ -46,6 +46,7 @@ pub enum WorkerCommand {
     SetTorqueEnable { node_id: u8, enable: bool },
     SetGoalVelocity { node_id: u8, velocity: f32 },
     SetGoalPosition { node_id: u8, position: f32 },
+    SetGoalCurrent { node_id: u8, current: f32 },
     SetGoalVoltage { node_id: u8, voltage: f32 },
     TriggerElectricalAlignment { node_id: u8 },
     CommitSector15Nvm { node_id: u8 },
@@ -694,6 +695,28 @@ impl WasmSimWorker {
             .copy_from_slice(&200.0f32.to_le_bytes());
         sim_table[registers::REG_VOLTAGE_LIMIT as usize..registers::REG_VOLTAGE_LIMIT as usize + 4]
             .copy_from_slice(&12.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMPERATURE_LIMIT as usize..registers::REG_TEMPERATURE_LIMIT as usize + 4]
+            .copy_from_slice(&85.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMP_LIMIT_MCU as usize..registers::REG_TEMP_LIMIT_MCU as usize + 4]
+            .copy_from_slice(&90.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMP_LIMIT_MOTOR as usize..registers::REG_TEMP_LIMIT_MOTOR as usize + 4]
+            .copy_from_slice(&100.0f32.to_le_bytes());
+        sim_table[registers::REG_MIN_BUS_VOLTAGE as usize..registers::REG_MIN_BUS_VOLTAGE as usize + 4]
+            .copy_from_slice(&8.0f32.to_le_bytes());
+        sim_table[registers::REG_MAX_BUS_VOLTAGE as usize..registers::REG_MAX_BUS_VOLTAGE as usize + 4]
+            .copy_from_slice(&28.0f32.to_le_bytes());
+        sim_table[registers::REG_PROFILE_VELOCITY as usize..registers::REG_PROFILE_VELOCITY as usize + 4]
+            .copy_from_slice(&60.0f32.to_le_bytes());
+        sim_table[registers::REG_PROFILE_ACCELERATION as usize..registers::REG_PROFILE_ACCELERATION as usize + 4]
+            .copy_from_slice(&100.0f32.to_le_bytes());
+        sim_table[registers::REG_IN_POSITION_BAND as usize..registers::REG_IN_POSITION_BAND as usize + 4]
+            .copy_from_slice(&0.02f32.to_le_bytes());
+        sim_table[registers::REG_POSITION_DEADBAND as usize..registers::REG_POSITION_DEADBAND as usize + 4]
+            .copy_from_slice(&0.005f32.to_le_bytes());
+        sim_table[registers::REG_SENSOR_BUS_FREQ_HZ as usize..registers::REG_SENSOR_BUS_FREQ_HZ as usize + 4]
+            .copy_from_slice(&1_000_000u32.to_le_bytes());
+        sim_table[registers::REG_SENSOR_AVERAGING as usize] = 1;
+        sim_table[registers::REG_SENSOR_CRC_ENABLE as usize] = 1;
         sim_table[registers::REG_POS_P_GAIN as usize..registers::REG_POS_P_GAIN as usize + 4]
             .copy_from_slice(&25.0f32.to_le_bytes());
         sim_table[registers::REG_POS_D_GAIN as usize..registers::REG_POS_D_GAIN as usize + 4]
@@ -703,12 +726,24 @@ impl WasmSimWorker {
         sim_table[registers::REG_VEL_I_GAIN as usize..registers::REG_VEL_I_GAIN as usize + 4]
             .copy_from_slice(&3.5f32.to_le_bytes());
         sim_table[registers::REG_OPERATING_MODE as usize] = registers::OperatingMode::Velocity as u8;
+        sim_table[registers::REG_MOTOR0_TYPE as usize] = registers::MotorType::Bldc as u8;
+        sim_table[registers::REG_LOOP_TIME_US as usize..registers::REG_LOOP_TIME_US as usize + 2]
+            .copy_from_slice(&38u16.to_le_bytes());
+        sim_table[registers::REG_MAX_LOOP_JITTER_US as usize..registers::REG_MAX_LOOP_JITTER_US as usize + 2]
+            .copy_from_slice(&6u16.to_le_bytes());
+        sim_table[registers::REG_CPU_LOAD_PCT as usize] = 24;
+        sim_table[registers::REG_TOTAL_OPERATING_HOURS as usize..registers::REG_TOTAL_OPERATING_HOURS as usize + 4]
+            .copy_from_slice(&1.4f32.to_le_bytes());
         sim_table[registers::REG_HARDWARE_CAPABILITIES as usize..registers::REG_HARDWARE_CAPABILITIES as usize + 4]
             .copy_from_slice(
                 &(registers::CAP_CURRENT_SENSE
                     | registers::CAP_DUAL_ENCODER
                     | registers::CAP_TEMPERATURE
-                    | registers::CAP_MAGNETIC_DIAGNOSTICS)
+                    | registers::CAP_MAGNETIC_DIAGNOSTICS
+                    | registers::CAP_POWER_TELEMETRY
+                    | registers::CAP_WATCHDOG
+                    | registers::CAP_RTOS_PROFILING
+                    | registers::CAP_BRAKE_CHOPPER)
                     .to_le_bytes(),
             );
 
@@ -842,7 +877,7 @@ impl WasmSimWorker {
                     let _ = self.event_tx.send(UiEvent::RegisterValue { node_id, address, data });
                 }
             }
-            WorkerCommand::WriteRegister { address, data, .. } => {
+            WorkerCommand::WriteRegister { node_id, address, data } => {
                 let addr = address as usize;
                 if addr + data.len() <= self.sim_table.len() {
                     self.sim_table[addr..addr + data.len()].copy_from_slice(&data);
@@ -856,12 +891,33 @@ impl WasmSimWorker {
                         arr.copy_from_slice(&data[..4]);
                         self.sim_target_vel = f32::from_le_bytes(arr);
                         self.sim_velocity_mode = true;
+                    } else if address == registers::REG_GOAL_CURRENT && data.len() >= 4 {
+                        let mut arr = [0u8; 4];
+                        arr.copy_from_slice(&data[..4]);
+                        let iq = f32::from_le_bytes(arr);
+                        self.sim_target_vel = iq * 18.0;
+                        self.sim_motor_target_vel[self.sim_active_slot] = self.sim_target_vel;
+                        self.sim_velocity_mode = true;
+                    } else if address == registers::REG_REBOOT_CMD && !data.is_empty() {
+                        self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                        self.sim_target_vel = 0.0;
+                        let msg = if data[0] == 0xF0 {
+                            format!("Node #{node_id}: Jump to BareBoot bootloader issued (0xF0).")
+                        } else {
+                            format!("Node #{node_id}: Warm MCU reboot issued.")
+                        };
+                        let _ = self.event_tx.send(UiEvent::Status(msg));
+                    } else if address == registers::REG_LED && !data.is_empty() {
+                        let state_str = if data[0] != 0 { "ON" } else { "OFF" };
+                        let _ = self.event_tx.send(UiEvent::Status(format!(
+                            "Node #{node_id}: Identify LED set to {state_str}."
+                        )));
                     }
                     self.record_sniffer(
                         PacketDirection::HostToNode,
                         SnifferProtocol::MultiBus,
                         &data,
-                        &format!("WRITE addr=0x{address:04X} len={}", data.len()),
+                        &format!("WRITE node={node_id} addr=0x{address:04X} len={}", data.len()),
                     );
                 }
             }
@@ -940,9 +996,41 @@ impl WasmSimWorker {
                     &format!("GOAL_POS: {position:.3} rad"),
                 );
             }
-            WorkerCommand::SetGoalVoltage { voltage, .. } => {
+            WorkerCommand::SetGoalCurrent { node_id, current } => {
+                self.sim_table[registers::REG_OPERATING_MODE as usize] =
+                    registers::OperatingMode::Torque as u8;
+                let idx = registers::REG_GOAL_CURRENT as usize;
+                self.sim_table[idx..idx + 4].copy_from_slice(&current.to_le_bytes());
+                let equiv_vel = current * 18.0;
+                self.sim_target_vel = equiv_vel;
+                self.sim_velocity_mode = true;
+                self.sim_motor_target_vel[self.sim_active_slot] = equiv_vel;
+                self.sim_motor_vel_mode[self.sim_active_slot] = true;
+                self.sim_motor_open_loop[self.sim_active_slot] = false;
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &current.to_le_bytes(),
+                    &format!("GOAL_CURRENT node={node_id}: {current:+.2} A"),
+                );
+            }
+            WorkerCommand::SetGoalVoltage { node_id, voltage } => {
+                self.sim_table[registers::REG_OPERATING_MODE as usize] =
+                    registers::OperatingMode::OpenLoopVoltage as u8;
                 let idx = registers::REG_GOAL_VOLTAGE as usize;
                 self.sim_table[idx..idx + 4].copy_from_slice(&voltage.to_le_bytes());
+                let equiv_vel = voltage * 5.0;
+                self.sim_target_vel = equiv_vel;
+                self.sim_velocity_mode = true;
+                self.sim_motor_target_vel[self.sim_active_slot] = equiv_vel;
+                self.sim_motor_vel_mode[self.sim_active_slot] = true;
+                self.sim_motor_open_loop[self.sim_active_slot] = false;
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &voltage.to_le_bytes(),
+                    &format!("GOAL_VOLTAGE node={node_id}: {voltage:+.2} V"),
+                );
             }
             WorkerCommand::TriggerElectricalAlignment { node_id } => {
                 let zero_angle: f32 = 1.2566;
@@ -1594,6 +1682,41 @@ impl WasmSimWorker {
             }
         }
 
+        let bus_voltage = 12.35_f32;
+        let bus_current = (iq.abs() * 0.85).max(0.05);
+        let bus_power = bus_voltage * bus_current;
+        let temp_mosfet = 34.5 + iq.abs() * 2.2;
+        let temp_mcu = 33.0 + iq.abs() * 0.8;
+        let temp_motor = 36.2 + iq.abs() * 2.8;
+
+        // Mirror live diagnostic & power registers into sim_table for Control Table + Board Health
+        let vbus_idx = registers::REG_PRESENT_BUS_VOLTAGE as usize;
+        let ibus_idx = registers::REG_PRESENT_BUS_CURRENT as usize;
+        let pbus_idx = registers::REG_PRESENT_BUS_POWER as usize;
+        let tmos_idx = registers::REG_PRESENT_TEMPERATURE as usize;
+        let tmcu_idx = registers::REG_PRESENT_TEMP_MCU as usize;
+        let tmot_idx = registers::REG_PRESENT_TEMP_MOTOR as usize;
+        self.sim_table[vbus_idx..vbus_idx + 4].copy_from_slice(&bus_voltage.to_le_bytes());
+        self.sim_table[ibus_idx..ibus_idx + 4].copy_from_slice(&bus_current.to_le_bytes());
+        self.sim_table[pbus_idx..pbus_idx + 4].copy_from_slice(&bus_power.to_le_bytes());
+        self.sim_table[tmos_idx..tmos_idx + 2]
+            .copy_from_slice(&(temp_mosfet.round() as u16).to_le_bytes());
+        self.sim_table[tmcu_idx..tmcu_idx + 4].copy_from_slice(&temp_mcu.to_le_bytes());
+        self.sim_table[tmot_idx..tmot_idx + 4].copy_from_slice(&temp_motor.to_le_bytes());
+        let wd_timeout = u16::from_le_bytes([
+            self.sim_table[registers::REG_WATCHDOG_TIMEOUT_MS as usize],
+            self.sim_table[registers::REG_WATCHDOG_TIMEOUT_MS as usize + 1],
+        ]);
+        let wd_left_idx = registers::REG_WATCHDOG_TIME_LEFT_MS as usize;
+        self.sim_table[wd_left_idx..wd_left_idx + 2].copy_from_slice(&wd_timeout.to_le_bytes());
+
+        let goal_current_raw = f32::from_le_bytes([
+            self.sim_table[registers::REG_GOAL_CURRENT as usize],
+            self.sim_table[registers::REG_GOAL_CURRENT as usize + 1],
+            self.sim_table[registers::REG_GOAL_CURRENT as usize + 2],
+            self.sim_table[registers::REG_GOAL_CURRENT as usize + 3],
+        ]);
+
         let sample = TelemetryData {
             timestamp_s: self.elapsed_s,
             node_id: 1,
@@ -1602,16 +1725,16 @@ impl WasmSimWorker {
             present_velocity: self.sim_vel,
             goal_velocity: self.sim_target_vel,
             present_current: iq,
-            goal_current: 0.0,
+            goal_current: goal_current_raw,
             foc_iq: iq,
             foc_id: id,
             phase_u,
             phase_v,
             phase_w,
-            bus_voltage: 12.35,
-            bus_current: (iq.abs() * 0.85).max(0.05),
-            temp_mosfet: 34.5 + iq.abs() * 2.2,
-            temp_mcu: 33.0 + iq.abs() * 0.8,
+            bus_voltage,
+            bus_current,
+            temp_mosfet,
+            temp_mcu,
             mag_field_magnitude: 42.5,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
@@ -1678,6 +1801,28 @@ impl WorkerState {
             .copy_from_slice(&200.0f32.to_le_bytes());
         sim_table[registers::REG_VOLTAGE_LIMIT as usize..registers::REG_VOLTAGE_LIMIT as usize + 4]
             .copy_from_slice(&12.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMPERATURE_LIMIT as usize..registers::REG_TEMPERATURE_LIMIT as usize + 4]
+            .copy_from_slice(&85.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMP_LIMIT_MCU as usize..registers::REG_TEMP_LIMIT_MCU as usize + 4]
+            .copy_from_slice(&90.0f32.to_le_bytes());
+        sim_table[registers::REG_TEMP_LIMIT_MOTOR as usize..registers::REG_TEMP_LIMIT_MOTOR as usize + 4]
+            .copy_from_slice(&100.0f32.to_le_bytes());
+        sim_table[registers::REG_MIN_BUS_VOLTAGE as usize..registers::REG_MIN_BUS_VOLTAGE as usize + 4]
+            .copy_from_slice(&8.0f32.to_le_bytes());
+        sim_table[registers::REG_MAX_BUS_VOLTAGE as usize..registers::REG_MAX_BUS_VOLTAGE as usize + 4]
+            .copy_from_slice(&28.0f32.to_le_bytes());
+        sim_table[registers::REG_PROFILE_VELOCITY as usize..registers::REG_PROFILE_VELOCITY as usize + 4]
+            .copy_from_slice(&60.0f32.to_le_bytes());
+        sim_table[registers::REG_PROFILE_ACCELERATION as usize..registers::REG_PROFILE_ACCELERATION as usize + 4]
+            .copy_from_slice(&100.0f32.to_le_bytes());
+        sim_table[registers::REG_IN_POSITION_BAND as usize..registers::REG_IN_POSITION_BAND as usize + 4]
+            .copy_from_slice(&0.02f32.to_le_bytes());
+        sim_table[registers::REG_POSITION_DEADBAND as usize..registers::REG_POSITION_DEADBAND as usize + 4]
+            .copy_from_slice(&0.005f32.to_le_bytes());
+        sim_table[registers::REG_SENSOR_BUS_FREQ_HZ as usize..registers::REG_SENSOR_BUS_FREQ_HZ as usize + 4]
+            .copy_from_slice(&1_000_000u32.to_le_bytes());
+        sim_table[registers::REG_SENSOR_AVERAGING as usize] = 1;
+        sim_table[registers::REG_SENSOR_CRC_ENABLE as usize] = 1;
         sim_table[registers::REG_POS_P_GAIN as usize..registers::REG_POS_P_GAIN as usize + 4]
             .copy_from_slice(&25.0f32.to_le_bytes());
         sim_table[registers::REG_POS_D_GAIN as usize..registers::REG_POS_D_GAIN as usize + 4]
@@ -1687,8 +1832,24 @@ impl WorkerState {
         sim_table[registers::REG_VEL_I_GAIN as usize..registers::REG_VEL_I_GAIN as usize + 4]
             .copy_from_slice(&3.5f32.to_le_bytes());
         sim_table[registers::REG_OPERATING_MODE as usize] = OperatingMode::Position as u8;
+        sim_table[registers::REG_MOTOR0_TYPE as usize] = registers::MotorType::Bldc as u8;
+        sim_table[registers::REG_LOOP_TIME_US as usize..registers::REG_LOOP_TIME_US as usize + 2]
+            .copy_from_slice(&38u16.to_le_bytes());
+        sim_table[registers::REG_MAX_LOOP_JITTER_US as usize..registers::REG_MAX_LOOP_JITTER_US as usize + 2]
+            .copy_from_slice(&6u16.to_le_bytes());
+        sim_table[registers::REG_CPU_LOAD_PCT as usize] = 24;
         sim_table[registers::REG_HARDWARE_CAPABILITIES as usize..registers::REG_HARDWARE_CAPABILITIES as usize + 4]
-            .copy_from_slice(&(registers::CAP_CURRENT_SENSE | registers::CAP_DUAL_ENCODER | registers::CAP_TEMPERATURE | registers::CAP_MAGNETIC_DIAGNOSTICS).to_le_bytes());
+            .copy_from_slice(
+                &(registers::CAP_CURRENT_SENSE
+                    | registers::CAP_DUAL_ENCODER
+                    | registers::CAP_TEMPERATURE
+                    | registers::CAP_MAGNETIC_DIAGNOSTICS
+                    | registers::CAP_POWER_TELEMETRY
+                    | registers::CAP_WATCHDOG
+                    | registers::CAP_RTOS_PROFILING
+                    | registers::CAP_BRAKE_CHOPPER)
+                    .to_le_bytes(),
+            );
 
         Self {
             event_tx,
@@ -2028,15 +2189,65 @@ impl WorkerState {
                     &format!("GOAL_POS: {position:.3} rad"),
                 );
             }
-            WorkerCommand::SetGoalVoltage { node_id, voltage } => {
+            WorkerCommand::SetGoalCurrent { node_id, current } => {
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_GOAL_VOLTAGE, &voltage.to_le_bytes()) {
-                        let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalVoltage failed: {e}")));
+                    let _ = client.transport_mut().write(
+                        node_id,
+                        registers::REG_OPERATING_MODE,
+                        &[OperatingMode::Torque as u8],
+                    );
+                    if let Err(e) = client.transport_mut().write(
+                        node_id,
+                        registers::REG_GOAL_CURRENT,
+                        &current.to_le_bytes(),
+                    ) {
+                        let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalCurrent failed: {e}")));
+                        return;
                     }
                 } else {
+                    self.sim_table[registers::REG_OPERATING_MODE as usize] =
+                        OperatingMode::Torque as u8;
+                    let idx = registers::REG_GOAL_CURRENT as usize;
+                    self.sim_table[idx..idx + 4].copy_from_slice(&current.to_le_bytes());
+                    self.sim_target_vel = current * 18.0;
+                    self.sim_velocity_mode = true;
+                }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &current.to_le_bytes(),
+                    &format!("GOAL_CURRENT node={node_id}: {current:+.2} A"),
+                );
+            }
+            WorkerCommand::SetGoalVoltage { node_id, voltage } => {
+                if let Some(client) = &mut self.client {
+                    let _ = client.transport_mut().write(
+                        node_id,
+                        registers::REG_OPERATING_MODE,
+                        &[OperatingMode::OpenLoopVoltage as u8],
+                    );
+                    if let Err(e) = client.transport_mut().write(
+                        node_id,
+                        registers::REG_GOAL_VOLTAGE,
+                        &voltage.to_le_bytes(),
+                    ) {
+                        let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalVoltage failed: {e}")));
+                        return;
+                    }
+                } else {
+                    self.sim_table[registers::REG_OPERATING_MODE as usize] =
+                        OperatingMode::OpenLoopVoltage as u8;
                     let idx = registers::REG_GOAL_VOLTAGE as usize;
                     self.sim_table[idx..idx + 4].copy_from_slice(&voltage.to_le_bytes());
+                    self.sim_target_vel = voltage * 5.0;
+                    self.sim_velocity_mode = true;
                 }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &voltage.to_le_bytes(),
+                    &format!("GOAL_VOLTAGE node={node_id}: {voltage:+.2} V"),
+                );
             }
             WorkerCommand::TriggerElectricalAlignment { node_id } => {
                 let _ = self.event_tx.send(UiEvent::Status("Executing init_foc() electrical alignment...".to_string()));

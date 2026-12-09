@@ -95,8 +95,9 @@ pub fn render_oscilloscope(
     ui: &mut Ui,
     worker: &WorkerHandles,
     theme: &ThemeMode,
+    node_id: u8,
 ) {
-    let _ = render_oscilloscope_ex(state, ui, worker, theme, false);
+    let _ = render_oscilloscope_ex(state, ui, worker, theme, false, node_id);
 }
 
 /// Renders the live oscilloscope. When `compact` is true (docked drawer under Drive),
@@ -107,6 +108,7 @@ pub fn render_oscilloscope_ex(
     worker: &WorkerHandles,
     theme: &ThemeMode,
     compact: bool,
+    node_id: u8,
 ) -> bool {
     let mut expand_clicked = false;
     let text_main = theme.base_content();
@@ -131,7 +133,7 @@ pub fn render_oscilloscope_ex(
             }
             if ui_kit::compact_button(ui, theme, "Step +1.0 rad", false).clicked() {
                 worker.send(WorkerCommand::RunStepBenchmark {
-                    node_id: 1,
+                    node_id,
                     step_rad: 1.0,
                 });
             }
@@ -196,7 +198,7 @@ pub fn render_oscilloscope_ex(
         |ui| {
             if ui_kit::primary_button(ui, theme, "Inject Step (+1.0 rad)", true).clicked() {
                 worker.send(WorkerCommand::RunStepBenchmark {
-                    node_id: 1,
+                    node_id,
                     step_rad: 1.0,
                 });
             }

@@ -264,6 +264,7 @@ pub enum JointBuilderTab {
 }
 
 pub struct JointSetupState {
+    pub active_node_id: u8,
     pub joints: Vec<JointConfig>,
     pub selected_joint: usize,
     pub builder_tab: JointBuilderTab,
@@ -282,6 +283,7 @@ pub struct JointSetupState {
 impl Default for JointSetupState {
     fn default() -> Self {
         Self {
+            active_node_id: 1,
             joints: vec![JointConfig::default_1dof(0)],
             selected_joint: 0,
             builder_tab: JointBuilderTab::SetupMotors,
@@ -693,7 +695,7 @@ impl JointSetupState {
     pub fn stop_inline_nudge(&mut self, worker: &WorkerHandles) {
         if let Some(slot) = self.active_nudge_motor.take() {
             worker.send(WorkerCommand::DriveOpenLoop {
-                node_id: 1,
+                node_id: self.active_node_id,
                 motor_slot: slot,
                 voltage: 0.0,
                 velocity_rad_s: 0.0,
@@ -710,28 +712,28 @@ impl JointSetupState {
 
         // Persist ramps & safety limits (critical for sensorless 1-DOF and geared joints alike)
         worker.send(WorkerCommand::WriteRegister {
-            node_id: 1,
+            node_id: self.active_node_id,
             address: registers::REG_PROFILE_ACCELERATION,
             data: active.accel_ramp_rad_s2.to_le_bytes().to_vec(),
         });
         worker.send(WorkerCommand::WriteRegister {
-            node_id: 1,
+            node_id: self.active_node_id,
             address: registers::REG_VELOCITY_LIMIT,
             data: active.velocity_limit_rad_s.to_le_bytes().to_vec(),
         });
         worker.send(WorkerCommand::WriteRegister {
-            node_id: 1,
+            node_id: self.active_node_id,
             address: registers::REG_VOLTAGE_LIMIT,
             data: active.voltage_limit_v.to_le_bytes().to_vec(),
         });
         worker.send(WorkerCommand::WriteRegister {
-            node_id: 1,
+            node_id: self.active_node_id,
             address: registers::REG_CURRENT_LIMIT,
             data: active.current_limit_a.to_le_bytes().to_vec(),
         });
 
         worker.send(WorkerCommand::ApplyJointKinematics {
-            node_id: 1,
+            node_id: self.active_node_id,
             coupling_mask: mask,
             sensor_map,
             gear_ratio: if is_sensorless { 1.0 } else { active.gear_ratio },
@@ -741,9 +743,9 @@ impl JointSetupState {
             soft_max_rad: active.soft_limit_max_deg.to_radians(),
             homing_offset: if is_sensorless { 0.0 } else { active.homing_offset_rad },
         });
-        worker.send(WorkerCommand::CommitSector15Nvm { node_id: 1 });
+        worker.send(WorkerCommand::CommitSector15Nvm { node_id: self.active_node_id });
         worker.send(WorkerCommand::BackupRuntimeProfileIni {
-            node_id: 1,
+            node_id: self.active_node_id,
             board_name: cal.assign_board_name.clone(),
             profile_name: cal.assign_profile_name.clone(),
             ini_path: None,
@@ -1084,6 +1086,7 @@ fn render_joint_builder_pane(
     warning: egui::Color32,
 ) {
     let idx = state.selected_joint;
+    let active_node = state.active_node_id;
     let total_joints = state.joints.len();
     let pane_w = (ui.available_width() - 4.0).max(240.0);
     ui.set_max_width(pane_w);
@@ -1453,7 +1456,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_PROFILE_ACCELERATION,
                                         data: j.accel_ramp_rad_s2.to_le_bytes().to_vec(),
                                     });
@@ -1470,7 +1473,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_VELOCITY_LIMIT,
                                         data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
                                     });
@@ -1487,7 +1490,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_VOLTAGE_LIMIT,
                                         data: j.voltage_limit_v.to_le_bytes().to_vec(),
                                     });
@@ -1504,7 +1507,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_CURRENT_LIMIT,
                                         data: j.current_limit_a.to_le_bytes().to_vec(),
                                     });
@@ -1682,7 +1685,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_PROFILE_ACCELERATION,
                                         data: j.accel_ramp_rad_s2.to_le_bytes().to_vec(),
                                     });
@@ -1700,7 +1703,7 @@ fn render_joint_builder_pane(
                                     .changed()
                                 {
                                     worker.send(WorkerCommand::WriteRegister {
-                                        node_id: 1,
+                                        node_id: active_node,
                                         address: registers::REG_VELOCITY_LIMIT,
                                         data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
                                     });
@@ -2211,7 +2214,7 @@ fn render_joint_builder_pane(
         state.homing_in_progress_joint = Some(idx);
         state.homing_status = "Starting auto-homing sequence...".to_string();
         worker.send(WorkerCommand::StartJointHoming {
-            node_id: 1,
+            node_id: active_node,
             joint_index: idx,
             motor_slots,
             gear_ratio,
@@ -2237,7 +2240,7 @@ fn render_joint_builder_pane(
         state.homing_in_progress_joint = None;
         state.homing_status = "Homing aborted by user".to_string();
         worker.send(WorkerCommand::AbortJointHoming {
-            node_id: 1,
+            node_id: active_node,
             joint_index: abort_j,
             motor_slots: abort_slots,
         });
@@ -2248,14 +2251,14 @@ fn render_joint_builder_pane(
             state.stop_inline_nudge(worker);
         }
         worker.send(WorkerCommand::SetTorqueEnable {
-            node_id: 1,
+            node_id: active_node,
             enable: !coast,
         });
     }
     if homing_write_req {
         let j = &state.joints[idx];
         worker.send(WorkerCommand::SetJointHoming {
-            node_id: 1,
+            node_id: active_node,
             motor_slot: j.motor_a,
             homing_offset_rad: j.homing_offset_rad,
             min_limit_rad: j.soft_limit_min_deg.to_radians(),
@@ -2270,13 +2273,13 @@ fn render_joint_builder_pane(
     }
     if go_home_req {
         state.manual_coast_active = false;
-        worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+        worker.send(WorkerCommand::SetTorqueEnable { node_id: active_node, enable: true });
         let j = &state.joints[idx];
         let targets = j.inverse_kinematics(0.0, 0.0);
         let motor_slots: Vec<usize> = targets.iter().map(|(s, _)| *s).collect();
         let targets_rad: Vec<f32> = targets.iter().map(|(_, v)| *v).collect();
         worker.send(WorkerCommand::DriveJointTarget {
-            node_id: 1,
+            node_id: active_node,
             joint_index: idx,
             motor_slots,
             targets_rad,
@@ -2318,6 +2321,7 @@ fn render_kinematics_and_nudge_pane(
     warning: egui::Color32,
 ) {
     let joint = state.active_joint().clone();
+    let active_node = state.active_node_id;
     let is_sensorless = JointSetupState::joint_is_sensorless(&joint, cal);
     let homing_here = state.homing_in_progress_joint == Some(state.selected_joint);
     let (out_a, out_b) = joint.forward_kinematics(motor_positions);
@@ -2473,7 +2477,7 @@ fn render_kinematics_and_nudge_pane(
             state.active_nudge_dir = dir;
             state.manual_coast_active = false;
             worker.send(WorkerCommand::DriveOpenLoop {
-                node_id: 1,
+                node_id: active_node,
                 motor_slot: slot,
                 voltage: cal.open_loop_voltage,
                 velocity_rad_s: cal.open_loop_speed * (dir as f32),

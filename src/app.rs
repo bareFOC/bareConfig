@@ -80,6 +80,7 @@ pub struct BareconfigApp {
     pub bus_probe_state: BusProbeState,
     pub connection_info: String,
     pub connected_nodes: Vec<DiscoveredNode>,
+    pub active_node_id: u8,
     pub styled: bool,
 }
 
@@ -172,12 +173,21 @@ impl Default for BareconfigApp {
             bus_probe_state: BusProbeState::Idle,
             connection_info: String::new(),
             connected_nodes: Vec::new(),
+            active_node_id: 1,
             styled: false,
         }
     }
 }
 
 impl BareconfigApp {
+    fn set_active_node(&mut self, node_id: u8) {
+        self.active_node_id = node_id;
+        self.studio.set_active_node(node_id);
+        if self.is_connected {
+            self.worker.send(WorkerCommand::ReadControlTable { node_id });
+        }
+    }
+
     fn sync_studio_from_active_cfg(&mut self) {
         if let Some(cfg) = self.setup.parsed_barefoc.clone() {
             self.studio.sync_from_board_config(&cfg, &self.worker);
@@ -800,6 +810,39 @@ impl BareconfigApp {
                 if Self::sidebar_nav_row(
                     ui,
                     &self.theme,
+                    "shield-check",
+                    "Board Health",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::BoardHealth,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::BoardHealth;
+                    if self.is_connected {
+                        self.worker.send(WorkerCommand::ReadControlTable {
+                            node_id: self.active_node_id,
+                        });
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "bolt",
+                    "FOC Vector Scope",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::VectorScope,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::VectorScope;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
                     "clipboard-list",
                     "Control Table",
                     None,
@@ -898,6 +941,7 @@ impl App for BareconfigApp {
                     self.studio.update_telemetry(&data);
                 }
                 UiEvent::NodeDiscovered(node) => {
+                    let was_empty = self.connected_nodes.is_empty();
                     if node.model_number != 0 {
                         self.barefoc_node_verified = true;
                         self.bus_probe_state = BusProbeState::BarefocReady;
@@ -913,6 +957,13 @@ impl App for BareconfigApp {
                         self.connected_nodes.push(node.clone());
                         self.connected_nodes.sort_by_key(|n| n.node_id);
                     }
+                    let has_active = self
+                        .connected_nodes
+                        .iter()
+                        .any(|n| n.node_id == self.active_node_id);
+                    if was_empty || !has_active {
+                        self.set_active_node(node.node_id);
+                    }
                     self.studio.update_node(&node);
                 }
                 UiEvent::BusScanComplete { found_count } => {
@@ -921,7 +972,7 @@ impl App for BareconfigApp {
                     }
                 }
                 UiEvent::ControlTableData { table, .. } => {
-                    self.studio.hex_inspector.table_bytes = table;
+                    self.studio.update_control_table(table);
                 }
                 UiEvent::AlignmentComplete {
                     success,
@@ -1104,6 +1155,42 @@ impl App for BareconfigApp {
                         );
                     }
 
+                    // Active Node Switcher (multi-node dropdown when >=2 nodes, compact readout when 1)
+                    if node_ready && viewport_w >= 740.0 {
+                        if self.connected_nodes.len() > 1 {
+                            let mut picked_node = self.active_node_id;
+                            egui::ComboBox::from_id_salt("topbar_active_node_selector")
+                                .width(92.0)
+                                .selected_text(
+                                    RichText::new(format!("Node #{}", self.active_node_id))
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for n in &self.connected_nodes {
+                                        let lbl = format!(
+                                            "Node #{} (0x{:04X})",
+                                            n.node_id, n.model_number
+                                        );
+                                        ui.selectable_value(&mut picked_node, n.node_id, lbl);
+                                    }
+                                });
+                            if picked_node != self.active_node_id {
+                                self.studio.stop_all_open_loop(&self.worker);
+                                self.set_active_node(picked_node);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(format!("· Node #{}", self.active_node_id))
+                                    .monospace()
+                                    .size(11.0)
+                                    .strong()
+                                    .color(self.theme.primary()),
+                            );
+                        }
+                    }
+
                     // Zone 2: Live Telemetry (progressive disclosure so right-side controls never clip)
                     if self.mode != AppMode::Connect && node_ready && viewport_w >= 1000.0 {
                         ui.separator();
@@ -1210,9 +1297,9 @@ impl App for BareconfigApp {
                             let lbl = if viewport_w < 780.0 {
                                 "Disconnect".to_string()
                             } else if self.connection_info.to_ascii_lowercase().contains("sim") {
-                                "Sim #1 · Disconnect".to_string()
+                                format!("Sim #{} · Disconnect", self.active_node_id)
                             } else {
-                                "Online · Disconnect".to_string()
+                                format!("Online #{} · Disconnect", self.active_node_id)
                             };
                             (
                                 lbl,

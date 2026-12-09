@@ -1,4 +1,4 @@
-//! 384-Byte / 512-Byte Control Table Hex Inspector with register decoding.
+//! 384-Byte / 512-Byte Control Table Hex Inspector with live register decoding & typed editing.
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use crate::engine::registers::{
@@ -8,10 +8,43 @@ use crate::engine::worker::{WorkerCommand, WorkerHandles};
 use crate::theme::ThemeMode;
 use crate::ui_kit;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegisterEditFormat {
+    #[default]
+    U8,
+    U16,
+    F32,
+    HexBytes,
+}
+
+impl RegisterEditFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::F32 => "f32",
+            Self::HexBytes => "Hex",
+        }
+    }
+
+    fn byte_len(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::F32 => 4,
+            Self::HexBytes => 4,
+        }
+    }
+}
+
 pub struct HexInspectorState {
     pub table_bytes: Vec<u8>,
     pub selected_address: Option<u16>,
     pub search_query: String,
+    pub edit_format: RegisterEditFormat,
+    pub edit_input: String,
+    pub edit_status: String,
+    pub edit_status_is_err: bool,
 }
 
 impl Default for HexInspectorState {
@@ -42,6 +75,116 @@ impl Default for HexInspectorState {
             table_bytes: table,
             selected_address: None,
             search_query: String::new(),
+            edit_format: RegisterEditFormat::U8,
+            edit_input: String::new(),
+            edit_status: String::new(),
+            edit_status_is_err: false,
+        }
+    }
+}
+
+/// Returns true for read-only silicon identity, telemetry, fault, and capability spans.
+pub fn is_readonly_address(addr: u16) -> bool {
+    matches!(
+        addr,
+        0x0000..=0x000A
+            | 0x0140..=0x016F
+            | 0x0180..=0x0197
+            | 0x019C..=0x01A7
+            | 0x01D0..=0x01D4
+            | 0x01D8..=0x01FB
+            | 0x0230..=0x023F
+            | 0x0250..=0x0263
+    )
+}
+
+fn infer_default_format(addr: u16) -> RegisterEditFormat {
+    let (_, desc) = describe_register(addr);
+    let lower = desc.to_ascii_lowercase();
+    if lower.starts_with("f32") {
+        RegisterEditFormat::F32
+    } else if lower.starts_with("u16") || lower.starts_with("i16") {
+        RegisterEditFormat::U16
+    } else if lower.starts_with("u32") {
+        RegisterEditFormat::HexBytes
+    } else {
+        RegisterEditFormat::U8
+    }
+}
+
+fn format_current_value(table: &[u8], addr: u16, fmt: RegisterEditFormat) -> String {
+    let idx = addr as usize;
+    match fmt {
+        RegisterEditFormat::U8 => format!("{}", table.get(idx).copied().unwrap_or(0)),
+        RegisterEditFormat::U16 => {
+            if idx + 2 <= table.len() {
+                let v = u16::from_le_bytes([table[idx], table[idx + 1]]);
+                format!("{v}")
+            } else {
+                "0".to_string()
+            }
+        }
+        RegisterEditFormat::F32 => {
+            if idx + 4 <= table.len() {
+                let v = f32::from_le_bytes([table[idx], table[idx + 1], table[idx + 2], table[idx + 3]]);
+                format!("{v:.4}")
+            } else {
+                "0.0".to_string()
+            }
+        }
+        RegisterEditFormat::HexBytes => {
+            let end = (idx + 4).min(table.len());
+            table[idx..end]
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+}
+
+fn parse_register_edit(input: &str, fmt: RegisterEditFormat) -> Result<Vec<u8>, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("Enter a value before writing.".to_string());
+    }
+    match fmt {
+        RegisterEditFormat::U8 => {
+            let val = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u8::from_str_radix(hex, 16).map_err(|_| format!("Invalid hex u8 '{s}'"))?
+            } else {
+                s.parse::<u8>().map_err(|_| format!("Invalid u8 '{s}' (0..=255)"))?
+            };
+            Ok(vec![val])
+        }
+        RegisterEditFormat::U16 => {
+            let val = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u16::from_str_radix(hex, 16).map_err(|_| format!("Invalid hex u16 '{s}'"))?
+            } else {
+                s.parse::<u16>().map_err(|_| format!("Invalid u16 '{s}' (0..=65535)"))?
+            };
+            Ok(val.to_le_bytes().to_vec())
+        }
+        RegisterEditFormat::F32 => {
+            let val = s.parse::<f32>().map_err(|_| format!("Invalid f32 '{s}'"))?;
+            if !val.is_finite() {
+                return Err("Float value must be finite.".to_string());
+            }
+            Ok(val.to_le_bytes().to_vec())
+        }
+        RegisterEditFormat::HexBytes => {
+            let cleaned = s.replace(',', " ").replace("0x", " ").replace("0X", " ");
+            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+            if tokens.is_empty() {
+                return Err("Enter hex bytes (e.g. 01 00).".to_string());
+            }
+            let mut bytes = Vec::with_capacity(tokens.len());
+            for tok in tokens {
+                let b = u8::from_str_radix(tok, 16)
+                    .map_err(|_| format!("Invalid hex byte '{tok}'"))?;
+                bytes.push(b);
+            }
+            Ok(bytes)
         }
     }
 }
@@ -51,28 +194,55 @@ pub fn render_hex_inspector(
     ui: &mut Ui,
     worker: &WorkerHandles,
     theme: &ThemeMode,
+    node_id: u8,
 ) {
     let content_w = ui.available_width().max(320.0);
+    let status_text = state.edit_status.clone();
+    let status_banner = if status_text.is_empty() {
+        None
+    } else {
+        Some((
+            status_text.as_str(),
+            if state.edit_status_is_err {
+                theme.error()
+            } else {
+                theme.success()
+            },
+        ))
+    };
+
+    let mut do_read_table = false;
+    let mut do_clear_sel = false;
 
     ui_kit::workspace_header(
         ui,
         theme,
         content_w,
         "clipboard-list",
-        "Control Table",
-        "Inspect the 512-byte Dynamixel/BareFOC register map with live value decoding.",
-        None,
+        &format!("Control Table · Node #{node_id}"),
+        "Inspect and write the 512-byte Dynamixel/BareFOC register map with live typed decoding.",
+        status_banner,
         |ui| {
             if ui_kit::primary_button(ui, theme, "Read 512B Table", true).clicked() {
-                worker.send(WorkerCommand::ReadControlTable { node_id: 1 });
+                do_read_table = true;
             }
             if state.selected_address.is_some()
                 && ui_kit::secondary_button(ui, theme, "Clear Selection", true).clicked()
             {
-                state.selected_address = None;
+                do_clear_sel = true;
             }
         },
     );
+
+    if do_read_table {
+        worker.send(WorkerCommand::ReadControlTable { node_id });
+        state.edit_status = format!("Requested 512B control table from Node #{node_id}");
+        state.edit_status_is_err = false;
+    }
+    if do_clear_sel {
+        state.selected_address = None;
+        state.edit_status.clear();
+    }
 
     ui.add_space(ui_kit::COL_GAP);
 
@@ -112,24 +282,31 @@ pub fn render_hex_inspector(
             });
         });
 
-        // Selected register details banner
+        // Selected register details + inline typed editor banner
         if let Some(addr) = state.selected_address {
             let (reg_name, reg_desc) = describe_register(addr);
-            let val_u8 = state.table_bytes.get(addr as usize).copied().unwrap_or(0);
-            let val_f32 = if (addr as usize) + 4 <= state.table_bytes.len() {
+            let idx = addr as usize;
+            let val_u8 = state.table_bytes.get(idx).copied().unwrap_or(0);
+            let val_u16 = if idx + 2 <= state.table_bytes.len() {
+                u16::from_le_bytes([state.table_bytes[idx], state.table_bytes[idx + 1]])
+            } else {
+                0
+            };
+            let val_f32 = if idx + 4 <= state.table_bytes.len() {
                 let mut buf = [0u8; 4];
-                buf.copy_from_slice(&state.table_bytes[addr as usize..addr as usize + 4]);
+                buf.copy_from_slice(&state.table_bytes[idx..idx + 4]);
                 f32::from_le_bytes(buf)
             } else {
                 0.0
             };
+            let readonly = is_readonly_address(addr);
 
             ui.add_space(8.0);
             Frame::new()
                 .fill(theme.base_100())
                 .stroke(Stroke::new(1.0, theme.base_300()))
                 .corner_radius(CornerRadius::same(ui_kit::BTN_RADIUS))
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -144,14 +321,98 @@ pub fn render_hex_inspector(
                                 .strong()
                                 .color(theme.base_content()),
                         );
+                        if readonly {
+                            ui.label(
+                                RichText::new("READ-ONLY")
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme.warning()),
+                            );
+                        }
                         ui.label(
                             RichText::new(format!(
-                                "Hex: 0x{val_u8:02X} · Dec: {val_u8} · f32: {val_f32:.4}"
+                                "u8: {val_u8} (0x{val_u8:02X}) · u16: {val_u16} · f32: {val_f32:.4}"
                             ))
                             .monospace()
                             .size(11.5)
                             .color(theme.text_muted()),
                         );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Type:")
+                                .size(11.5)
+                                .color(theme.text_muted()),
+                        );
+                        for fmt in [
+                            RegisterEditFormat::U8,
+                            RegisterEditFormat::U16,
+                            RegisterEditFormat::F32,
+                            RegisterEditFormat::HexBytes,
+                        ] {
+                            let active = state.edit_format == fmt;
+                            if ui_kit::compact_button(ui, theme, fmt.label(), active).clicked() {
+                                state.edit_format = fmt;
+                                state.edit_input = format_current_value(&state.table_bytes, addr, fmt);
+                            }
+                        }
+
+                        ui.add_enabled(
+                            !readonly,
+                            egui::TextEdit::singleline(&mut state.edit_input)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(match state.edit_format {
+                                    RegisterEditFormat::U8 => "e.g. 7 or 0x07",
+                                    RegisterEditFormat::U16 => "e.g. 500",
+                                    RegisterEditFormat::F32 => "e.g. 12.5",
+                                    RegisterEditFormat::HexBytes => "e.g. 00 00 48 41",
+                                })
+                                .desired_width(150.0),
+                        );
+
+                        if ui_kit::primary_button(ui, theme, "Write", !readonly).clicked() {
+                            match parse_register_edit(&state.edit_input, state.edit_format) {
+                                Ok(bytes) => {
+                                    let end = idx + bytes.len();
+                                    if end > state.table_bytes.len() {
+                                        state.edit_status =
+                                            "Write exceeds 512-byte control table boundary.".to_string();
+                                        state.edit_status_is_err = true;
+                                    } else {
+                                        state.table_bytes[idx..end].copy_from_slice(&bytes);
+                                        worker.send(WorkerCommand::WriteRegister {
+                                            node_id,
+                                            address: addr,
+                                            data: bytes.clone(),
+                                        });
+                                        state.edit_status = format!(
+                                            "Wrote {} byte(s) to 0x{addr:04X} ({reg_name}) on Node #{node_id}",
+                                            bytes.len()
+                                        );
+                                        state.edit_status_is_err = false;
+                                    }
+                                }
+                                Err(err) => {
+                                    state.edit_status = err;
+                                    state.edit_status_is_err = true;
+                                }
+                            }
+                        }
+
+                        if ui_kit::secondary_button(ui, theme, "Read", true).clicked() {
+                            let len = state.edit_format.byte_len().min(state.table_bytes.len().saturating_sub(idx)).max(1);
+                            worker.send(WorkerCommand::ReadRegister {
+                                node_id,
+                                address: addr,
+                                len,
+                            });
+                            state.edit_status =
+                                format!("Requested {len}-byte read at 0x{addr:04X} on Node #{node_id}");
+                            state.edit_status_is_err = false;
+                        }
                     });
                 });
         }
@@ -206,6 +467,11 @@ pub fn render_hex_inspector(
                                     .clicked()
                                 {
                                     state.selected_address = Some(addr);
+                                    let fmt = infer_default_format(addr);
+                                    state.edit_format = fmt;
+                                    state.edit_input =
+                                        format_current_value(&state.table_bytes, addr, fmt);
+                                    state.edit_status.clear();
                                 }
                             }
                         }

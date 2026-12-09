@@ -5,6 +5,7 @@
 //! - Global Left Sidebar owns navigation across Board Setup, Joints & Drive, and Board Tools.
 //! - 100% dynamic across 1..N motors, 1..M sensors, and 1..K joints hydrated from any `.cfg`.
 
+pub mod board_health;
 pub mod calibration;
 pub mod col1_diagram;
 pub mod col2_oscilloscope;
@@ -23,6 +24,7 @@ use crate::engine::worker::{DiscoveredNode, SnifferPacket, TelemetryData, Worker
 use crate::theme::ThemeMode;
 use crate::ui_kit;
 
+pub use board_health::BoardHealthState;
 pub use calibration::{CalibrationAction, CalibrationState};
 pub use col1_diagram::CascadedDiagramState;
 pub use col2_oscilloscope::OscilloscopeState;
@@ -40,6 +42,7 @@ pub enum MotorWorkspace {
     Oscilloscope,
     VectorScope,
     ControlTable,
+    BoardHealth,
     BusSniffer,
 }
 
@@ -47,6 +50,8 @@ pub enum MotorWorkspace {
 pub enum DriveMode {
     Velocity,
     Position,
+    Torque,
+    Voltage,
     OpenLoop,
 }
 
@@ -57,11 +62,13 @@ pub enum TwoDofDriveTab {
 }
 
 pub struct StudioState {
+    pub active_node_id: u8,
     pub active_workspace: MotorWorkspace,
     pub diagram: CascadedDiagramState,
     pub oscilloscope: OscilloscopeState,
     pub vector_scope: VectorScopeState,
     pub hex_inspector: HexInspectorState,
+    pub board_health: BoardHealthState,
     pub calibration: CalibrationState,
     pub joints: JointSetupState,
     pub sniffer: SnifferState,
@@ -82,6 +89,16 @@ pub struct StudioState {
     pub max_voltage_v: f32,
     pub max_current_a: f32,
     pub max_velocity_rad_s: f32,
+    pub temp_limit_mosfet_c: f32,
+    pub temp_limit_mcu_c: f32,
+    pub temp_limit_motor_c: f32,
+    pub min_bus_voltage_v: f32,
+    pub max_bus_voltage_v: f32,
+    pub brake_chopper_duty_pct: u8,
+    pub watchdog_timeout_ms: u16,
+    pub profile_velocity_rad_s: f32,
+    pub in_position_band_rad: f32,
+    pub position_deadband_rad: f32,
     pub tuning_save_status: String,
 
     // Drive & Live Scope state
@@ -90,6 +107,9 @@ pub struct StudioState {
     pub two_dof_tab: TwoDofDriveTab,
     pub drive_target_vel: f32,
     pub drive_target_pos: f32,
+    pub drive_target_current: f32,
+    pub drive_torque_ff: f32,
+    pub drive_target_voltage: f32,
     pub drive_pitch_deg: f32,
     pub drive_roll_deg: f32,
     pub drive_open_loop_v: f32,
@@ -101,11 +121,13 @@ pub struct StudioState {
 impl Default for StudioState {
     fn default() -> Self {
         Self {
+            active_node_id: 1,
             active_workspace: MotorWorkspace::JointSetup,
             diagram: CascadedDiagramState::default(),
             oscilloscope: OscilloscopeState::default(),
             vector_scope: VectorScopeState::default(),
             hex_inspector: HexInspectorState::default(),
+            board_health: BoardHealthState::default(),
             calibration: CalibrationState::default(),
             joints: JointSetupState::default(),
             sniffer: SnifferState::default(),
@@ -122,12 +144,25 @@ impl Default for StudioState {
             max_voltage_v: 24.0,
             max_current_a: 5.0,
             max_velocity_rad_s: 200.0,
+            temp_limit_mosfet_c: 85.0,
+            temp_limit_mcu_c: 85.0,
+            temp_limit_motor_c: 100.0,
+            min_bus_voltage_v: 8.0,
+            max_bus_voltage_v: 28.0,
+            brake_chopper_duty_pct: 0,
+            watchdog_timeout_ms: 500,
+            profile_velocity_rad_s: 80.0,
+            in_position_band_rad: 0.02,
+            position_deadband_rad: 0.005,
             tuning_save_status: String::new(),
             show_docked_scope: true,
             drive_mode: DriveMode::Velocity,
             two_dof_tab: TwoDofDriveTab::CoupledPose,
             drive_target_vel: 0.0,
             drive_target_pos: 0.0,
+            drive_target_current: 0.0,
+            drive_torque_ff: 0.0,
+            drive_target_voltage: 0.0,
             drive_pitch_deg: 0.0,
             drive_roll_deg: 0.0,
             drive_open_loop_v: 2.0,
@@ -166,12 +201,25 @@ impl StudioState {
         self.max_voltage_v = cfg.safety.max_voltage_v.max(6.0);
         self.max_current_a = cfg.safety.max_current_a.max(0.5);
         self.max_velocity_rad_s = cfg.safety.max_velocity_rad_s.max(10.0);
+        self.max_bus_voltage_v = (cfg.safety.max_voltage_v + 4.0).max(16.0);
+        self.profile_velocity_rad_s = cfg.defaults.velocity_limit.clamp(5.0, self.max_velocity_rad_s);
 
         // Resize simulator / worker channel geometry to match the loaded board
         worker.send(WorkerCommand::ConfigureSimBoard {
             motor_count,
             sensor_count,
         });
+    }
+
+    pub fn set_active_node(&mut self, node_id: u8) {
+        self.active_node_id = node_id;
+        self.calibration.active_node_id = node_id;
+        self.joints.active_node_id = node_id;
+    }
+
+    pub fn update_control_table(&mut self, table: Vec<u8>) {
+        self.board_health.sync_from_control_table(&table);
+        self.hex_inspector.table_bytes = table;
     }
 
     pub fn motor_pos(&self, slot: usize) -> f32 {
@@ -227,6 +275,7 @@ impl StudioState {
         self.oscilloscope.push_sample(data);
         self.vector_scope.update_from_telemetry(data);
         self.calibration.update_from_telemetry(data);
+        self.board_health.update_from_telemetry(data);
     }
 
     pub fn update_node(&mut self, _node: &DiscoveredNode) {}
@@ -242,20 +291,26 @@ impl StudioState {
     }
 
     pub fn toggle_armed(&mut self, worker: &WorkerHandles) {
+        let node_id = self.active_node_id;
         self.is_armed = !self.is_armed;
         if !self.is_armed {
             self.drive_target_vel = 0.0;
+            self.drive_target_current = 0.0;
+            self.drive_target_voltage = 0.0;
             self.stop_all_open_loop(worker);
         }
         worker.send(WorkerCommand::SetTorqueEnable {
-            node_id: 1,
+            node_id,
             enable: self.is_armed,
         });
     }
 
     pub fn trigger_emergency_stop(&mut self, worker: &WorkerHandles) {
+        let node_id = self.active_node_id;
         self.is_armed = false;
         self.drive_target_vel = 0.0;
+        self.drive_target_current = 0.0;
+        self.drive_target_voltage = 0.0;
         self.stop_all_open_loop(worker);
         if let Some(h_idx) = self.joints.homing_in_progress_joint.take() {
             self.joints.homing_status = "Homing aborted by E-STOP".to_string();
@@ -272,26 +327,35 @@ impl StudioState {
                 })
                 .unwrap_or_else(|| vec![0]);
             worker.send(WorkerCommand::AbortJointHoming {
-                node_id: 1,
+                node_id,
                 joint_index: h_idx,
                 motor_slots: slots,
             });
         }
         self.joints.manual_coast_active = false;
         worker.send(WorkerCommand::SetGoalVelocity {
-            node_id: 1,
+            node_id,
             velocity: 0.0,
         });
+        worker.send(WorkerCommand::SetGoalCurrent {
+            node_id,
+            current: 0.0,
+        });
+        worker.send(WorkerCommand::SetGoalVoltage {
+            node_id,
+            voltage: 0.0,
+        });
         worker.send(WorkerCommand::SetTorqueEnable {
-            node_id: 1,
+            node_id,
             enable: false,
         });
     }
 
     fn stop_drive_open_loop(&mut self, worker: &WorkerHandles) {
+        let node_id = self.active_node_id;
         if let Some(slot) = self.drive_2dof_nudge_motor.take() {
             worker.send(WorkerCommand::DriveOpenLoop {
-                node_id: 1,
+                node_id,
                 motor_slot: slot,
                 voltage: 0.0,
                 velocity_rad_s: 0.0,
@@ -302,7 +366,7 @@ impl StudioState {
             let max_slot = self.calibration.motors.len().saturating_sub(1);
             let slot = self.joints.active_joint().motor_a.min(max_slot);
             worker.send(WorkerCommand::DriveOpenLoop {
-                node_id: 1,
+                node_id,
                 motor_slot: slot,
                 voltage: 0.0,
                 velocity_rad_s: 0.0,
@@ -340,6 +404,7 @@ impl StudioState {
     }
 
     fn render_active_workspace(&mut self, ui: &mut Ui, worker: &WorkerHandles, theme: &ThemeMode) {
+        let node_id = self.active_node_id;
         match self.active_workspace {
             MotorWorkspace::JointSetup => {
                 let action = joints::render_joint_setup(
@@ -361,13 +426,16 @@ impl StudioState {
                 self.render_drive_and_scope(ui, worker, theme);
             }
             MotorWorkspace::Oscilloscope => {
-                col2_oscilloscope::render_oscilloscope(&mut self.oscilloscope, ui, worker, theme);
+                col2_oscilloscope::render_oscilloscope(&mut self.oscilloscope, ui, worker, theme, node_id);
             }
             MotorWorkspace::VectorScope => {
                 col3_vector_scope::render_vector_scopes(&mut self.vector_scope, ui, theme);
             }
             MotorWorkspace::ControlTable => {
-                col3_hex_inspector::render_hex_inspector(&mut self.hex_inspector, ui, worker, theme);
+                col3_hex_inspector::render_hex_inspector(&mut self.hex_inspector, ui, worker, theme, node_id);
+            }
+            MotorWorkspace::BoardHealth => {
+                board_health::render_board_health(&mut self.board_health, ui, worker, theme, node_id);
             }
             MotorWorkspace::BusSniffer => {
                 traffic_sniffer::render_traffic_sniffer(&mut self.sniffer, ui, theme);
@@ -415,25 +483,33 @@ impl StudioState {
             },
         );
         if do_save {
-            worker.send(WorkerCommand::WriteRegister {
-                node_id: 1,
-                address: registers::REG_VOLTAGE_LIMIT,
-                data: self.voltage_limit_v.to_le_bytes().to_vec(),
-            });
-            worker.send(WorkerCommand::WriteRegister {
-                node_id: 1,
-                address: registers::REG_CURRENT_LIMIT,
-                data: self.diagram.current_limit.to_le_bytes().to_vec(),
-            });
-            worker.send(WorkerCommand::WriteRegister {
-                node_id: 1,
-                address: registers::REG_VELOCITY_LIMIT,
-                data: self.diagram.vel_limit.to_le_bytes().to_vec(),
-            });
-            worker.send(WorkerCommand::CommitSector15Nvm { node_id: 1 });
+            let node_id = self.active_node_id;
+            for (address, data) in [
+                (registers::REG_VOLTAGE_LIMIT, self.voltage_limit_v.to_le_bytes().to_vec()),
+                (registers::REG_CURRENT_LIMIT, self.diagram.current_limit.to_le_bytes().to_vec()),
+                (registers::REG_VELOCITY_LIMIT, self.diagram.vel_limit.to_le_bytes().to_vec()),
+                (registers::REG_PROFILE_VELOCITY, self.profile_velocity_rad_s.to_le_bytes().to_vec()),
+                (registers::REG_PROFILE_ACCELERATION, self.diagram.vel_ramp.to_le_bytes().to_vec()),
+                (registers::REG_TEMPERATURE_LIMIT, self.temp_limit_mosfet_c.to_le_bytes().to_vec()),
+                (registers::REG_TEMP_LIMIT_MCU, self.temp_limit_mcu_c.to_le_bytes().to_vec()),
+                (registers::REG_TEMP_LIMIT_MOTOR, self.temp_limit_motor_c.to_le_bytes().to_vec()),
+                (registers::REG_MIN_BUS_VOLTAGE, self.min_bus_voltage_v.to_le_bytes().to_vec()),
+                (registers::REG_MAX_BUS_VOLTAGE, self.max_bus_voltage_v.to_le_bytes().to_vec()),
+                (registers::REG_BRAKE_CHOPPER_DUTY, vec![self.brake_chopper_duty_pct]),
+                (registers::REG_WATCHDOG_TIMEOUT_MS, self.watchdog_timeout_ms.to_le_bytes().to_vec()),
+                (registers::REG_IN_POSITION_BAND, self.in_position_band_rad.to_le_bytes().to_vec()),
+                (registers::REG_POSITION_DEADBAND, self.position_deadband_rad.to_le_bytes().to_vec()),
+            ] {
+                worker.send(WorkerCommand::WriteRegister {
+                    node_id,
+                    address,
+                    data,
+                });
+            }
+            worker.send(WorkerCommand::CommitSector15Nvm { node_id });
             let ini_path = bare_bsp::runtime_profile_filename(&board_name, "default");
             worker.send(WorkerCommand::BackupRuntimeProfileIni {
-                node_id: 1,
+                node_id,
                 board_name: board_name.clone(),
                 profile_name: "default".to_string(),
                 ini_path: Some(ini_path),
@@ -473,6 +549,7 @@ impl StudioState {
                 ui.set_max_width(content_w);
 
                 let selected_joint_idx = self.joints.selected_joint;
+                let node_id = self.active_node_id;
                 ui_kit::two_column_split_with(
                     ui,
                     content_w,
@@ -486,6 +563,7 @@ impl StudioState {
                                 worker,
                                 theme,
                                 selected_joint_idx,
+                                node_id,
                             );
                         });
                     },
@@ -504,75 +582,239 @@ impl StudioState {
         outer_w: f32,
     ) {
         let text_muted = theme.text_muted();
+        let text_main = theme.base_content();
+        let node_id = self.active_node_id;
 
         ui_kit::section_card_titled(
             ui,
             theme,
             outer_w,
             "Actuator Limits & Protection",
-            "Runtime ceilings clamped inside the board's [safety] envelope.",
+            "Runtime electrical, thermal, bus voltage, watchdog, and motion ceilings.",
             |_| {},
             |ui, inner_w| {
-                ui.spacing_mut().slider_width = (inner_w - 96.0).clamp(96.0, 220.0);
+                ui.spacing_mut().slider_width = (inner_w - 110.0).clamp(88.0, 210.0);
 
                 let v_max = self.max_voltage_v.max(6.0);
                 let i_max = self.max_current_a.max(0.5);
                 let vel_max = self.max_velocity_rad_s.max(20.0);
 
-                ui.label(RichText::new("Phase Voltage Limit (V)").size(12.5).color(text_muted));
+                ui.label(RichText::new("Electrical & Motion Ceilings").size(12.5).strong().color(text_main));
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("Phase Voltage Limit (V)").size(12.0).color(text_muted));
                 if ui
                     .add(egui::Slider::new(&mut self.voltage_limit_v, 1.0..=v_max).suffix(" V"))
                     .changed()
                 {
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: registers::REG_VOLTAGE_LIMIT,
                         data: self.voltage_limit_v.to_le_bytes().to_vec(),
                     });
                 }
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Phase Current Limit (A)").size(12.5).color(text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Phase Current Limit (A)").size(12.0).color(text_muted));
                 if ui
                     .add(egui::Slider::new(&mut self.diagram.current_limit, 0.2..=i_max).suffix(" A"))
                     .changed()
                 {
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: registers::REG_CURRENT_LIMIT,
                         data: self.diagram.current_limit.to_le_bytes().to_vec(),
                     });
                 }
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Velocity Ceiling (rad/s)").size(12.5).color(text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Velocity Ceiling (rad/s)").size(12.0).color(text_muted));
                 if ui
                     .add(egui::Slider::new(&mut self.diagram.vel_limit, 5.0..=vel_max).suffix(" rad/s"))
                     .changed()
                 {
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: registers::REG_VELOCITY_LIMIT,
                         data: self.diagram.vel_limit.to_le_bytes().to_vec(),
                     });
                 }
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Profile Acceleration Ramp (rad/s²)").size(12.5).color(text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Profile Velocity (rad/s)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.profile_velocity_rad_s, 2.0..=vel_max).suffix(" rad/s"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_PROFILE_VELOCITY,
+                        data: self.profile_velocity_rad_s.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Profile Acceleration Ramp (rad/s²)").size(12.0).color(text_muted));
                 if ui
                     .add(egui::Slider::new(&mut self.diagram.vel_ramp, 10.0..=1000.0).suffix(" rad/s²"))
                     .changed()
                 {
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: registers::REG_PROFILE_ACCELERATION,
                         data: self.diagram.vel_ramp.to_le_bytes().to_vec(),
                     });
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Thermal Protection").size(12.5).strong().color(text_main));
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("MOSFET Thermal Limit (°C)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.temp_limit_mosfet_c, 45.0..=125.0).suffix(" °C"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_TEMPERATURE_LIMIT,
+                        data: self.temp_limit_mosfet_c.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("MCU Silicon Thermal Limit (°C)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.temp_limit_mcu_c, 50.0..=115.0).suffix(" °C"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_TEMP_LIMIT_MCU,
+                        data: self.temp_limit_mcu_c.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Motor Stator Thermal Limit (°C)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.temp_limit_motor_c, 50.0..=140.0).suffix(" °C"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_TEMP_LIMIT_MOTOR,
+                        data: self.temp_limit_motor_c.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Bus Voltage, Brake & Watchdog").size(12.5).strong().color(text_main));
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("Min Bus Voltage UVLO (V)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.min_bus_voltage_v, 4.0..=24.0).suffix(" V"))
+                    .changed()
+                {
+                    if self.min_bus_voltage_v > self.max_bus_voltage_v - 1.0 {
+                        self.max_bus_voltage_v = self.min_bus_voltage_v + 1.0;
+                    }
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_MIN_BUS_VOLTAGE,
+                        data: self.min_bus_voltage_v.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Max Bus Voltage OVLO (V)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.max_bus_voltage_v, 10.0..=60.0).suffix(" V"))
+                    .changed()
+                {
+                    if self.max_bus_voltage_v < self.min_bus_voltage_v + 1.0 {
+                        self.min_bus_voltage_v = (self.max_bus_voltage_v - 1.0).max(4.0);
+                    }
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_MAX_BUS_VOLTAGE,
+                        data: self.max_bus_voltage_v.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Brake Chopper Duty (%)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.brake_chopper_duty_pct, 0..=100).suffix(" %"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_BRAKE_CHOPPER_DUTY,
+                        data: vec![self.brake_chopper_duty_pct],
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Host Watchdog Timeout (ms, 0 = Off)").size(12.0).color(text_muted));
+                if ui
+                    .add(egui::Slider::new(&mut self.watchdog_timeout_ms, 0..=5000).suffix(" ms"))
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_WATCHDOG_TIMEOUT_MS,
+                        data: self.watchdog_timeout_ms.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Precision & Deadband").size(12.5).strong().color(text_main));
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("In-Position Tolerance Band (rad)").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.in_position_band_rad, 0.001..=0.5)
+                            .fixed_decimals(3)
+                            .suffix(" rad"),
+                    )
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_IN_POSITION_BAND,
+                        data: self.in_position_band_rad.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Position Deadband (rad)").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.position_deadband_rad, 0.0..=0.1)
+                            .fixed_decimals(4)
+                            .suffix(" rad"),
+                    )
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_POSITION_DEADBAND,
+                        data: self.position_deadband_rad.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
                         "Board [safety] hard ceiling: {:.1} V  ·  {:.1} A  ·  {:.0} rad/s",
@@ -856,6 +1098,7 @@ impl StudioState {
 
         // Docked Live Oscilloscope & Step Benchmark Drawer
         if let Some(s_rect) = scope_rect {
+            let node_id = self.active_node_id;
             ui.scope_builder(UiBuilder::new().max_rect(s_rect), |ui| {
                 Frame::new()
                     .fill(surface)
@@ -866,7 +1109,14 @@ impl StudioState {
                         let inner_w = (s_rect.width() - 26.0).max(200.0);
                         ui.set_min_size(Vec2::new(inner_w, (s_rect.height() - 18.0).max(120.0)));
                         ui.set_max_width(inner_w);
-                        if col2_oscilloscope::render_oscilloscope_ex(&mut self.oscilloscope, ui, worker, theme, true) {
+                        if col2_oscilloscope::render_oscilloscope_ex(
+                            &mut self.oscilloscope,
+                            ui,
+                            worker,
+                            theme,
+                            true,
+                            node_id,
+                        ) {
                             self.active_workspace = MotorWorkspace::Oscilloscope;
                         }
                     });
@@ -1148,6 +1398,7 @@ impl StudioState {
         text_muted: egui::Color32,
         accent: egui::Color32,
     ) {
+        let node_id = self.active_node_id;
         let max_slot = self.calibration.motors.len().saturating_sub(1);
         let motor_slot = joint.motor_a.min(max_slot);
         let is_sensorless = JointSetupState::joint_is_sensorless(joint, &self.calibration);
@@ -1160,18 +1411,20 @@ impl StudioState {
         }
 
         let sp = ui.spacing().item_spacing.x;
-        let mode_w = ((pane_w - sp * 2.0 - 2.0) / 3.0).floor().clamp(72.0, 165.0);
-        ui.horizontal(|ui| {
-            let vel_label = if is_sensorless { "Sensorless Vel" } else { "Velocity" };
+        let mode_w = ((pane_w - sp * 4.0 - 2.0) / 5.0).floor().clamp(64.0, 128.0);
+        ui.horizontal_wrapped(|ui| {
+            let vel_label = if is_sensorless { "Sens. Vel" } else { "Velocity" };
             for (mode, label, allowed) in [
                 (DriveMode::Velocity, vel_label, true),
                 (DriveMode::Position, "Position", !is_sensorless),
+                (DriveMode::Torque, "Torque (Iq)", true),
+                (DriveMode::Voltage, "Voltage (Vq)", true),
                 (DriveMode::OpenLoop, "Open-Loop", true),
             ] {
                 let active = self.drive_mode == mode;
                 let btn = egui::Button::new(
                     RichText::new(label)
-                        .size(12.5)
+                        .size(12.0)
                         .strong()
                         .color(if active {
                             theme.primary_content()
@@ -1231,10 +1484,10 @@ impl StudioState {
                 {
                     if !self.is_armed && self.drive_target_vel.abs() > 0.01 {
                         self.is_armed = true;
-                        worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+                        worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
                     }
                     worker.send(WorkerCommand::DriveJointTarget {
-                        node_id: 1,
+                        node_id,
                         joint_index: self.joints.selected_joint,
                         motor_slots: vec![motor_slot],
                         targets_rad: vec![self.drive_target_vel * ratio],
@@ -1266,10 +1519,10 @@ impl StudioState {
                             self.drive_target_vel = vel;
                             if !is_stop && !self.is_armed {
                                 self.is_armed = true;
-                                worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+                                worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
                             }
                             worker.send(WorkerCommand::DriveJointTarget {
-                                node_id: 1,
+                                node_id,
                                 joint_index: self.joints.selected_joint,
                                 motor_slots: vec![motor_slot],
                                 targets_rad: vec![vel * ratio],
@@ -1291,11 +1544,11 @@ impl StudioState {
                 {
                     if !self.is_armed {
                         self.is_armed = true;
-                        worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+                        worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
                     }
                     let targets = joint.inverse_kinematics(self.drive_target_pos, 0.0);
                     worker.send(WorkerCommand::DriveJointTarget {
-                        node_id: 1,
+                        node_id,
                         joint_index: self.joints.selected_joint,
                         motor_slots: vec![motor_slot],
                         targets_rad: vec![targets[0].1],
@@ -1324,11 +1577,11 @@ impl StudioState {
                             };
                             if !self.is_armed {
                                 self.is_armed = true;
-                                worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+                                worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
                             }
                             let targets = joint.inverse_kinematics(self.drive_target_pos, 0.0);
                             worker.send(WorkerCommand::DriveJointTarget {
-                                node_id: 1,
+                                node_id,
                                 joint_index: self.joints.selected_joint,
                                 motor_slots: vec![motor_slot],
                                 targets_rad: vec![targets[0].1],
@@ -1346,6 +1599,173 @@ impl StudioState {
                         "Goal {:+.1}°  ·  Tracking Error {:+.2}°",
                         self.drive_target_pos.to_degrees(),
                         err.to_degrees()
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(text_muted),
+                );
+            }
+            DriveMode::Torque => {
+                let i_lim = self.diagram.current_limit.min(self.max_current_a).max(0.5);
+                ui.label(RichText::new("Target Q-Axis Current (Torque Mode)").size(13.5).strong().color(text_main));
+                ui.label(
+                    RichText::new("Commands closed-loop Iq directly (REG_GOAL_CURRENT) with optional torque feedforward.")
+                        .size(11.5)
+                        .color(text_muted),
+                );
+                ui.add_space(8.0);
+                ui.spacing_mut().slider_width = (pane_w - 110.0).clamp(100.0, 360.0);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.drive_target_current, -i_lim..=i_lim)
+                            .fixed_decimals(2)
+                            .suffix(" A"),
+                    )
+                    .changed()
+                {
+                    if !self.is_armed && self.drive_target_current.abs() > 0.01 {
+                        self.is_armed = true;
+                        worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
+                    }
+                    worker.send(WorkerCommand::SetGoalCurrent {
+                        node_id,
+                        current: self.drive_target_current,
+                    });
+                }
+
+                ui.add_space(10.0);
+                let btn_w = ((pane_w - sp * 4.0 - 2.0) / 5.0).floor().max(44.0);
+                let p_hi = (i_lim * 0.5).min(2.0);
+                let p_lo = (i_lim * 0.2).min(0.5);
+                ui.horizontal(|ui| {
+                    for (label, cur) in [
+                        (format!("-{p_hi:.1}A"), -p_hi),
+                        (format!("-{p_lo:.1}A"), -p_lo),
+                        ("0 A".to_string(), 0.0f32),
+                        (format!("+{p_lo:.1}A"), p_lo),
+                        (format!("+{p_hi:.1}A"), p_hi),
+                    ] {
+                        let is_zero = cur == 0.0;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(if is_zero { theme.error_content() } else { text_main }),
+                        )
+                        .fill(if is_zero { theme.error() } else { theme.base_100() })
+                        .stroke(Stroke::new(1.0, if is_zero { theme.error() } else { border }))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([btn_w, 34.0], btn).clicked() {
+                            self.drive_target_current = cur;
+                            if !is_zero && !self.is_armed {
+                                self.is_armed = true;
+                                worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
+                            }
+                            worker.send(WorkerCommand::SetGoalCurrent {
+                                node_id,
+                                current: cur,
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.label(RichText::new("Torque Feedforward (REG_GOAL_TORQUE_FF)").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.drive_torque_ff, -2.0..=2.0)
+                            .fixed_decimals(2)
+                            .suffix(" Nm"),
+                    )
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::REG_GOAL_TORQUE_FF,
+                        data: self.drive_torque_ff.to_le_bytes().to_vec(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Measured Iq {:+.2} A  ·  Id {:+.2} A  ·  Limit ±{:.1} A",
+                        self.hero_iq, self.hero_id, i_lim
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(text_muted),
+                );
+            }
+            DriveMode::Voltage => {
+                let v_lim = self.voltage_limit_v.min(self.max_voltage_v).max(1.0);
+                ui.label(RichText::new("Direct Phase Voltage Vq (Voltage Mode)").size(13.5).strong().color(text_main));
+                ui.label(
+                    RichText::new("Bypasses the current controller and applies Vq directly (REG_GOAL_VOLTAGE). Ideal for shuntless boards.")
+                        .size(11.5)
+                        .color(text_muted),
+                );
+                ui.add_space(8.0);
+                ui.spacing_mut().slider_width = (pane_w - 110.0).clamp(100.0, 360.0);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.drive_target_voltage, -v_lim..=v_lim)
+                            .fixed_decimals(2)
+                            .suffix(" V"),
+                    )
+                    .changed()
+                {
+                    if !self.is_armed && self.drive_target_voltage.abs() > 0.05 {
+                        self.is_armed = true;
+                        worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
+                    }
+                    worker.send(WorkerCommand::SetGoalVoltage {
+                        node_id,
+                        voltage: self.drive_target_voltage,
+                    });
+                }
+
+                ui.add_space(10.0);
+                let btn_w = ((pane_w - sp * 4.0 - 2.0) / 5.0).floor().max(44.0);
+                let v_hi = (v_lim * 0.4).min(4.0);
+                let v_lo = (v_lim * 0.15).min(1.5);
+                ui.horizontal(|ui| {
+                    for (label, volts) in [
+                        (format!("-{v_hi:.1}V"), -v_hi),
+                        (format!("-{v_lo:.1}V"), -v_lo),
+                        ("0 V".to_string(), 0.0f32),
+                        (format!("+{v_lo:.1}V"), v_lo),
+                        (format!("+{v_hi:.1}V"), v_hi),
+                    ] {
+                        let is_zero = volts == 0.0;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(if is_zero { theme.error_content() } else { text_main }),
+                        )
+                        .fill(if is_zero { theme.error() } else { theme.base_100() })
+                        .stroke(Stroke::new(1.0, if is_zero { theme.error() } else { border }))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([btn_w, 34.0], btn).clicked() {
+                            self.drive_target_voltage = volts;
+                            if !is_zero && !self.is_armed {
+                                self.is_armed = true;
+                                worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
+                            }
+                            worker.send(WorkerCommand::SetGoalVoltage {
+                                node_id,
+                                voltage: volts,
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Bus {:.1} V  ·  Voltage Ceiling ±{:.1} V  ·  Velocity {:+.1} rad/s",
+                        self.hero_bus_voltage, v_lim, self.hero_velocity_rad_s
                     ))
                     .monospace()
                     .size(11.5)
@@ -1420,7 +1840,7 @@ impl StudioState {
                 if held_dir != 0 {
                     self.drive_open_loop_active = true;
                     worker.send(WorkerCommand::DriveOpenLoop {
-                        node_id: 1,
+                        node_id,
                         motor_slot,
                         voltage: self.drive_open_loop_v,
                         velocity_rad_s: self.drive_open_loop_vel * (held_dir as f32),
@@ -1603,7 +2023,7 @@ impl StudioState {
                         self.stop_drive_open_loop(worker);
                         self.drive_2dof_nudge_motor = Some(slot);
                         worker.send(WorkerCommand::DriveOpenLoop {
-                            node_id: 1,
+                            node_id: self.active_node_id,
                             motor_slot: slot,
                             voltage: self.drive_open_loop_v,
                             velocity_rad_s: self.drive_open_loop_vel,
@@ -1617,15 +2037,16 @@ impl StudioState {
     }
 
     fn send_2dof_joint_target(&mut self, joint: &JointConfig, worker: &WorkerHandles) {
+        let node_id = self.active_node_id;
         if !self.is_armed {
             self.is_armed = true;
-            worker.send(WorkerCommand::SetTorqueEnable { node_id: 1, enable: true });
+            worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
         }
         let targets = joint.inverse_kinematics(self.drive_pitch_deg.to_radians(), self.drive_roll_deg.to_radians());
         let motor_slots: Vec<usize> = targets.iter().map(|(s, _)| *s).collect();
         let targets_rad: Vec<f32> = targets.iter().map(|(_, v)| *v).collect();
         worker.send(WorkerCommand::DriveJointTarget {
-            node_id: 1,
+            node_id,
             joint_index: self.joints.selected_joint,
             motor_slots,
             targets_rad,

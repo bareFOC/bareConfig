@@ -64,6 +64,7 @@ pub fn render_cascaded_diagram(
     worker: &WorkerHandles,
     theme: &ThemeMode,
     active_joint: usize,
+    node_id: u8,
 ) {
     let border = theme.base_300();
     let text_main = theme.base_content();
@@ -115,7 +116,7 @@ pub fn render_cascaded_diagram(
                         registers::OUTER_CONTROLLER_PID
                     };
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: mode_reg,
                         data: vec![mode],
                     });
@@ -157,6 +158,7 @@ pub fn render_cascaded_diagram(
                 1.0..=100.0,
                 0.2,
                 worker,
+                node_id,
                 registers::reg_adrc_omega_c(joint_slot).map(|o| o as u16).unwrap_or(0),
                 theme,
             );
@@ -168,6 +170,7 @@ pub fn render_cascaded_diagram(
                 5.0..=250.0,
                 0.5,
                 worker,
+                node_id,
                 registers::reg_adrc_omega_o(joint_slot).map(|o| o as u16).unwrap_or(0),
                 theme,
             );
@@ -179,6 +182,7 @@ pub fn render_cascaded_diagram(
                 0.05..=20.0,
                 0.05,
                 worker,
+                node_id,
                 registers::reg_adrc_b0(joint_slot).map(|o| o as u16).unwrap_or(0),
                 theme,
             );
@@ -190,6 +194,7 @@ pub fn render_cascaded_diagram(
                 0.0..=200.0,
                 0.5,
                 worker,
+                node_id,
                 registers::reg_adrc_limit(joint_slot).map(|o| o as u16).unwrap_or(0),
                 theme,
             );
@@ -197,9 +202,9 @@ pub fn render_cascaded_diagram(
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-            render_gain_input(ui, "Kp", "", &mut state.pos_p, 0.1..=100.0, 0.1, worker, registers::REG_POS_P_GAIN, theme);
-            render_gain_input(ui, "Ki", "", &mut state.pos_i, 0.0..=20.0, 0.05, worker, registers::REG_POS_I_GAIN, theme);
-            render_gain_input(ui, "Kd", "", &mut state.pos_d, 0.0..=2.0, 0.005, worker, registers::REG_POS_D_GAIN, theme);
+            render_gain_input(ui, "Kp", "", &mut state.pos_p, 0.1..=100.0, 0.1, worker, node_id, registers::REG_POS_P_GAIN, theme);
+            render_gain_input(ui, "Ki", "", &mut state.pos_i, 0.0..=20.0, 0.05, worker, node_id, registers::REG_POS_I_GAIN, theme);
+            render_gain_input(ui, "Kd", "", &mut state.pos_d, 0.0..=2.0, 0.005, worker, node_id, registers::REG_POS_D_GAIN, theme);
         });
     }
 
@@ -217,9 +222,9 @@ pub fn render_cascaded_diagram(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-        render_gain_input(ui, "Kp", "", &mut state.vel_p, 0.01..=5.0, 0.01, worker, registers::REG_VEL_P_GAIN, theme);
-        render_gain_input(ui, "Ki", "", &mut state.vel_i, 0.1..=50.0, 0.1, worker, registers::REG_VEL_I_GAIN, theme);
-        render_gain_input(ui, "Kd", "", &mut state.vel_d, 0.0..=0.1, 0.001, worker, registers::REG_VEL_D_GAIN, theme);
+        render_gain_input(ui, "Kp", "", &mut state.vel_p, 0.01..=5.0, 0.01, worker, node_id, registers::REG_VEL_P_GAIN, theme);
+        render_gain_input(ui, "Ki", "", &mut state.vel_i, 0.1..=50.0, 0.1, worker, node_id, registers::REG_VEL_I_GAIN, theme);
+        render_gain_input(ui, "Kd", "", &mut state.vel_d, 0.0..=0.1, 0.001, worker, node_id, registers::REG_VEL_D_GAIN, theme);
     });
 
     ui.add_space(12.0);
@@ -236,8 +241,8 @@ pub fn render_cascaded_diagram(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-        render_gain_input(ui, "Kp", "", &mut state.iq_p, 0.1..=20.0, 0.05, worker, registers::REG_IMPEDANCE_KP, theme);
-        render_gain_input(ui, "Ki", "", &mut state.iq_i, 1.0..=500.0, 1.0, worker, registers::REG_IMPEDANCE_KD, theme);
+        render_gain_input(ui, "Kp", "", &mut state.iq_p, 0.1..=20.0, 0.05, worker, node_id, registers::REG_IMPEDANCE_KP, theme);
+        render_gain_input(ui, "Ki", "", &mut state.iq_i, 1.0..=500.0, 1.0, worker, node_id, registers::REG_IMPEDANCE_KD, theme);
     });
 }
 
@@ -250,6 +255,7 @@ fn render_gain_input(
     range: std::ops::RangeInclusive<f32>,
     speed: f64,
     worker: &WorkerHandles,
+    node_id: u8,
     reg_addr: u16,
     theme: &ThemeMode,
 ) {
@@ -268,7 +274,7 @@ fn render_gain_input(
                 }
                 if ui.add(dv).changed() {
                     worker.send(WorkerCommand::WriteRegister {
-                        node_id: 1,
+                        node_id,
                         address: reg_addr,
                         data: val.to_le_bytes().to_vec(),
                     });

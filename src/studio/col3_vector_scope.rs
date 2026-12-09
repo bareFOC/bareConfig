@@ -79,10 +79,20 @@ pub fn render_vector_scopes(
     ui.add_space(ui_kit::COL_GAP);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui_kit::two_column_split(
-            ui,
-            content_w,
-            0.5,
+        render_vector_scopes_embedded(state, ui, theme, content_w);
+    });
+}
+
+pub fn render_vector_scopes_embedded(
+    state: &mut VectorScopeState,
+    ui: &mut Ui,
+    theme: &ThemeMode,
+    content_w: f32,
+) {
+    ui_kit::two_column_split(
+        ui,
+        content_w,
+        0.5,
             |ui, left_w| {
                 let mag = (state.id * state.id + state.iq * state.iq).sqrt();
                 let subtitle = format!(
@@ -249,5 +259,4 @@ pub fn render_vector_scopes(
                 );
             },
         );
-    });
 }
