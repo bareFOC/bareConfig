@@ -176,11 +176,26 @@ pub fn list_tools() -> Vec<McpTool> {
                 "type": "object",
                 "required": ["chip_name"],
                 "properties": {
-                    "chip_name": { "type": "string", "description": "Target microcontroller part number (e.g. stm32h503kbu6)" },
+                    "chip_name": { "type": "string", "description": "Target microcontroller part number (e.g. stm32h503kbu6, nrf52840)" },
                     "target_bin": { "type": "string", "description": "Optional path to firmware/bootloader binary" },
                     "preserve_nvm": { "type": "boolean", "default": true, "description": "Whether to preserve Sector 15 calibration NVM flash settings" },
                     "peripheral": { "type": "string", "enum": ["I2C1", "I2C2", "I3C1", "I3C2"], "description": "BareBoot host peripheral; I2C2 uses PB3/PB4 AF8, I2C1 uses PB6/PB7 AF4 (I3C uses AF3)" },
-                    "static_addr": { "type": "integer", "minimum": 8, "maximum": 119, "description": "Static 7-bit I2C address (0x08..=0x77) patched into the BBADDR01 slot via flash_bareboot_swd.py --addr; BareFOC adopts it from SoftResetMailbox and persists to NVM" }
+                    "static_addr": { "type": "integer", "minimum": 8, "maximum": 119, "description": "Static 7-bit I2C address (0x08..=0x77) patched into the BBADDR01 slot via flash_bareboot_swd.py --addr; BareFOC adopts it from SoftResetMailbox and persists to NVM" },
+                    "backend": { "type": "string", "enum": ["probe-rs", "serial-multibus"], "default": "probe-rs", "description": "Flash backend: probe-rs SWD download, or UART Multibus enveloped session over a serial segment dongle (115200 boot tier)" },
+                    "serial_device": { "type": "string", "description": "Serial device for backend=serial-multibus (e.g. /dev/ttyUSB0; host TX -> DOWN, host RX -> UP via 180 ohm + 2.2k pull-up harness)" },
+                    "multibus_addr": { "type": "integer", "minimum": 1, "maximum": 127, "description": "UART Multibus session address (0x01..=0x7F, provision 0x08..=0x77) of the node to flash when backend=serial-multibus" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_multibus_scan".to_string(),
+            description: "Scan a UART Multibus split segment: binary-tree discovery listing each node's 64-bit UID and boot/app state at the 115200 boot tier. mode=0 enumerates unassigned nodes, mode=1 enumerates all nodes.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "serial_device": { "type": "string", "default": "/dev/ttyUSB0", "description": "Serial device of the segment dongle (e.g. /dev/ttyUSB0)" },
+                    "baud": { "type": "integer", "default": 115200, "description": "Segment baud (115200 boot/discovery tier; nodes revert here after reset or 2 s without a valid envelope)" },
+                    "mode": { "type": "integer", "enum": [0, 1], "default": 0, "description": "DISC_UNMUTE mode: 0 = all unassigned, 1 = all nodes" }
                 }
             }),
         },
@@ -457,6 +472,60 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                 }
             }
 
+            if arguments.get("backend").and_then(|v| v.as_str()) == Some("serial-multibus") {
+                #[cfg(target_os = "linux")]
+                {
+                    let device = match arguments.get("serial_device").and_then(|v| v.as_str()) {
+                        Some(d) if !d.trim().is_empty() => d.to_string(),
+                        _ => return ToolCallResult::error("serial-multibus flash requires serial_device"),
+                    };
+                    let addr = match arguments.get("multibus_addr").and_then(|v| v.as_u64()) {
+                        Some(a) if (1..=0x7F).contains(&a) => a as u8,
+                        _ => return ToolCallResult::error("serial-multibus flash requires multibus_addr in 0x01..=0x7F"),
+                    };
+                    let bin_path = match target_bin.filter(|p| !p.trim().is_empty()) {
+                        Some(b) => b.to_string(),
+                        None => return ToolCallResult::error("serial-multibus flash requires target_bin"),
+                    };
+                    let bytes = match std::fs::read(&bin_path) {
+                        Ok(b) => b,
+                        Err(e) => return ToolCallResult::error(format!("failed to read {bin_path}: {e}")),
+                    };
+                    let serial = match bareboot_client::SerialBus::new(&device, 115_200) {
+                        Ok(s) => s,
+                        Err(e) => return ToolCallResult::error(format!("serial open failed: {e}")),
+                    };
+                    let bus = bareboot_client::SerialMultibusBus::new(serial, addr, 115_200);
+                    let mut logs: Vec<String> = Vec::new();
+                    let result = bareboot_client::run_flash(
+                        Box::new(bus),
+                        &bytes,
+                        5,
+                        preserve_nvm,
+                        |_| {},
+                        |line| logs.push(line),
+                    );
+                    return match result {
+                        Ok(()) => ToolCallResult::text(json!({
+                            "status": "flash_successful",
+                            "backend": "serial-multibus",
+                            "serial_device": device,
+                            "multibus_addr": format!("0x{addr:02X}"),
+                            "binary": bin_path,
+                            "logs": logs,
+                            "recovery_guidance": "Nodes boot at 115200 after any reset; a node that switched baud reverts within 2 s without a valid envelope - rescan at 115200 if a segment goes silent."
+                        }).to_string()),
+                        Err(e) => ToolCallResult::error(format!(
+                            "serial-multibus flash failed: {e}; recovery: nodes revert to 115200 - rescan with bareconfig_multibus_scan"
+                        )),
+                    };
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return ToolCallResult::error("serial-multibus backend requires a Linux host");
+                }
+            }
+
             if let Some(bin_path) = target_bin.filter(|p| !p.trim().is_empty()) {
                 let (tx, rx) = mpsc::channel();
                 bareboot_engine::run_probe_command(
@@ -504,6 +573,38 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
                 "sector_15_action": if preserve_nvm { "PRESERVED_UNCHANGED" } else { "OVERWRITTEN_TO_DEFAULTS" }
             });
             ToolCallResult::text(resp.to_string())
+        }
+
+        "bareconfig_multibus_scan" => {
+            #[cfg(target_os = "linux")]
+            {
+            let device = arguments.get("serial_device").and_then(|v| v.as_str()).unwrap_or("/dev/ttyUSB0").to_string();
+            let baud = arguments.get("baud").and_then(|v| v.as_u64()).unwrap_or(115_200) as u32;
+            let mode = arguments.get("mode").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            let serial = match bareboot_client::SerialBus::new(&device, baud) {
+                Ok(s) => s,
+                Err(e) => return ToolCallResult::error(format!("serial open failed: {e}")),
+            };
+            let mut bus = bareboot_client::SerialMultibusBus::new(serial, 0, baud);
+            return match bus.scan_segment_mode(mode) {
+                Ok(nodes) => ToolCallResult::text(json!({
+                    "status": "scan_complete",
+                    "serial_device": device,
+                    "baud": baud,
+                    "mode": mode,
+                    "nodes": nodes.iter().map(|n| json!({
+                        "node_uid": format!("0x{:016X}", n.node_uid),
+                        "state": if n.state == 0 { "bootloader" } else { "app" },
+                        "addr": n.addr.map(|a| format!("0x{a:02X}")),
+                    })).collect::<Vec<_>>(),
+                }).to_string()),
+                Err(e) => ToolCallResult::error(format!("multibus scan failed: {e}")),
+            };
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return ToolCallResult::error("UART Multibus scan requires a Linux host");
+            }
         }
 
         "bareconfig_registers" => {
@@ -967,13 +1068,14 @@ mod tests {
     #[test]
     fn test_list_tools() {
         let tools = list_tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"bareconfig_telemetry"));
         assert!(names.contains(&"bareconfig_tune"));
         assert!(names.contains(&"bareconfig_command"));
         assert!(names.contains(&"bareconfig_emergency"));
         assert!(names.contains(&"bareconfig_flash"));
+        assert!(names.contains(&"bareconfig_multibus_scan"));
         assert!(names.contains(&"bareconfig_registers"));
         assert!(names.contains(&"bareconfig_config"));
         assert!(names.contains(&"bareconfig_connect"));

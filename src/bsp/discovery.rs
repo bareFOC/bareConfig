@@ -163,6 +163,54 @@ impl BspDiscovery {
     }
 }
 
+/// Inferred platform memory geometry for a known MCU part.
+///
+/// Mirrors the `bare-bsp` `MemoryLayout::derive` defaults so setup/flash
+/// flows can reason about a bare `mcu:` value (e.g. from an MCP `chip_name`)
+/// without a full board cfg. `app_origin` follows the universal bareBoot
+/// partition contract `[bootloader][commit journal][application][reserve]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformMemory {
+    pub flash_origin: u32,
+    pub flash_size: u32,
+    pub ram_origin: u32,
+    pub ram_size: u32,
+    pub bootloader_size: u32,
+    pub app_origin: u32,
+    pub page_size: u32,
+}
+
+/// Infer the platform memory geometry for `mcu`, or `None` for unknown parts.
+pub fn infer_platform_memory(mcu: &str) -> Option<PlatformMemory> {
+    let m = mcu.trim().to_ascii_lowercase();
+    if let Some(rest) = m.strip_prefix("nrf52840") {
+        // Nordic nRF52840: 1 MiB flash @ 0x0, 256 KiB SRAM, 4 KiB NVMC pages,
+        // 32 KiB bootloader + 4 KiB commit journal -> app at 0x0000_9000.
+        let _ = rest;
+        Some(PlatformMemory {
+            flash_origin: 0x0000_0000,
+            flash_size: 1_048_576,
+            ram_origin: 0x2000_0000,
+            ram_size: 262_144,
+            bootloader_size: 32_768,
+            app_origin: 0x0000_9000,
+            page_size: 4_096,
+        })
+    } else if m.starts_with("stm32h503") {
+        Some(PlatformMemory {
+            flash_origin: 0x0800_0000,
+            flash_size: 131_072,
+            ram_origin: 0x2000_0000,
+            ram_size: 32_768,
+            bootloader_size: 16_384,
+            app_origin: 0x0800_6000,
+            page_size: 8_192,
+        })
+    } else {
+        None
+    }
+}
+
 /// Parses the GitHub Contents API JSON array for `examples/` and returns directory names.
 pub fn parse_github_examples_dir_listing(json_str: &str) -> Result<Vec<String>, String> {
     let entries: Vec<serde_json::Value> =
@@ -411,6 +459,24 @@ cs_pin: !PA11
         assert!(with_paths.iter().any(|b| b.config.board.name.contains("miniata")));
         assert!(with_paths.iter().any(|b| b.config.board.name.contains("fishy")));
         assert!(with_paths.iter().any(|b| b.config.board.name.contains("microspora")));
+    }
+
+    #[test]
+    fn test_infer_platform_memory_nrf52840() {
+        let mem = infer_platform_memory("nrf52840").expect("nRF52840 geometry");
+        assert_eq!(mem.flash_origin, 0x0000_0000);
+        assert_eq!(mem.flash_size, 1_048_576);
+        assert_eq!(mem.ram_size, 262_144);
+        assert_eq!(mem.bootloader_size, 32_768);
+        // Universal contract: bootloader (32K) + commit journal (4K) precede the app.
+        assert_eq!(mem.app_origin, 0x0000_9000);
+        assert_eq!(mem.page_size, 4_096);
+        // Case-insensitive, suffix-tolerant.
+        assert_eq!(infer_platform_memory("NRF52840QIAA"), Some(mem));
+        // Existing STM32H503 inference is unchanged.
+        let h5 = infer_platform_memory("stm32h503kbu6").expect("H503 geometry");
+        assert_eq!(h5.app_origin, 0x0800_6000);
+        assert!(infer_platform_memory("unknown-part").is_none());
     }
 
     #[test]

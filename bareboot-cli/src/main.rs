@@ -7,6 +7,9 @@ use std::time::Duration;
 use bareboot_client::{SerialBus, I2cBus, SocketCanBus};
 
 enum Backend {
+    /// Neutral, cross-platform passthrough endpoint (`serial://...`,
+    /// `udp://host:7779`, or a platform serial path).
+    Passthrough { endpoint: String },
     #[cfg(target_os = "linux")]
     Serial { device: String, baud: u32 },
     #[cfg(target_os = "linux")]
@@ -28,18 +31,26 @@ struct Args {
 
 fn usage() -> String {
     concat!(
-        "bareboot-cli --firmware <path> [--timeout <seconds>] [--tries <n>] ",
-        "[--request-bootloader | -r] [--uuid <hex>] ",
-        "[--memory] | ",
-        "[--serial <device> [--baud <baud>]] | ",
-        "[--i2c <device> --address <hex>] | ",
-        "[--can <interface> --node-id <hex>]\n"
+        "bareboot-cli --firmware <path> [--timeout <seconds>] [--tries <n>] [--no-verify]\n",
+        "             [--request-bootloader | -r] [--uuid <hex>]\n",
+        "Select exactly one transport backend:\n",
+        "  --passthrough <endpoint>   cross-platform BareBoot passthrough bridge\n",
+        "                             (serial:///dev/ttyACM2, udp://10.42.0.2:7779,\n",
+        "                             or a platform serial path such as /dev/ttyACM0)\n",
+        "  --memory                   in-memory simulated device\n",
+        "  --serial <device> [--baud <baud>]           (Linux only)\n",
+        "  --i2c <device> [--address <hex>]            (Linux only, thin i2c-dev backend)\n",
+        "  --can <interface> [--node-id <hex>]         (Linux only)\n",
+        "\nExamples:\n",
+        "  bareboot-cli --firmware app.bin --passthrough serial:///dev/ttyACM2\n",
+        "  bareboot-cli --firmware app.bin --passthrough udp://10.42.0.2:7779\n"
     )
     .to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut firmware = None;
+    let mut passthrough = None;
     let mut tries = 5usize;
     let mut timeout = Duration::from_secs(2);
     let mut serial = None;
@@ -62,6 +73,7 @@ fn parse_args() -> Result<Args, String> {
                 let s = it.next().ok_or("missing timeout")?;
                 timeout = Duration::from_secs(s.parse().map_err(|_| "invalid timeout")?);
             }
+            "--passthrough" => passthrough = Some(it.next().ok_or("missing passthrough endpoint")?),
             "--memory" => memory = true,
             "--no-verify" => verify = false,
             "--request-bootloader" | "-r" => request_bootloader = true,
@@ -85,13 +97,18 @@ fn parse_args() -> Result<Args, String> {
             "--can" => can = Some(it.next().ok_or("missing can interface")?),
             "--node-id" => node_id_hex = Some(it.next().ok_or("missing node id")?),
             "--help" | "-h" => return Err(usage()),
+            "--rocky" => {
+                return Err("--rocky is not supported; use --passthrough <endpoint>".to_string())
+            }
             other => return Err(format!("unknown argument: {other}\n{}", usage())),
         }
     }
 
     let firmware = firmware.ok_or_else(|| format!("missing --firmware\n{}", usage()))?;
 
-    let backend = if memory {
+    let backend = if let Some(endpoint) = passthrough {
+        Backend::Passthrough { endpoint }
+    } else if memory {
         Backend::Memory
     } else if let Some(device) = serial {
         #[cfg(target_os = "linux")]
@@ -142,6 +159,9 @@ fn parse_args() -> Result<Args, String> {
 #[cfg(target_os = "linux")]
 fn make_bus(args: &Args) -> Result<Box<dyn HostBus>, String> {
     match &args.backend {
+        Backend::Passthrough { endpoint } => Ok(Box::new(
+            bareboot_client::open_passthrough(endpoint, args.timeout).map_err(|e| e.to_string())?,
+        )),
         Backend::Serial { device, baud } => Ok(Box::new(SerialBus::new(device, *baud).map_err(|e| e.to_string())?)),
         Backend::I2c { device, address } => Ok(Box::new(I2cBus::new(device, *address, args.timeout).map_err(|e| e.to_string())?)),
         Backend::Can { interface, node_id } => Ok(Box::new(SocketCanBus::new(interface, *node_id).map_err(|e| e.to_string())?)),
@@ -152,6 +172,9 @@ fn make_bus(args: &Args) -> Result<Box<dyn HostBus>, String> {
 #[cfg(not(target_os = "linux"))]
 fn make_bus(args: &Args) -> Result<Box<dyn HostBus>, String> {
     match &args.backend {
+        Backend::Passthrough { endpoint } => Ok(Box::new(
+            bareboot_client::open_passthrough(endpoint, args.timeout).map_err(|e| e.to_string())?,
+        )),
         Backend::Memory => Ok(Box::new(InMemoryBus::new())),
     }
 }
@@ -162,6 +185,12 @@ fn run(args: Args) -> Result<(), String> {
     if args.request_bootloader {
         #[cfg(target_os = "linux")]
         match &args.backend {
+            Backend::Passthrough { endpoint } => {
+                println!("requesting bootloader via passthrough {endpoint}...");
+                bareboot_client::request_bootloader(endpoint, args.timeout)
+                    .map_err(|e| e.to_string())?;
+                std::thread::sleep(Duration::from_millis(800));
+            }
             Backend::Serial { device, baud } => {
                 println!("requesting bootloader on serial {device}...");
                 let _ = SerialBus::touch_1200_baud(device);
@@ -194,6 +223,10 @@ fn run(args: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if env::args().skip(1).any(|arg| arg == "--help" || arg == "-h") {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
     match parse_args().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

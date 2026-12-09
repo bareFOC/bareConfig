@@ -14,14 +14,20 @@ use crate::bsp::discovery::BspDiscovery;
 use crate::engine::registers;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::transports::HardwareTransport;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::transports::SharedHostTransport;
 #[cfg(target_os = "linux")]
 use crate::engine::transports::{
     LinuxI2cTransport, LinuxI3cTransport, LinuxSerialTransport, LinuxSocketCanTransport,
+    LinuxUartMultibusTransport,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransportConfig {
     Serial { port: String, baud: u32 },
+    /// UART Multibus split segment: same serial device, enveloped
+    /// channel-2 register protocol (boot tier 115200, then 1 Mbps).
+    UartMultibus { port: String, baud: u32 },
     I2c { bus: String, address: u8 },
     I3c { bus: String, address: u8 },
     Can { interface: String, bitrate: u32 },
@@ -50,6 +56,9 @@ pub enum WorkerCommand {
         preserve_nvm: bool,
         chip_name: String,
     },
+    /// Flash `firmware_path` through BareBoot reusing the currently open
+    /// transport handle (app -> bootloader -> app, no re-open/re-scan).
+    FlashFirmwareViaBareboot { node_id: u8, firmware_path: String },
     BringupBoard { bsp_name: String },
     SendRawFrame { frame: Vec<u8> },
     ExportLiveSettingsToCfg { node_id: u8, bsp_name: String, cfg_path: String },
@@ -801,10 +810,11 @@ impl WasmSimWorker {
                 let info = match &transport {
                     TransportConfig::Simulated { node_id } => format!("Simulation #{node_id}"),
                     TransportConfig::Serial { port, baud } => format!("Web Serial ({port} @ {baud})"),
-                    TransportConfig::I2c { bus, address } => format!("I2C ({bus} 0x{address:02X})"),
-                    TransportConfig::I3c { bus, address } => format!("I3C ({bus} 0x{address:02X})"),
-                    TransportConfig::Can { interface, bitrate } => format!("CAN ({interface} @ {bitrate})"),
-                    TransportConfig::ProbeRs { chip, .. } => format!("SWD Probe ({chip})"),
+                    TransportConfig::UartMultibus { port, baud } => format!("Sim UART Multibus ({port} @ {baud})"),
+                    TransportConfig::I2c { bus, address } => format!("Sim I2C ({bus} 0x{address:02X})"),
+                    TransportConfig::I3c { bus, address } => format!("Sim I3C ({bus} 0x{address:02X})"),
+                    TransportConfig::Can { interface, bitrate } => format!("Sim CAN ({interface} @ {bitrate})"),
+                    TransportConfig::ProbeRs { chip, .. } => format!("Sim SWD ({chip})"),
                 };
                 self.active_transport = Some(transport);
                 let _ = self.event_tx.send(UiEvent::Connected { info });
@@ -996,6 +1006,14 @@ impl WasmSimWorker {
                 let _ = self.event_tx.send(UiEvent::FlashComplete {
                     success: true,
                     message: format!("Simulated flash complete for {chip_name} ({nvm_note}). Use desktop CLI or Web Serial for physical boards."),
+                });
+            }
+            WorkerCommand::FlashFirmwareViaBareboot { firmware_path, .. } => {
+                let _ = self.event_tx.send(UiEvent::FlashComplete {
+                    success: false,
+                    message: format!(
+                        "Shared-handle BareBoot handoff flashing needs a physical transport (desktop/Linux host); the browser simulation has no open OS handle to hand off ({firmware_path})."
+                    ),
                 });
             }
             WorkerCommand::BringupBoard { bsp_name } => {
@@ -1773,6 +1791,11 @@ impl WorkerState {
                 Ok(Some(ControlTableClient::new(*address, HardwareTransport::I3c(t))))
             }
             #[cfg(target_os = "linux")]
+            TransportConfig::UartMultibus { port, baud } => {
+                let t = LinuxUartMultibusTransport::open(port, *baud)?;
+                Ok(Some(ControlTableClient::new(1, HardwareTransport::UartMultibus(t))))
+            }
+            #[cfg(target_os = "linux")]
             TransportConfig::Can { interface, bitrate: _ } => {
                 let t = LinuxSocketCanTransport::open(interface)?;
                 Ok(Some(ControlTableClient::new(1, HardwareTransport::Can(t))))
@@ -1787,6 +1810,7 @@ impl WorkerState {
             WorkerCommand::Connect(transport) => {
                 let info = match &transport {
                     TransportConfig::Serial { port, baud } => format!("Serial: {port} @ {baud} bps"),
+                    TransportConfig::UartMultibus { port, baud } => format!("UART Multibus: {port} @ {baud} bps"),
                     TransportConfig::I2c { bus, address } => format!("I2C: {bus} addr 0x{address:02X}"),
                     TransportConfig::I3c { bus, address } => format!("I3C: {bus} addr 0x{address:02X}"),
                     TransportConfig::Can { interface, bitrate } => format!("CAN: {interface} @ {bitrate} bps"),
@@ -2112,6 +2136,9 @@ impl WorkerState {
             }
             WorkerCommand::MakeFlash { manifest_path, target_bin, preserve_nvm, chip_name } => {
                 self.execute_make_flash(&manifest_path, target_bin.as_deref(), preserve_nvm, &chip_name);
+            }
+            WorkerCommand::FlashFirmwareViaBareboot { node_id, firmware_path } => {
+                self.execute_bareboot_handoff_flash(node_id, &firmware_path);
             }
             WorkerCommand::BringupBoard { bsp_name } => {
                 self.execute_bringup(&bsp_name);
@@ -2558,7 +2585,12 @@ impl WorkerState {
                     }
                 }
                 if let Some(client) = &mut self.client {
-                    let _ = client.set_goal_velocity(node_id, 0.0);
+                    // Stop drive on abort (barefoc-master removed the old
+                    // set_goal_velocity helper; write REG_GOAL_VELOCITY = 0
+                    // through the transport, mirroring SetGoalVelocity).
+                    let _ = client
+                        .transport_mut()
+                        .write(node_id, registers::REG_GOAL_VELOCITY, &0.0f32.to_le_bytes());
                 }
                 let _ = self.event_tx.send(UiEvent::HomingComplete {
                     joint_index,
@@ -2609,6 +2641,80 @@ impl WorkerState {
                 }
             }
             WorkerCommand::Shutdown => {}
+        }
+    }
+
+    /// Flash firmware through BareBoot on the *same* already-open transport
+    /// handle: extract the transport from the live `barefoc-master` client,
+    /// enter BareBoot and stream the image via `bareboot-client` over that
+    /// handle (`SharedHostTransport`), then rebuild the client on the same
+    /// handle and poll `REG_MODEL_NUMBER` as the reconnect proof. The
+    /// device path is never re-opened and the bus is never re-enumerated.
+    fn execute_bareboot_handoff_flash(&mut self, _node_id: u8, firmware_path: &str) {
+        let firmware = match std::fs::read(firmware_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = self.event_tx.send(UiEvent::FlashComplete {
+                    success: false,
+                    message: format!("Cannot read firmware image {firmware_path}: {e}"),
+                });
+                return;
+            }
+        };
+        let Some(client) = self.client.take() else {
+            let _ = self.event_tx.send(UiEvent::FlashComplete {
+                success: false,
+                message: "BareBoot handoff flash requires an active transport connection.".to_string(),
+            });
+            return;
+        };
+        let node = client.node();
+        let _ = self.event_tx.send(UiEvent::Status(format!(
+            "Entering BareBoot on the active transport (node {node}) and flashing {firmware_path} on the same handle..."
+        )));
+        let _ = self.event_tx.send(UiEvent::Progress(5));
+
+        let mut shared = SharedHostTransport::new(client.into_inner());
+        let progress_tx = self.event_tx.clone();
+        let log_tx = self.event_tx.clone();
+        let result = shared.flash_via_bareboot(
+            node,
+            &firmware,
+            20,
+            move |pct| {
+                let _ = progress_tx.send(UiEvent::Progress(pct));
+            },
+            move |line| {
+                let _ = log_tx.send(UiEvent::Log(line));
+            },
+        );
+
+        // Restore the client on the same handle in both outcomes: after a
+        // successful flash the app answers the reconnect poll; after a
+        // failure the device may still be running the previous app.
+        let mut restored = ControlTableClient::new(node, SharedHostTransport::into_inner(shared));
+        match result {
+            Ok(()) => {
+                let poll = restored.read_u8(registers::REG_MODEL_NUMBER);
+                self.client = Some(restored);
+                let _ = self.event_tx.send(UiEvent::FlashComplete {
+                    success: true,
+                    message: format!(
+                        "Flashed {firmware_path} via shared BareBoot handoff; reconnect poll on the same transport: {poll:?}"
+                    ),
+                });
+                let _ = self.event_tx.send(UiEvent::Status(
+                    "Reconnected to app on the same transport handle".to_string(),
+                ));
+                self.scan_nodes();
+            }
+            Err(e) => {
+                self.client = Some(restored);
+                let _ = self.event_tx.send(UiEvent::FlashComplete {
+                    success: false,
+                    message: format!("BareBoot handoff flash failed: {e} (transport handle restored)"),
+                });
+            }
         }
     }
 

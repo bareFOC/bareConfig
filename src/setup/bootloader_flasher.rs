@@ -100,6 +100,7 @@ pub fn render_bootloader_flasher(
                             .show_ui(ui, |ui| {
                                 for t in [
                                     "UART (250000 baud)",
+                                    "UART Multibus (115200 boot, split segment)",
                                     "I2C2 (PB3/PB4 AF8, static)",
                                     "I2C1 (PB6/PB7 AF4, static)",
                                     "I3C2 (PB3/PB4 AF3, dynamic)",
@@ -134,6 +135,17 @@ pub fn render_bootloader_flasher(
                             ui.end_row();
                         }
                     });
+
+                    if state.transport.contains("Multibus") {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "UART Multibus profile (protocol: uart-multibus): DOWN = PB7 (host TX -> node RX),                                  UP = PB6 (node TX, GPIO-switched floating/open-drain/push-pull). Boot baud is                                  always 115200; per-session addressing is volatile (discovery + ASSIGN_ADDR) with                                  (addr, baud) handed to the app via SoftResetMailbox BUS_TYPE_UART_MULTIBUS.                                  A solo node on a plain 3.3 V UART still flashes with stock raw serial tools at                                  115200 (guarded dual-mode receiver). Use the App Flasher's segment scan to                                  enumerate/bind nodes before flashing.",
+                            )
+                            .size(10.0)
+                            .color(text_muted),
+                        );
+                    }
 
                     if state.transport.contains("I2C") {
                         ui.add_space(6.0);
@@ -192,6 +204,11 @@ pub fn render_bootloader_flasher(
                             "[flash] BBADDR01 patch: --addr 0x{:02X} on {}; mailbox handoff node_id + BUS_TYPE_I2C",
                             state.static_addr, state.peripheral
                         ));
+                    }
+                    if state.transport.contains("Multibus") {
+                        state.logs.push(
+                            "[flash] UART Multibus profile: 115200 boot tier, DOWN PB7 / UP PB6, mailbox BUS_TYPE_UART_MULTIBUS handoff".to_string(),
+                        );
                     }
 
                     worker.send(WorkerCommand::MakeFlash {

@@ -742,6 +742,78 @@ impl Transport for LinuxSerialTransport {
 }
 
 // ---------------------------------------------------------------------------
+// Linux UART Multibus (envelope channel 2 register protocol)
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "linux")]
+pub struct LinuxUartMultibusTransport {
+    bus: bareboot_client::SerialMultibusBus<bareboot_client::SerialBus>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxUartMultibusTransport {
+    pub fn open(port: &str, baud: u32) -> Result<Self, String> {
+        let serial = bareboot_client::SerialBus::new(port, baud).map_err(|e| e.to_string())?;
+        Ok(Self {
+            bus: bareboot_client::SerialMultibusBus::new(serial, 0, baud),
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        node: u8,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, TransportError<String>> {
+        self.bus
+            .exchange_channel(
+                bare_commons::multibus_wire::CHANNEL_APP,
+                node,
+                payload,
+                std::time::Duration::from_millis(500),
+            )
+            .map_err(|e| TransportError::Bus(e.to_string()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Transport for LinuxUartMultibusTransport {
+    type Error = String;
+
+    fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
+        let mut payload = Vec::with_capacity(2 + bytes.len());
+        payload.extend_from_slice(&reg.to_be_bytes());
+        payload.extend_from_slice(bytes);
+        let resp = self.exchange(node, &payload)?;
+        // App-target write ACK: [0]=applied, [1]=rejected.
+        if resp.as_slice() == [0u8] {
+            Ok(())
+        } else {
+            Err(TransportError::Protocol("uart-multibus register write rejected"))
+        }
+    }
+
+    fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
+        let payload = reg.to_be_bytes();
+        let resp = self.exchange(node, &payload)?;
+        // [0xFF] is the app target's rejected-pointer-latch marker.
+        if resp.as_slice() == [0xFFu8] && out.len() != 1 {
+            return Err(TransportError::Protocol("uart-multibus register read rejected"));
+        }
+        let n = resp.len().min(out.len());
+        out[..n].copy_from_slice(&resp[..n]);
+        for b in &mut out[n..] {
+            *b = 0;
+        }
+        Ok(())
+    }
+
+    fn send_packet(&mut self, _packet: &[u8]) -> Result<(), TransportError<Self::Error>> {
+        Err(TransportError::Protocol(
+            "send_packet unsupported on UART Multibus (addressed register writes only)",
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Linux I2C (`i2c-dev`)
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
@@ -944,37 +1016,414 @@ impl Drop for LinuxSocketCanTransport {
     }
 }
 
+/// CAN data ids for a node: `(host -> node, node -> host)`.
+///
+/// Matches the Katapult / device-side convention shared with
+/// `bareboot-framing::can_admin` and `barefoc-multibus::can_target`:
+/// `0x100 + (node_id << 1)` for RX and `+ 1` for TX.
+#[cfg(target_os = "linux")]
+pub fn can_data_ids(node: u8) -> (u32, u32) {
+    let base = 0x100 + ((node as u32) << 1);
+    (base, base + 1)
+}
+
+/// Encode one Dynamixel v2 request packet (`FF FF FD 00 id len instr params crc`).
+///
+/// Returns the used byte count, or `None` when `out` is too small. The device
+/// side parses this with `barefoc_multibus::servo_protocol::StreamingServoParser`.
+#[cfg(target_os = "linux")]
+pub fn encode_dxl2_request(
+    id: u8,
+    instruction: u8,
+    params: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let total = 8 + params.len() + 2;
+    if out.len() < total {
+        return None;
+    }
+    out[..4].copy_from_slice(&[0xFF, 0xFF, 0xFD, 0x00]);
+    out[4] = id;
+    out[5..7].copy_from_slice(&((params.len() + 3) as u16).to_le_bytes());
+    out[7] = instruction;
+    out[8..8 + params.len()].copy_from_slice(params);
+    let crc = barefoc_multibus::servo_protocol::calc_dxl2_crc(&out[..8 + params.len()]);
+    out[8 + params.len()..total].copy_from_slice(&crc.to_le_bytes());
+    Some(total)
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSocketCanTransport {
+    /// Chunk a byte stream into 8-byte Classic CAN frames on `id`.
+    fn send_stream(&self, id: u32, bytes: &[u8]) -> Result<(), TransportError<String>> {
+        for chunk in bytes.chunks(8) {
+            self.write_frame(id, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Discard any queued RX frames (stale status packets) without blocking.
+    fn drain_rx(&self) {
+        loop {
+            let mut cf: libc::can_frame = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    &mut cf as *mut libc::can_frame as *mut libc::c_void,
+                    std::mem::size_of::<libc::can_frame>(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    /// Reassemble the node's status reply from CAN frames.
+    fn await_status(
+        &self,
+        node: u8,
+    ) -> Result<barefoc_multibus::servo_protocol::ServoPacket<128>, TransportError<String>> {
+        let (_, tx_id) = can_data_ids(node);
+        let mut parser = barefoc_multibus::servo_protocol::StreamingServoParser::<128>::new();
+        loop {
+            let cf = self.read_frame()?;
+            if (cf.can_id & 0x7FF) != tx_id {
+                continue;
+            }
+            let dlc = (cf.can_dlc as usize).min(cf.data.len());
+            for &byte in &cf.data[..dlc] {
+                if let Some(packet) = parser.parse_byte(byte) {
+                    return Ok(packet);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Transport for LinuxSocketCanTransport {
     type Error = String;
 
     fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
-        if bytes.len() > 5 {
+        const MAX_WRITE: usize = 120;
+        if bytes.len() > MAX_WRITE {
             return Err(TransportError::BufferTooSmall);
         }
-        let [reg_hi, reg_lo] = reg.to_be_bytes();
-        let mut payload = [0u8; 8];
-        payload[0] = barefoc_master::INST_WRITE;
-        payload[1] = reg_hi;
-        payload[2] = reg_lo;
-        payload[3..3 + bytes.len()].copy_from_slice(bytes);
-        self.write_frame(0x200 + node as u32, &payload[..3 + bytes.len()])
+        let mut params = [0u8; 2 + MAX_WRITE];
+        params[..2].copy_from_slice(&reg.to_le_bytes());
+        params[2..2 + bytes.len()].copy_from_slice(bytes);
+        let mut frame = [0u8; 132];
+        let n = encode_dxl2_request(
+            node,
+            barefoc_master::INST_WRITE,
+            &params[..2 + bytes.len()],
+            &mut frame,
+        )
+        .ok_or(TransportError::BufferTooSmall)?;
+        let (rx_id, _) = can_data_ids(node);
+        self.send_stream(rx_id, &frame[..n])?;
+        // The device replies with a status packet; drop it so it cannot be
+        // mistaken for the next read's response.
+        self.drain_rx();
+        Ok(())
     }
 
     fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
-        if out.len() > 8 {
+        const MAX_READ: usize = 120;
+        if out.len() > MAX_READ {
             return Err(TransportError::BufferTooSmall);
         }
-        let [reg_hi, reg_lo] = reg.to_be_bytes();
-        let req = [barefoc_master::INST_READ, reg_hi, reg_lo, out.len() as u8];
-        self.write_frame(0x200 + node as u32, &req)?;
-        let resp = self.read_frame()?;
-        let dlc = resp.can_dlc as usize;
-        if dlc < out.len() {
+        let mut params = [0u8; 4];
+        params[..2].copy_from_slice(&reg.to_le_bytes());
+        params[2..].copy_from_slice(&(out.len() as u16).to_le_bytes());
+        let mut frame = [0u8; 14];
+        let n = encode_dxl2_request(node, barefoc_master::INST_READ, &params, &mut frame)
+            .ok_or(TransportError::BufferTooSmall)?;
+        let (rx_id, _) = can_data_ids(node);
+        self.send_stream(rx_id, &frame[..n])?;
+        let packet = self.await_status(node)?;
+        let reply = packet.params();
+        let (error, data) = reply.split_first().unwrap_or((&0, &[]));
+        if *error != 0 {
+            return Err(TransportError::Protocol("SocketCAN status error"));
+        }
+        if data.len() < out.len() {
             return Err(TransportError::Protocol("SocketCAN short response"));
         }
-        out.copy_from_slice(&resp.data[..out.len()]);
+        out.copy_from_slice(&data[..out.len()]);
         Ok(())
+    }
+}
+
+/// Request BareBoot entry on `transport` for `node` via the canonical
+/// ControlTable reboot registers.
+///
+/// Writes `REG_CMD_REBOOT_BOOTLOADER` (`0x0B`) =
+/// `CMD_BOOTLOADER_REBOOT` (`0x01`) first — the spelling
+/// `barefoc-core` `ControlTable::request_bootloader_reboot` uses — and
+/// falls back to `REG_REBOOT_CMD` (`0x122`) = `CMD_REBOOT_BOOTLOADER`
+/// (`0xF0`) when the primary write is rejected.
+///
+/// Upstream: `barefoc-registers` (`REG_CMD_REBOOT_BOOTLOADER`,
+/// `REG_REBOOT_CMD`, `CMD_BOOTLOADER_REBOOT`, `CMD_REBOOT_BOOTLOADER`),
+/// `barefoc-core/src/control_table/table.rs`.
+pub fn enter_bareboot_via<T>(
+    transport: &mut T,
+    node: u8,
+) -> Result<(), TransportError<String>>
+where
+    T: Transport<Error = String>,
+{
+    match transport.write(
+        node,
+        crate::engine::registers::REG_CMD_REBOOT_BOOTLOADER,
+        &[barefoc_registers::CMD_BOOTLOADER_REBOOT],
+    ) {
+        Ok(()) => Ok(()),
+        Err(_) => transport.write(
+            node,
+            crate::engine::registers::REG_REBOOT_CMD,
+            &[barefoc_registers::CMD_REBOOT_BOOTLOADER],
+        ),
+    }
+}
+
+/// Run one app -> BareBoot -> app firmware update on an already-open
+/// transport: enter BareBoot via `transport`, stream `firmware` through
+/// `bareboot_client::run_flash` on the bus built by `make_bus`, and
+/// return with `transport` still usable for the reconnect poll.
+///
+/// `make_bus` receives the same `&mut T` used for the entry write, so a
+/// borrowing adapter (see [`BarebootBusRef`]) flashes over the identical
+/// OS handle instead of re-opening the device.
+///
+/// Upstream: `bareBoot/host/bareboot-client/src/flash_runner.rs`
+/// (`run_flash`), `barefoc-master/src/transport.rs` (`Transport`).
+pub fn run_bareboot_handoff<T, B, P, L>(
+    transport: &mut T,
+    node: u8,
+    firmware: &[u8],
+    tries: usize,
+    make_bus: impl FnOnce(&mut T) -> B,
+    on_progress: P,
+    on_log: L,
+) -> Result<(), String>
+where
+    T: Transport<Error = String>,
+    B: bareboot_client::HostBus,
+    P: FnMut(u8),
+    L: FnMut(String),
+{
+    enter_bareboot_via(transport, node).map_err(|e| format!("enter_bareboot: {e}"))?;
+    let bus = make_bus(transport);
+    bareboot_client::run_flash(bus, firmware, tries, true, on_progress, on_log)
+        .map_err(|e| e.to_string())
+}
+
+/// Borrowed [`bareboot_client::HostBus`] adapter over the live
+/// [`HardwareTransport`] handle.
+///
+/// The adapter borrows the transport `run_flash` consumes, so the OS
+/// handle (serial `File`, I2C/I3C `File`, or UART-Multibus segment)
+/// survives the flash and the caller resumes `barefoc-master` polling
+/// on the same handle — no close/reopen or bus re-enumeration.
+///
+/// SocketCAN returns an explicit unsupported error: BareBoot CAN uses a
+/// configured bareboot node id (bareboot-engine default `0x100`), not
+/// the app-protocol `0x200 + node` id the shared SocketCAN transport
+/// speaks, so reusing that handle with a guessed id would flash the
+/// wrong node. Use probe-rs or the `bareboot-client` CLI for CAN.
+///
+/// Upstream: `bareBoot/host/bareboot-client/src/transport.rs`
+/// (`HostBus`), `serial.rs` / `i2c.rs` (`exchange` framing scan).
+#[cfg(target_os = "linux")]
+pub struct BarebootBusRef<'a> {
+    transport: &'a mut HardwareTransport,
+    node: u8,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> BarebootBusRef<'a> {
+    /// Borrow `transport` (bound to app `node`) as a BareBoot host bus.
+    pub fn new(transport: &'a mut HardwareTransport, node: u8) -> Self {
+        Self { transport, node }
+    }
+}
+
+/// Exchange one framed BareBoot request/response over a stream `File`,
+/// scanning replies with `bareboot_protocol::scan` exactly like
+/// `bareboot_client`'s `SerialBus`/`I2cBus` do. `pace_bytes` reproduces
+/// the serial bus's per-byte 5 ms pacing for bootloader UARTs.
+#[cfg(target_os = "linux")]
+fn exchange_stream(
+    file: &mut std::fs::File,
+    frame: &[u8],
+    timeout: std::time::Duration,
+    pace_bytes: bool,
+) -> Result<Vec<u8>, bareboot_client::HostError> {
+    use std::io::{Read, Write};
+    if pace_bytes {
+        for &byte in frame {
+            file.write_all(&[byte])
+                .map_err(|e| bareboot_client::HostError(format!("shared serial write: {e}")))?;
+            file.flush()
+                .map_err(|e| bareboot_client::HostError(format!("shared serial flush: {e}")))?;
+            std::thread::sleep(std::time::Duration::from_micros(5000));
+        }
+    } else {
+        file.write_all(frame)
+            .map_err(|e| bareboot_client::HostError(format!("shared bus write: {e}")))?;
+        file.flush()
+            .map_err(|e| bareboot_client::HostError(format!("shared bus flush: {e}")))?;
+    }
+
+    let start = std::time::Instant::now();
+    let mut rx_buf = Vec::new();
+    while start.elapsed() < timeout {
+        let mut tmp = [0u8; 256];
+        match file.read(&mut tmp) {
+            Ok(0) => {
+                if rx_buf.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            Ok(n) => {
+                rx_buf.extend_from_slice(&tmp[..n]);
+                match bareboot_protocol::scan(&rx_buf) {
+                    bareboot_protocol::FrameParse::Complete { frame_len, .. } => {
+                        return Ok(rx_buf[..frame_len].to_vec());
+                    }
+                    bareboot_protocol::FrameParse::Invalid { drop } => {
+                        if drop > 0 && drop <= rx_buf.len() {
+                            rx_buf.drain(..drop);
+                        } else {
+                            rx_buf.clear();
+                        }
+                    }
+                    bareboot_protocol::FrameParse::NeedMore => {}
+                }
+            }
+            Err(_) => {
+                if rx_buf.is_empty() {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(bareboot_client::HostError(
+        "shared-handle bareboot response timeout".to_string(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+impl bareboot_client::HostBus for BarebootBusRef<'_> {
+    fn exchange(
+        &mut self,
+        frame: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, bareboot_client::HostError> {
+        match &mut *self.transport {
+            HardwareTransport::Serial(t) => exchange_stream(&mut t.file, frame, timeout, true),
+            HardwareTransport::UartMultibus(t) => t.bus.exchange(frame, timeout),
+            HardwareTransport::I2c(t) => {
+                t.set_slave(self.node)
+                    .map_err(bareboot_client::HostError)?;
+                exchange_stream(&mut t.file, frame, timeout, false)
+            }
+            HardwareTransport::I3c(t) => exchange_stream(&mut t.file, frame, timeout, false),
+            HardwareTransport::Can(_) => Err(bareboot_client::HostError(
+                "SocketCAN bareboot handoff on the shared app handle is unsupported: \
+                 BareBoot CAN uses a configured bareboot node id, not the app \
+                 0x200+node id; use probe-rs or the bareboot-client CLI"
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+/// Non-Linux stub: no physical handle exists to share, so the handoff
+/// bus always errors. Keeps [`SharedHostTransport::flash_via_bareboot`]
+/// compiling on wasm/macOS hosts where only simulated transports run.
+#[cfg(not(target_os = "linux"))]
+pub struct BarebootBusRef<'a> {
+    transport: &'a mut HardwareTransport,
+    node: u8,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl<'a> BarebootBusRef<'a> {
+    /// Borrow `transport` (bound to app `node`) as a BareBoot host bus.
+    pub fn new(transport: &'a mut HardwareTransport, node: u8) -> Self {
+        Self { transport, node }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl bareboot_client::HostBus for BarebootBusRef<'_> {
+    fn exchange(
+        &mut self,
+        _frame: &[u8],
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, bareboot_client::HostError> {
+        let _ = (self.transport, self.node);
+        Err(bareboot_client::HostError(
+            "shared bareboot handoff requires a Linux physical transport".to_string(),
+        ))
+    }
+}
+
+/// Owned wrapper marking a [`HardwareTransport`] as the single handle
+/// shared between `barefoc-master` polling and `bareboot-client`
+/// flashing across an app -> bootloader -> app update.
+///
+/// Upstream: `bareBoot/host/bareboot-client/src/flash_runner.rs`
+/// (`run_flash`), `barefoc-master/src/client.rs` (`ControlTableClient`).
+pub struct SharedHostTransport {
+    inner: HardwareTransport,
+}
+
+impl SharedHostTransport {
+    /// Wrap an already-opened transport as the shared handoff handle.
+    pub fn new(inner: HardwareTransport) -> Self {
+        Self { inner }
+    }
+
+    /// Borrow the wrapped transport for `barefoc-master` register access.
+    pub fn transport_mut(&mut self) -> &mut HardwareTransport {
+        &mut self.inner
+    }
+
+    /// Consume the wrapper and return the (still open) transport.
+    pub fn into_inner(self) -> HardwareTransport {
+        self.inner
+    }
+
+    /// Flash `firmware` through BareBoot on this same handle: enter
+    /// BareBoot on `node`, stream the image via
+    /// [`BarebootBusRef`], and leave the handle open for the caller's
+    /// reconnect poll.
+    pub fn flash_via_bareboot<P, L>(
+        &mut self,
+        node: u8,
+        firmware: &[u8],
+        tries: usize,
+        on_progress: P,
+        on_log: L,
+    ) -> Result<(), String>
+    where
+        P: FnMut(u8),
+        L: FnMut(String),
+    {
+        // Borrowed adapter: `run_flash` consumes the adapter, so the
+        // borrow ends before the caller resumes app polling on `inner`.
+        enter_bareboot_via(&mut self.inner, node).map_err(|e| format!("enter_bareboot: {e}"))?;
+        let bus = BarebootBusRef::new(&mut self.inner, node);
+        bareboot_client::run_flash(bus, firmware, tries, true, on_progress, on_log)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -988,6 +1437,8 @@ pub enum HardwareTransport {
     I3c(LinuxI3cTransport),
     #[cfg(target_os = "linux")]
     Can(LinuxSocketCanTransport),
+    #[cfg(target_os = "linux")]
+    UartMultibus(LinuxUartMultibusTransport),
     #[cfg(not(target_os = "linux"))]
     Unsupported,
 }
@@ -1005,6 +1456,8 @@ impl Transport for HardwareTransport {
             Self::I3c(t) => t.write(node, reg, bytes),
             #[cfg(target_os = "linux")]
             Self::Can(t) => t.write(node, reg, bytes),
+            #[cfg(target_os = "linux")]
+            Self::UartMultibus(t) => t.write(node, reg, bytes),
             #[cfg(not(target_os = "linux"))]
             Self::Unsupported => {
                 let _ = (node, reg, bytes);
@@ -1023,6 +1476,8 @@ impl Transport for HardwareTransport {
             Self::I3c(t) => t.read(node, reg, out),
             #[cfg(target_os = "linux")]
             Self::Can(t) => t.read(node, reg, out),
+            #[cfg(target_os = "linux")]
+            Self::UartMultibus(t) => t.read(node, reg, out),
             #[cfg(not(target_os = "linux"))]
             Self::Unsupported => {
                 let _ = (node, reg, out);
@@ -1041,11 +1496,243 @@ impl Transport for HardwareTransport {
             Self::I3c(t) => t.send_packet(packet),
             #[cfg(target_os = "linux")]
             Self::Can(t) => t.send_packet(packet),
+            #[cfg(target_os = "linux")]
+            Self::UartMultibus(t) => t.send_packet(packet),
             #[cfg(not(target_os = "linux"))]
             Self::Unsupported => {
                 let _ = packet;
                 Err(TransportError::Protocol("hardware transport unavailable on this target"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    type Events = Rc<RefCell<Vec<String>>>;
+
+    /// In-memory `barefoc_master::Transport` recording every transaction
+    /// into a shared event log so tests can assert cross-transport ordering.
+    struct MockTransport {
+        regs: HashMap<u16, Vec<u8>>,
+        events: Events,
+        fail_first_write: bool,
+    }
+
+    impl MockTransport {
+        fn new(events: Events) -> Self {
+            Self {
+                regs: HashMap::new(),
+                events,
+                fail_first_write: false,
+            }
+        }
+    }
+
+    impl Transport for MockTransport {
+        type Error = String;
+
+        fn write(
+            &mut self,
+            _node: u8,
+            reg: u16,
+            bytes: &[u8],
+        ) -> Result<(), TransportError<Self::Error>> {
+            self.events
+                .borrow_mut()
+                .push(format!("app write reg=0x{reg:03X} bytes={bytes:?}"));
+            if self.fail_first_write {
+                self.fail_first_write = false;
+                return Err(TransportError::Bus("mock nack".to_string()));
+            }
+            self.regs.insert(reg, bytes.to_vec());
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            _node: u8,
+            reg: u16,
+            out: &mut [u8],
+        ) -> Result<(), TransportError<Self::Error>> {
+            self.events
+                .borrow_mut()
+                .push(format!("app read reg=0x{reg:03X}"));
+            if let Some(stored) = self.regs.get(&reg) {
+                let n = stored.len().min(out.len());
+                out[..n].copy_from_slice(&stored[..n]);
+            }
+            Ok(())
+        }
+    }
+
+    /// `bareboot_client::HostBus` over the simulated in-memory bootloader,
+    /// logging every exchange into the same event log as the app transport.
+    struct MockBus {
+        events: Events,
+        inner: bareboot_client::InMemoryBus,
+    }
+
+    impl bareboot_client::HostBus for MockBus {
+        fn exchange(
+            &mut self,
+            frame: &[u8],
+            timeout: std::time::Duration,
+        ) -> Result<Vec<u8>, bareboot_client::HostError> {
+            self.events
+                .borrow_mut()
+                .push(format!("flash exchange len={}", frame.len()));
+            self.inner.exchange(frame, timeout)
+        }
+    }
+
+    #[test]
+    fn handoff_enters_bareboot_flashes_and_reconnects_on_same_transport() {
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let mut transport = MockTransport::new(events.clone());
+        // 128-byte image -> two 64-byte blocks on the simulated bootloader.
+        let firmware = vec![0xAAu8; 128];
+
+        run_bareboot_handoff(
+            &mut transport,
+            7,
+            &firmware,
+            5,
+            |_t: &mut MockTransport| MockBus {
+                events: events.clone(),
+                inner: bareboot_client::InMemoryBus::new_simulated(),
+            },
+            |_| {},
+            |_| {},
+        )
+        .expect("handoff flash should succeed on the simulated bootloader");
+
+        // Reconnect poll on the *same* transport instance after flashing.
+        let mut model = [0u8; 2];
+        transport
+            .read(7, crate::engine::registers::REG_CMD_REBOOT_BOOTLOADER, &mut model)
+            .unwrap();
+        assert_eq!(model[0], barefoc_registers::CMD_BOOTLOADER_REBOOT);
+
+        let log = events.borrow();
+        // 1. Entry write happens before any flash traffic.
+        assert!(
+            log[0].contains("app write reg=0x00B"),
+            "first event must be the bootloader entry write, got: {}",
+            log[0]
+        );
+        assert!(log[0].contains("[1]"), "entry value 0x01, got: {}", log[0]);
+        let first_flash = log
+            .iter()
+            .position(|e| e.starts_with("flash exchange"))
+            .expect("flash exchanges recorded");
+        assert!(first_flash > 0, "entry precedes flash traffic");
+        // 2. Reconnect read is last, on the same mock transport.
+        assert_eq!(
+            log.last().unwrap(),
+            "app read reg=0x00B",
+            "reconnect poll must reuse the same transport, log: {log:?}"
+        );
+    }
+
+    #[test]
+    fn enter_bareboot_falls_back_to_reboot_cmd_register() {
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let mut transport = MockTransport::new(events);
+        transport.fail_first_write = true;
+
+        enter_bareboot_via(&mut transport, 3).expect("fallback entry write succeeds");
+        assert_eq!(
+            transport.regs.get(&crate::engine::registers::REG_REBOOT_CMD),
+            Some(&vec![barefoc_registers::CMD_REBOOT_BOOTLOADER]),
+            "0x122 fallback must carry value 0xF0"
+        );
+    }
+
+    #[test]
+    fn handoff_failure_still_leaves_transport_usable() {
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let mut transport = MockTransport::new(events.clone());
+        let firmware = vec![0x55u8; 64];
+
+        let result = run_bareboot_handoff(
+            &mut transport,
+            1,
+            &firmware,
+            2,
+            |_t: &mut MockTransport| MockBus {
+                events: events.clone(),
+                // No auto-respond and no queued replies: CONNECT times out.
+                inner: bareboot_client::InMemoryBus::new(),
+            },
+            |_| {},
+            |_| {},
+        );
+        let err = result.expect_err("unresponsive bootloader must fail the handoff");
+        assert!(err.contains("connect"), "error names connect: {err}");
+
+        // The app transport handle is still alive and readable afterwards.
+        let mut buf = [0u8; 1];
+        transport
+            .read(1, crate::engine::registers::REG_CMD_REBOOT_BOOTLOADER, &mut buf)
+            .unwrap();
+        assert_eq!(buf[0], barefoc_registers::CMD_BOOTLOADER_REBOOT);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod can_framing_tests {
+    use super::*;
+    use barefoc_multibus::servo_protocol::{
+        StreamingServoParser, INST_READ, INST_WRITE,
+    };
+
+    #[test]
+    fn data_ids_match_katapult_convention() {
+        assert_eq!(can_data_ids(0x40), (0x180, 0x181));
+        assert_eq!(can_data_ids(0x00), (0x100, 0x101));
+        assert_eq!(can_data_ids(0x7F), (0x1FE, 0x1FF));
+    }
+
+    #[test]
+    fn encoded_request_round_trips_through_device_parser() {
+        let mut frame = [0u8; 32];
+        let n = encode_dxl2_request(0x40, INST_WRITE, &[0x08, 0x00, 1, 2, 3], &mut frame).unwrap();
+        let mut parser = StreamingServoParser::<64>::new();
+        let mut packet = None;
+        for &b in &frame[..n] {
+            packet = packet.or_else(|| parser.parse_byte(b));
+        }
+        let packet = packet.expect("device parser accepts host request");
+        assert_eq!(packet.id, 0x40);
+        assert_eq!(packet.instruction, INST_WRITE);
+        assert_eq!(packet.params(), &[0x08, 0x00, 1, 2, 3]);
+    }
+
+    #[test]
+    fn read_request_carries_address_and_length() {
+        let mut frame = [0u8; 32];
+        let params = [0x08u8, 0x00, 0x04, 0x00];
+        let n = encode_dxl2_request(0x41, INST_READ, &params, &mut frame).unwrap();
+        let mut parser = StreamingServoParser::<64>::new();
+        let mut packet = None;
+        for &b in &frame[..n] {
+            packet = packet.or_else(|| parser.parse_byte(b));
+        }
+        let packet = packet.expect("device parser accepts read request");
+        assert_eq!(packet.id, 0x41);
+        assert_eq!(packet.instruction, INST_READ);
+        assert_eq!(packet.params(), &params);
+    }
+
+    #[test]
+    fn short_output_buffer_is_rejected() {
+        let mut tiny = [0u8; 4];
+        assert!(encode_dxl2_request(0x40, INST_WRITE, &[0; 8], &mut tiny).is_none());
     }
 }
