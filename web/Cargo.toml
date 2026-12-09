@@ -1,0 +1,23 @@
+[package]
+name = "bareconfig-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "WebAssembly (Trunk) frontend for the bareConfig workbench"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bareconfig-gui.workspace = true
+eframe.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+console_error_panic_hook.workspace = true
+
+[[bin]]
+name = "bareconfig-web"
+path = "src/main.rs"
+
+[lints]
+workspace = true

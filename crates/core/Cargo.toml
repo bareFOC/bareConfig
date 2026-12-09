@@ -1,0 +1,33 @@
+[package]
+name = "bareconfig-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Shared transport, worker and board-discovery layer for bareConfig"
+
+[dependencies]
+barefoc-master.workspace = true
+bareboot-client.workspace = true
+bareboot-engine.workspace = true
+bareboot-protocol.workspace = true
+bare-bsp.workspace = true
+bare-commons.workspace = true
+barefoc-multibus.workspace = true
+barefoc-registers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+
+[lints]
+workspace = true

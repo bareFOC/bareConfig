@@ -1,0 +1,23 @@
+[package]
+name = "bareconfig-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Model Context Protocol server (stdio + HTTP/SSE) for bareConfig"
+
+[dependencies]
+bareconfig-core.workspace = true
+barefoc-master.workspace = true
+bareboot-client.workspace = true
+bareboot-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "bareconfig-mcp"
+path = "src/bin/bareconfig-mcp.rs"
+
+[lints]
+workspace = true

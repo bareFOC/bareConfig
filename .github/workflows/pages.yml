@@ -66,13 +66,13 @@ jobs:
         uses: taiki-e/install-action@trunk
 
       - name: Build WASM bundle with Trunk
-        working-directory: bareFOC/bareConfig
+        working-directory: bareFOC/bareConfig/web
         run: trunk build --release
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: bareFOC/bareConfig/dist
+          path: bareFOC/bareConfig/web/dist
 
   deploy:
     environment:

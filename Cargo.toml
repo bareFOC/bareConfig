@@ -1,36 +1,35 @@
-[package]
-name = "bareconfig"
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/cli", "web"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Cross-platform graphical workbench for BareFOC and BareBoot motor control hardware"
+repository = "https://github.com/bareFOC/bareConfig"
+rust-version = "1.75"
 
-[dependencies]
+[workspace.dependencies]
+# GUI stack (only bareconfig-gui pulls these).
+egui = "0.36.2"
+eframe = { version = "0.36.2", default-features = false, features = ["default", "glow"] }
+egui_plot = "0.37"
+egui_extras = { version = "0.36.2", features = ["svg"] }
 craft-ui = "1.4.7"
 craft-settings = "1.4.7"
 craft-atomic = "1.4.7"
-egui = "0.36.2"
-egui_plot = "0.37"
-egui_extras = { version = "0.36.2", features = ["svg"] }
-eframe = { version = "0.36.2", default-features = false, features = ["default", "glow"] }
+
+# Shared primitives.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
-bareboot-client = { path = "../bareBoot/host/bareboot-client" }
-bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
-bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
-bare-bsp = { path = "../bare-bsp", features = ["foc"] }
-bare-commons = { path = "../bare-commons" }
-barefoc-master = { path = "../barefoc-master" }
-barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false }
-barefoc-registers = { path = "../barefoc-registers" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm-only dependencies (target-gated by the consuming crate).
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
     "Window",
     "Document",
@@ -54,12 +53,23 @@ web-sys = { version = "0.3", features = [
     "BlobPropertyBag",
     "Url",
 ] }
-js-sys = "0.3"
-console_error_panic_hook = "0.1"
 
-[target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
-ndk = "0.9"
+# In-repo crates.
+bareconfig-core = { path = "crates/core" }
+bareconfig-mcp = { path = "crates/mcp" }
+bareconfig-gui = { path = "crates/gui" }
 
-[lints]
-rust.unsafe_code = "allow"
+# Sibling BareFOC / BareBoot crates (same relative layout as the umbrella root).
+bareboot-client = { path = "../bareBoot/host/bareboot-client" }
+bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
+bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
+bare-bsp = { path = "../bare-bsp", features = ["foc"] }
+bare-commons = { path = "../bare-commons" }
+barefoc-master = { path = "../barefoc-master" }
+barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false }
+barefoc-registers = { path = "../barefoc-registers" }
+
+# bareConfig is a host workbench: it performs raw OS/device I/O (SocketCAN,
+# serial, WASM interop) in its transport layer.
+[workspace.lints.rust]
+unsafe_code = "allow"

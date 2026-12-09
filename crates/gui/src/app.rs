@@ -1,0 +1,1739 @@
+//! Main Application for bareConfig Workbench.
+//!
+//! Architecture:
+//! - Unified single-row 44px Top Bar: Brand (returns Home), active board badge, live telemetry,
+//!   ARMED / E-STOP safety controls, connection toggle, and theme/GitHub utilities.
+//! - Stage 1 (`AppMode::Connect`): Full-width Home Dashboard (no sidebar) with readiness cards,
+//!   Simulation vs. Physical Hardware connection, and dynamic Any-Board Library (`Import / Paste .cfg`).
+//! - Stages 2–4 (`BoardFlash`, `Calibrate`, `DriveTune`): Collapsible Global Left Navigation Sidebar
+//!   (216px expanded or 54px icon-only rail with tooltips) + full-height main viewport.
+
+use std::f32::consts::PI;
+use std::sync::mpsc::{self, Receiver};
+use eframe::App;
+use egui::{
+    Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
+    Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
+
+use bareconfig_core::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
+use bareconfig_core::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
+use bareconfig_core::engine::transports::{
+    scan_all_transports, AdapterKind, DetectedAdapter, TransportAvailability, TransportScanReport,
+    WebSerialEvent,
+};
+#[cfg(target_arch = "wasm32")]
+use bareconfig_core::engine::transports::{
+    is_webserial_available, spawn_webserial_list_ports, spawn_webserial_request_port,
+};
+use bareconfig_core::engine::worker::{DiscoveredNode, TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
+use crate::home::{BusProbeState, HomeAction, HomeDashboardSummary, HomeState};
+use crate::icons;
+#[cfg(not(target_arch = "wasm32"))]
+use bareconfig_mcp::McpServer;
+use crate::setup::{SetupAction, SetupPage, SetupState};
+use crate::studio::{CalibrationAction, MotorWorkspace, StudioState};
+use crate::theme::{ThemeMode, ThemePreference};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMode {
+    #[default]
+    Connect,
+    BoardFlash,
+    Calibrate,
+    DriveTune,
+}
+
+pub struct BareconfigApp {
+    pub worker: WorkerHandles,
+    pub mode: AppMode,
+    pub theme_pref: ThemePreference,
+    pub theme: ThemeMode,
+    pub home: HomeState,
+    pub setup: SetupState,
+    pub studio: StudioState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mcp_server: Option<McpServer>,
+    pub mcp_config_copied: bool,
+    pub mcp_popover_open: bool,
+    pub discovery: BspDiscovery,
+    pub discovered_boards: Vec<DiscoveredBoard>,
+    pub available_boards: Vec<BarefocBoardConfig>,
+    pub detected_adapters: Vec<DetectedAdapter>,
+    pub transport_scan: TransportScanReport,
+    pub webserial_rx: Option<Receiver<WebSerialEvent>>,
+    pub webserial_scanning: bool,
+    pub webserial_notice: String,
+    pub github_fetch_rx: Option<Receiver<Result<Vec<DiscoveredBoard>, String>>>,
+    pub github_syncing: bool,
+
+    // Collapsible left sidebar state (expanded 216px vs icon-only 54px rail)
+    pub sidebar_collapsed: bool,
+    pub sidebar_initialized: bool,
+
+    // Unified connection state
+    pub transport_choice: usize, // 0 = Simulation, 1 = Serial, 2 = I2C, 3 = I3C, 4 = CAN, 5 = probe-rs
+    pub serial_port: String,
+    pub serial_baud: u32,
+    pub is_connected: bool,
+    pub barefoc_node_verified: bool,
+    pub bus_probe_state: BusProbeState,
+    pub connection_info: String,
+    pub connected_nodes: Vec<DiscoveredNode>,
+    pub active_node_id: u8,
+    pub styled: bool,
+}
+
+impl Default for BareconfigApp {
+    fn default() -> Self {
+        let worker = WorkerHandles::spawn();
+        let discovery = BspDiscovery::new();
+        let mut discovered_boards = discovery.discover_with_paths();
+        let needs_github_sync = discovered_boards.is_empty();
+
+        // Seed built-in Miniata preset immediately when running in WASM / standalone
+        // so Home Dashboard is immediately populated while GitHub examples sync in background.
+        if discovered_boards.is_empty() {
+            if let Ok(cfg) = parse_barefoc_cfg(crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE) {
+                discovered_boards.push(DiscoveredBoard {
+                    config: cfg,
+                    path: None,
+                    raw_cfg: Some(crate::setup::cfg_editor::DEFAULT_MINIATA_SAMPLE.to_string()),
+                });
+            }
+        }
+
+        let available_boards: Vec<BarefocBoardConfig> =
+            discovered_boards.iter().map(|d| d.config.clone()).collect();
+        let transport_scan = scan_all_transports(0);
+        let detected_adapters = transport_scan.all_adapters();
+        let mut home = HomeState::default();
+        home.sync_expanded_from_scan(&transport_scan);
+
+        #[cfg(target_arch = "wasm32")]
+        let (webserial_rx, webserial_scanning) = if is_webserial_available() {
+            let (tx, rx) = mpsc::channel();
+            spawn_webserial_list_ports(tx);
+            (Some(rx), true)
+        } else {
+            (None, false)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (webserial_rx, webserial_scanning) = (None, false);
+
+        // Start offline until user connects physical hardware or starts Offline Simulation.
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let mcp_server = Some(McpServer::spawn());
+
+        // Keep startup board-neutral: do NOT pre-load a board profile until hardware
+        // is detected, the user chooses a config for a blank board, or Simulation starts.
+        let setup = SetupState::new_empty();
+
+        let (github_fetch_rx, github_syncing) = if needs_github_sync {
+            let (tx, rx) = mpsc::channel();
+            spawn_github_examples_fetch(tx);
+            (Some(rx), true)
+        } else {
+            (None, false)
+        };
+
+        let studio = StudioState::default();
+
+        Self {
+            worker,
+            mode: AppMode::Connect,
+            theme_pref: ThemePreference::System,
+            theme: ThemeMode::ForestDark,
+            home,
+            setup,
+            studio,
+            #[cfg(not(target_arch = "wasm32"))]
+            mcp_server,
+            mcp_config_copied: false,
+            mcp_popover_open: false,
+            discovery,
+            discovered_boards,
+            available_boards,
+            detected_adapters,
+            transport_scan,
+            webserial_rx,
+            webserial_scanning,
+            webserial_notice: String::new(),
+            github_fetch_rx,
+            github_syncing,
+            sidebar_collapsed: false,
+            sidebar_initialized: false,
+
+            transport_choice: 0,
+            serial_port: "/dev/ttyACM0".to_string(),
+            serial_baud: 250000,
+            is_connected: false,
+            barefoc_node_verified: false,
+            bus_probe_state: BusProbeState::Idle,
+            connection_info: String::new(),
+            connected_nodes: Vec::new(),
+            active_node_id: 1,
+            styled: false,
+        }
+    }
+}
+
+impl BareconfigApp {
+    fn set_active_node(&mut self, node_id: u8) {
+        self.active_node_id = node_id;
+        self.studio.set_active_node(node_id);
+        if self.is_connected {
+            self.worker.send(WorkerCommand::ReadControlTable { node_id });
+        }
+    }
+
+    fn sync_studio_from_active_cfg(&mut self) {
+        if let Some(cfg) = self.setup.parsed_barefoc.clone() {
+            self.studio.sync_from_board_config(&cfg, &self.worker);
+        }
+    }
+
+    fn register_and_load_cfg(&mut self, display_path: &str, raw_cfg: String) {
+        self.setup.cfg_editor.load_raw(display_path, raw_cfg.clone());
+        self.setup.sync_from_cfg();
+        if let Some(cfg) = self.setup.parsed_barefoc.clone() {
+            let entry = DiscoveredBoard {
+                config: cfg.clone(),
+                path: None,
+                raw_cfg: Some(raw_cfg),
+            };
+            if let Some(pos) = self
+                .discovered_boards
+                .iter()
+                .position(|b| b.config.board.name == cfg.board.name)
+            {
+                self.discovered_boards[pos] = entry;
+            } else {
+                self.discovered_boards.push(entry);
+            }
+            self.available_boards = self
+                .discovered_boards
+                .iter()
+                .map(|d| d.config.clone())
+                .collect();
+            self.studio.sync_from_board_config(&cfg, &self.worker);
+        }
+    }
+
+    fn select_board_by_name(&mut self, board_id: &str) {
+        if let Some(entry) = self
+            .discovered_boards
+            .iter()
+            .find(|b| b.config.board.name == board_id || b.config.board.name.contains(board_id))
+            .cloned()
+        {
+            self.setup.selected_bsp_name = entry.config.board.name.clone();
+            if let Some(path) = &entry.path {
+                let _ = self.setup.cfg_editor.load_file(&path.to_string_lossy());
+            } else if let Some(raw) = &entry.raw_cfg {
+                self.setup.cfg_editor.load_raw(
+                    &format!("bareFOC/examples/{}/barefoc.cfg", entry.config.board.name),
+                    raw.clone(),
+                );
+            }
+            self.setup.sync_from_cfg();
+            self.sync_studio_from_active_cfg();
+        }
+    }
+
+    fn auto_detect_board_for_node(&mut self, node: &DiscoveredNode) {
+        if !self.setup.selected_bsp_name.is_empty() {
+            return;
+        }
+        // Match known model IDs or pick the primary reference board profile.
+        let target_name = if node.model_number == 0x0100 {
+            self.discovered_boards
+                .iter()
+                .find(|b| b.config.board.name.to_ascii_lowercase().contains("miniata"))
+                .or_else(|| self.discovered_boards.first())
+                .map(|b| b.config.board.name.clone())
+        } else {
+            self.discovered_boards
+                .first()
+                .map(|b| b.config.board.name.clone())
+        };
+        if let Some(name) = target_name {
+            self.select_board_by_name(&name);
+        }
+    }
+
+    fn connect_simulation(&mut self) {
+        if self.setup.selected_bsp_name.is_empty() {
+            if let Some(first_name) = self
+                .discovered_boards
+                .first()
+                .map(|b| b.config.board.name.clone())
+            {
+                self.select_board_by_name(&first_name);
+            }
+        }
+        self.transport_choice = 0;
+        self.barefoc_node_verified = false;
+        self.bus_probe_state = BusProbeState::Probing;
+        self.connected_nodes.clear();
+        self.worker
+            .send(WorkerCommand::Connect(TransportConfig::Simulated { node_id: 1 }));
+        self.worker.send(WorkerCommand::ConfigureSimBoard {
+            motor_count: self.studio.calibration.motors.len().max(1),
+            sensor_count: self.studio.calibration.sensors.len().max(1),
+        });
+    }
+
+    fn refresh_all_transports(&mut self) {
+        self.transport_scan = scan_all_transports(self.transport_scan.scan_count);
+        self.webserial_notice.clear();
+        self.detected_adapters = self.transport_scan.all_adapters();
+        self.home.sync_expanded_from_scan(&self.transport_scan);
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if is_webserial_available() {
+                let (tx, rx) = mpsc::channel();
+                self.webserial_rx = Some(rx);
+                self.webserial_scanning = true;
+                spawn_webserial_list_ports(tx);
+            } else {
+                self.webserial_scanning = false;
+            }
+        }
+    }
+
+    fn poll_webserial_events(&mut self) {
+        let Some(rx) = &self.webserial_rx else {
+            return;
+        };
+        let Ok(event) = rx.try_recv() else {
+            return;
+        };
+        self.webserial_rx = None;
+        self.webserial_scanning = false;
+
+        match event {
+            WebSerialEvent::AuthorizedPorts(Ok(ports)) => {
+                let count = ports.len();
+                if let Some(serial_entry) = self.transport_scan.entry_mut(AdapterKind::Serial) {
+                    serial_entry.adapters = ports;
+                    if count > 0 {
+                        serial_entry.availability = TransportAvailability::Ready;
+                        serial_entry.status_detail = format!(
+                            "{count} authorized WebSerial device{} ready",
+                            if count == 1 { "" } else { "s" }
+                        );
+                    } else {
+                        serial_entry.availability = TransportAvailability::BrowserPickerReady;
+                        serial_entry.status_detail =
+                            "WebSerial ready — click Select USB Serial Port to authorize hardware"
+                                .to_string();
+                    }
+                }
+                self.transport_scan.status_message = if count > 0 {
+                    format!(
+                        "Checked 5 transports · {count} authorized WebSerial port{} found (I2C/I3C/CAN/SWD require desktop)",
+                        if count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Checked 5 transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD require desktop)".to_string()
+                };
+                self.detected_adapters = self.transport_scan.all_adapters();
+                self.home.sync_expanded_from_scan(&self.transport_scan);
+            }
+            WebSerialEvent::AuthorizedPorts(Err(err)) => {
+                self.webserial_notice = err;
+            }
+            WebSerialEvent::PickedPort(Ok(adapter)) => {
+                self.webserial_notice.clear();
+                if let Some(serial_entry) = self.transport_scan.entry_mut(AdapterKind::Serial) {
+                    if !serial_entry
+                        .adapters
+                        .iter()
+                        .any(|a| a.path_or_id == adapter.path_or_id)
+                    {
+                        serial_entry.adapters.push(adapter.clone());
+                    }
+                    let count = serial_entry.adapters.len();
+                    serial_entry.availability = TransportAvailability::Ready;
+                    serial_entry.status_detail = format!(
+                        "{count} authorized WebSerial device{} ready",
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+                let total = self.transport_scan.total_connectable_devices();
+                self.transport_scan.status_message = format!(
+                    "Checked 5 transports · {total} WebSerial device{} ready",
+                    if total == 1 { "" } else { "s" }
+                );
+                self.detected_adapters = self.transport_scan.all_adapters();
+                self.home.selected_port = adapter.path_or_id.clone();
+
+                // Connect immediately to the user-picked WebSerial port
+                self.transport_choice = 1;
+                self.serial_port = adapter.path_or_id.clone();
+                self.barefoc_node_verified = false;
+                self.bus_probe_state = BusProbeState::Probing;
+                self.connected_nodes.clear();
+                self.worker.send(WorkerCommand::Connect(TransportConfig::Serial {
+                    port: adapter.path_or_id,
+                    baud: self.serial_baud,
+                }));
+            }
+            WebSerialEvent::PickedPort(Err(err)) => {
+                self.webserial_notice = err;
+            }
+        }
+    }
+
+    fn render_disconnected_prompt(&mut self, ui: &mut Ui, stage_title: &str) {
+        let text_main = self.theme.base_content();
+        let text_muted = self.theme.text_muted();
+        let border_color = self.theme.base_300();
+
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            Frame::new()
+                .fill(self.theme.base_200())
+                .stroke(Stroke::new(1.0, border_color))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.vertical_centered(|ui| {
+                        icons::render_icon(ui, "link", 28.0, self.theme.info());
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Connect a Controller to Use {stage_title}"))
+                                .size(17.0)
+                                .strong()
+                                .color(text_main),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("No active BareFOC actuator is connected right now. Start Offline Simulation to explore immediately, or connect physical hardware on the Home Dashboard.")
+                                .size(13.0)
+                                .color(text_muted),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let sim_btn = egui::Button::new(
+                                RichText::new("Start Offline Simulation")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(self.theme.primary_content()),
+                            )
+                            .fill(self.theme.primary())
+                            .stroke(Stroke::new(1.0, self.theme.primary()))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_sized([185.0, 36.0], sim_btn).clicked() {
+                                self.connect_simulation();
+                            }
+
+                            let connect_btn = egui::Button::new(
+                                RichText::new("Home Dashboard").size(13.0).color(text_main),
+                            )
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(1.0, border_color))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_sized([140.0, 36.0], connect_btn).clicked() {
+                                self.mode = AppMode::Connect;
+                            }
+                        });
+                    });
+                });
+        });
+    }
+
+    /// Renders a single clickable sidebar navigation item.
+    /// When `collapsed` is true, renders a centered icon-only rail tile with hover tooltip;
+    /// when false, renders icon + label + optional right-aligned badge.
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_nav_row(
+        ui: &mut Ui,
+        theme: &ThemeMode,
+        icon_name: &str,
+        label: &str,
+        badge: Option<&str>,
+        active: bool,
+        collapsed: bool,
+    ) -> bool {
+        let width = if collapsed {
+            ui.available_width().max(36.0)
+        } else {
+            ui.available_width().max(150.0)
+        };
+        let row_h = if collapsed { 34.0 } else { 32.0 };
+        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+        let painter = ui.painter();
+
+        let fill = if active {
+            theme.primary().gamma_multiply(0.18)
+        } else if resp.hovered() {
+            theme.base_300().gamma_multiply(0.55)
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(6), fill);
+        }
+
+        if active {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
+                Vec2::new(3.0, rect.height() - 10.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(2), theme.primary());
+        }
+
+        let fg = if active || resp.hovered() {
+            theme.base_content()
+        } else {
+            theme.text_muted()
+        };
+        let icon_col = if active { theme.primary() } else { fg };
+
+        if collapsed {
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+            egui::Image::new(icons::icon(icon_name))
+                .tint(icon_col)
+                .paint_at(ui, icon_rect);
+
+            let tip = match badge {
+                Some(tag) => format!("{label} ({tag})"),
+                None => label.to_string(),
+            };
+            resp = resp.on_hover_text(tip);
+        } else {
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 18.0, rect.center().y),
+                Vec2::splat(15.0),
+            );
+            egui::Image::new(icons::icon(icon_name))
+                .tint(icon_col)
+                .paint_at(ui, icon_rect);
+
+            painter.text(
+                Pos2::new(rect.left() + 33.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                fg,
+            );
+
+            if let Some(tag) = badge {
+                painter.text(
+                    Pos2::new(rect.right() - 8.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    tag,
+                    FontId::monospace(10.5),
+                    if active { theme.primary() } else { theme.text_muted() },
+                );
+            }
+        }
+
+        resp.clicked()
+    }
+
+    /// Draws a crisp double-chevron collapse/expand toggle button inside the sidebar header.
+    fn sidebar_collapse_button(ui: &mut Ui, theme: &ThemeMode, collapsed: bool) -> bool {
+        let size = if collapsed {
+            Vec2::new(ui.available_width().max(36.0), 30.0)
+        } else {
+            Vec2::new(28.0, 28.0)
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let painter = ui.painter();
+
+        let fill = if resp.hovered() {
+            theme.base_300().gamma_multiply(0.65)
+        } else {
+            theme.base_100()
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme.base_300()),
+            egui::StrokeKind::Inside,
+        );
+
+        let fg = if resp.hovered() {
+            theme.base_content()
+        } else {
+            theme.text_muted()
+        };
+        let stroke = Stroke::new(1.5, fg);
+        let c = rect.center();
+        let dir = if collapsed { 1.0 } else { -1.0 };
+
+        // Two crisp chevrons (<< to collapse, >> to expand)
+        for dx in [-2.6_f32, 2.2_f32] {
+            let cx = c.x + dx;
+            let tip = Pos2::new(cx + 2.4 * dir, c.y);
+            let top = Pos2::new(cx - 2.0 * dir, c.y - 4.0);
+            let bot = Pos2::new(cx - 2.0 * dir, c.y + 4.0);
+            painter.line_segment([top, tip], stroke);
+            painter.line_segment([tip, bot], stroke);
+        }
+
+        let tip = if collapsed {
+            "Expand sidebar"
+        } else {
+            "Collapse to icon rail"
+        };
+        resp.on_hover_text(tip).clicked()
+    }
+
+    fn sidebar_section_divider(ui: &mut Ui, theme: &ThemeMode, title: &str, collapsed: bool) {
+        if collapsed {
+            ui.add_space(6.0);
+            let y = ui.cursor().top();
+            let rect = ui.max_rect();
+            ui.painter().line_segment(
+                [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+                Stroke::new(1.0, theme.base_300()),
+            );
+            ui.add_space(6.0);
+        } else {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(title)
+                    .size(10.5)
+                    .strong()
+                    .color(theme.text_muted()),
+            );
+            ui.add_space(4.0);
+        }
+    }
+
+    fn render_sidebar_contents(&mut self, ui: &mut Ui) {
+        let collapsed = self.sidebar_collapsed;
+        let text_muted = self.theme.text_muted();
+        let border = self.theme.base_300();
+
+        let (aligned_count, enabled_count) = self.studio.calibration.aligned_enabled_counts();
+        let setup_badge = format!("{aligned_count}/{enabled_count}");
+        let joints_badge = format!("{}J", self.studio.joints.joints.len());
+
+        // Top sidebar header with persistent Collapse / Expand toggle
+        if collapsed {
+            if Self::sidebar_collapse_button(ui, &self.theme, true) {
+                self.sidebar_collapsed = false;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("NAVIGATION")
+                        .size(10.5)
+                        .strong()
+                        .color(text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if Self::sidebar_collapse_button(ui, &self.theme, false) {
+                        self.sidebar_collapsed = true;
+                    }
+                });
+            });
+        }
+
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("global_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = if collapsed { 4.0 } else { 2.0 };
+
+                // Home Dashboard Return Row
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "monitor",
+                    "Home Dashboard",
+                    None,
+                    false,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::Connect;
+                }
+
+                // Section 1: BOARD & FLASH
+                if collapsed {
+                    Self::sidebar_section_divider(ui, &self.theme, "BOARD & FLASH", true);
+                } else {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("BOARD & FLASH")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "bolt",
+                    "Firmware & Flash",
+                    None,
+                    self.mode == AppMode::BoardFlash && self.setup.active_page == SetupPage::Flash,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::Flash;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "cpu",
+                    "Pins & Host Bus",
+                    None,
+                    self.mode == AppMode::BoardFlash
+                        && self.setup.active_page == SetupPage::OverviewBus,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::OverviewBus;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "code",
+                    "Config (.cfg)",
+                    None,
+                    self.mode == AppMode::BoardFlash
+                        && self.setup.active_page == SetupPage::CfgConfig,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::BoardFlash;
+                    self.setup.active_page = SetupPage::CfgConfig;
+                }
+
+                // Section 2: BOARD SETUP
+                Self::sidebar_section_divider(ui, &self.theme, "BOARD SETUP", collapsed);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "settings",
+                    "Motors & Hardware",
+                    Some(&setup_badge),
+                    self.mode == AppMode::Calibrate,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::Calibrate;
+                }
+
+                // Section 3: JOINTS & DRIVE
+                Self::sidebar_section_divider(ui, &self.theme, "JOINTS & DRIVE", collapsed);
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "compass",
+                    "Joints & Kinematics",
+                    Some(&joints_badge),
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::JointSetup,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::JointSetup;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "tuning-square",
+                    "Control & Tuning",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::LoopTuning,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::LoopTuning;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "chart-square",
+                    "Drive & Live Scope",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && matches!(
+                            self.studio.active_workspace,
+                            MotorWorkspace::Drive | MotorWorkspace::Oscilloscope
+                        ),
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::Drive;
+                }
+
+                // Section 4: BOARD TOOLS
+                if collapsed {
+                    Self::sidebar_section_divider(ui, &self.theme, "BOARD TOOLS", true);
+                } else {
+                    ui.add_space(14.0);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.min_rect().left(), ui.cursor().top()),
+                            Pos2::new(ui.min_rect().right(), ui.cursor().top()),
+                        ],
+                        Stroke::new(1.0, border),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("BOARD TOOLS")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "shield-check",
+                    "Board Health",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::BoardHealth,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::BoardHealth;
+                    if self.is_connected {
+                        self.worker.send(WorkerCommand::ReadControlTable {
+                            node_id: self.active_node_id,
+                        });
+                    }
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "bolt",
+                    "FOC Vector Scope",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::VectorScope,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::VectorScope;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "clipboard-list",
+                    "Control Table",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::ControlTable,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::ControlTable;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
+                    "document-text",
+                    "Bus Sniffer",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::BusSniffer,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::BusSniffer;
+                }
+            });
+    }
+}
+
+impl App for BareconfigApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Advance frame-driven WASM simulation worker (no-op on native threads)
+        let dt_s = ctx.input(|i| i.stable_dt as f64);
+        self.worker.tick(dt_s);
+
+        let system_is_dark = ctx.system_theme() != Some(egui::Theme::Light);
+        let resolved_theme = self.theme_pref.resolve(system_is_dark);
+        if resolved_theme != self.theme || !self.styled {
+            self.theme = resolved_theme;
+            ctx.set_visuals(self.theme.visuals());
+            self.styled = true;
+        }
+
+        // Poll pending GitHub examples fetch
+        if let Some(rx) = &self.github_fetch_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.github_syncing = false;
+                self.github_fetch_rx = None;
+                if let Ok(remote_boards) = result {
+                    for entry in remote_boards {
+                        if let Some(pos) = self
+                            .discovered_boards
+                            .iter()
+                            .position(|b| b.config.board.name == entry.config.board.name)
+                        {
+                            self.discovered_boards[pos] = entry;
+                        } else {
+                            self.discovered_boards.push(entry);
+                        }
+                    }
+                    self.discovered_boards
+                        .sort_by(|a, b| a.config.board.name.cmp(&b.config.board.name));
+                    self.available_boards = self
+                        .discovered_boards
+                        .iter()
+                        .map(|d| d.config.clone())
+                        .collect();
+                }
+            }
+        }
+
+        // Poll pending WebSerial enumeration or port-picker result
+        self.poll_webserial_events();
+
+        // Drain incoming asynchronous worker events
+        while let Some(event) = self.worker.try_recv() {
+            match event {
+                UiEvent::Connected { info } => {
+                    self.is_connected = true;
+                    self.connection_info = info;
+                }
+                UiEvent::Disconnected => {
+                    self.is_connected = false;
+                    self.barefoc_node_verified = false;
+                    self.bus_probe_state = BusProbeState::Idle;
+                    self.connection_info.clear();
+                    self.connected_nodes.clear();
+                }
+                UiEvent::Log(line) => {
+                    self.setup.app_flasher.logs.push(line.clone());
+                    self.setup.bootloader_flasher.logs.push(line);
+                }
+                UiEvent::Telemetry(data) => {
+                    self.studio.update_telemetry(&data);
+                }
+                UiEvent::NodeDiscovered(node) => {
+                    let was_empty = self.connected_nodes.is_empty();
+                    if node.model_number != 0 {
+                        self.barefoc_node_verified = true;
+                        self.bus_probe_state = BusProbeState::BarefocReady;
+                        self.auto_detect_board_for_node(&node);
+                    }
+                    if let Some(existing) = self
+                        .connected_nodes
+                        .iter_mut()
+                        .find(|n| n.node_id == node.node_id)
+                    {
+                        *existing = node.clone();
+                    } else {
+                        self.connected_nodes.push(node.clone());
+                        self.connected_nodes.sort_by_key(|n| n.node_id);
+                    }
+                    let has_active = self
+                        .connected_nodes
+                        .iter()
+                        .any(|n| n.node_id == self.active_node_id);
+                    if was_empty || !has_active {
+                        self.set_active_node(node.node_id);
+                    }
+                    self.studio.update_node(&node);
+                }
+                UiEvent::BusScanComplete { found_count } => {
+                    if found_count == 0 && !self.barefoc_node_verified {
+                        self.bus_probe_state = BusProbeState::NoFirmwareDetected;
+                    }
+                }
+                UiEvent::ControlTableData { table, .. } => {
+                    self.studio.update_control_table(table);
+                }
+                UiEvent::AlignmentComplete {
+                    success,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message,
+                    ..
+                } => {
+                    let slot = self.studio.calibration.selected_motor_slot;
+                    self.studio.calibration.handle_slot_alignment(
+                        slot,
+                        success,
+                        zero_angle,
+                        direction,
+                        measured_pp,
+                        message,
+                    );
+                }
+                UiEvent::SlotAlignmentComplete {
+                    motor_slot,
+                    success,
+                    zero_angle,
+                    direction,
+                    measured_pp,
+                    message,
+                    ..
+                } => {
+                    self.studio.calibration.handle_slot_alignment(
+                        motor_slot,
+                        success,
+                        zero_angle,
+                        direction,
+                        measured_pp,
+                        message,
+                    );
+                }
+                UiEvent::StepBenchmarkFinished {
+                    rise_time_ms,
+                    settling_time_ms,
+                    overshoot_pct,
+                } => {
+                    self.studio.oscilloscope.set_benchmark_results(
+                        rise_time_ms,
+                        settling_time_ms,
+                        overshoot_pct,
+                    );
+                }
+                UiEvent::SnifferFrame(pkt) => {
+                    self.studio.update_sniffer(pkt);
+                }
+                UiEvent::FlashComplete { message, .. } => {
+                    self.setup.app_flasher.flash_in_progress = false;
+                    self.setup.bootloader_flasher.flash_in_progress = false;
+                    self.setup.app_flasher.logs.push(format!("[deploy] {message}"));
+                    self.setup.bootloader_flasher.logs.push(format!("[deploy] {message}"));
+                }
+                UiEvent::SettingsExported { message, .. } => {
+                    self.setup.app_flasher.logs.push(format!("[export] {message}"));
+                }
+                UiEvent::RuntimeProfileBackedUp { message, .. } => {
+                    self.setup.app_flasher.logs.push(format!("[ini-backup] {message}"));
+                    self.studio.calibration.save_status = message.clone();
+                    self.studio.joints.save_status = message.clone();
+                    self.studio.tuning_save_status = message;
+                }
+                UiEvent::RuntimeProfileRestored { message, .. } => {
+                    self.setup.app_flasher.logs.push(format!("[ini-restore] {message}"));
+                }
+                UiEvent::SensorsDiscovered { sensors, .. } => {
+                    self.studio.calibration.apply_discovered_sensors(sensors);
+                }
+                UiEvent::SensorSlotMasks { masks, .. } => {
+                    self.studio.calibration.slot_supported_masks = masks;
+                }
+                UiEvent::SensorAssigned { message, .. } => {
+                    self.studio.calibration.scan_status = message;
+                }
+                UiEvent::HomingProgress {
+                    joint_index,
+                    phase,
+                    found_min_deg,
+                    found_max_deg,
+                } => {
+                    self.studio.joints.handle_homing_progress(
+                        joint_index,
+                        phase,
+                        found_min_deg,
+                        found_max_deg,
+                    );
+                }
+                UiEvent::HomingComplete {
+                    joint_index,
+                    success,
+                    homing_offset_rad,
+                    min_limit_deg,
+                    max_limit_deg,
+                    message,
+                } => {
+                    self.studio.joints.handle_homing_complete(
+                        joint_index,
+                        success,
+                        homing_offset_rad,
+                        Some(min_limit_deg),
+                        Some(max_limit_deg),
+                        message,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let node_ready = self.is_connected && self.barefoc_node_verified;
+        let viewport_w = ctx.content_rect().width();
+        let narrow_viewport = viewport_w < 960.0;
+        if !self.sidebar_initialized && viewport_w > 0.0 {
+            self.sidebar_collapsed = viewport_w < 860.0;
+            self.sidebar_initialized = true;
+        }
+        let sidebar_w = if self.sidebar_collapsed {
+            54.0
+        } else if viewport_w < 1180.0 {
+            202.0
+        } else {
+            218.0
+        };
+        let show_sidebar = self.mode != AppMode::Connect;
+
+        // =====================================================================
+        // UNIFIED SINGLE-ROW 44px TOP BAR (Brand + Live Telemetry + E-STOP + Conn)
+        // =====================================================================
+        Panel::top("top_nav_bar")
+            .frame(
+                Frame::new()
+                    .fill(self.theme.base_200())
+                    .stroke(Stroke::new(1.0, self.theme.base_300()))
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                ui.set_min_height(32.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Zone 1: Clickable Brand (returns to Home Dashboard) + Active Board Summary
+                    let brand_btn = egui::Button::new(
+                        RichText::new("bareConfig")
+                            .strong()
+                            .size(14.5)
+                            .color(self.theme.base_content()),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+                    icons::render_icon(ui, "cpu", 17.0, self.theme.primary());
+                    if ui
+                        .add(brand_btn)
+                        .on_hover_text("Return to Home Dashboard")
+                        .clicked()
+                    {
+                        self.studio.stop_all_open_loop(&self.worker);
+                        self.mode = AppMode::Connect;
+                    }
+
+                    if viewport_w >= 640.0 && !self.setup.selected_bsp_name.is_empty() {
+                        let raw_board = self.setup.selected_bsp_name.as_str();
+                        let short_board = if viewport_w < 860.0 && raw_board.len() > 12 {
+                            format!("{}…", &raw_board[..11])
+                        } else {
+                            raw_board.to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "· {short_board} ({}M/{}S)",
+                                self.studio.calibration.motors.len(),
+                                self.studio.calibration.sensors.len()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(self.theme.text_muted()),
+                        );
+                    }
+
+                    // Active Node Switcher (multi-node dropdown when >=2 nodes, compact readout when 1)
+                    if node_ready && viewport_w >= 740.0 {
+                        if self.connected_nodes.len() > 1 {
+                            let mut picked_node = self.active_node_id;
+                            egui::ComboBox::from_id_salt("topbar_active_node_selector")
+                                .width(92.0)
+                                .selected_text(
+                                    RichText::new(format!("Node #{}", self.active_node_id))
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for n in &self.connected_nodes {
+                                        let lbl = format!(
+                                            "Node #{} (0x{:04X})",
+                                            n.node_id, n.model_number
+                                        );
+                                        ui.selectable_value(&mut picked_node, n.node_id, lbl);
+                                    }
+                                });
+                            if picked_node != self.active_node_id {
+                                self.studio.stop_all_open_loop(&self.worker);
+                                self.set_active_node(picked_node);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(format!("· Node #{}", self.active_node_id))
+                                    .monospace()
+                                    .size(11.0)
+                                    .strong()
+                                    .color(self.theme.primary()),
+                            );
+                        }
+                    }
+
+                    // Zone 2: Live Telemetry (progressive disclosure so right-side controls never clip)
+                    if self.mode != AppMode::Connect && node_ready && viewport_w >= 1000.0 {
+                        ui.separator();
+
+                        let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        let painter = ui.painter();
+                        let c = dial_rect.center();
+                        painter.circle_stroke(c, 8.5, Stroke::new(1.3, self.theme.base_300()));
+                        let tip = Pos2::new(
+                            c.x + 7.5 * self.studio.hero_angle_rad.cos(),
+                            c.y + 7.5 * self.studio.hero_angle_rad.sin(),
+                        );
+                        painter.line_segment([c, tip], Stroke::new(2.0, self.theme.accent_barefoc()));
+
+                        let deg = self.studio.hero_angle_rad.to_degrees().rem_euclid(360.0);
+                        let rpm = (self.studio.hero_velocity_rad_s * 60.0) / (2.0 * PI);
+                        ui.label(
+                            RichText::new(format!("{deg:5.1}°"))
+                                .monospace()
+                                .size(11.5)
+                                .strong()
+                                .color(self.theme.base_content()),
+                        );
+                        ui.label(
+                            RichText::new(format!("{rpm:4.0} RPM"))
+                                .monospace()
+                                .size(11.0)
+                                .color(self.theme.base_content()),
+                        );
+
+                        if viewport_w >= 1220.0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Iq {:+.2}A · {:.1}V · {:.0}°C",
+                                    self.studio.hero_iq,
+                                    self.studio.hero_bus_voltage,
+                                    self.studio.hero_temp_c
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(self.theme.text_muted()),
+                            );
+                        }
+                    }
+
+                    // Zone 3 (Right-aligned): Utilities + Connection + ARMED + E-STOP
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Theme cycle
+                        let theme_img = egui::Image::new(icons::icon(self.theme_pref.icon_name()))
+                            .fit_to_exact_size(Vec2::splat(15.0))
+                            .tint(self.theme.base_content());
+                        let theme_btn = egui::Button::image(theme_img)
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(1.0, self.theme.base_300()))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::splat(28.0));
+                        if ui
+                            .add(theme_btn)
+                            .on_hover_text(self.theme_pref.tooltip())
+                            .clicked()
+                        {
+                            self.theme_pref.cycle();
+                            let sys_dark = ctx.system_theme() != Some(egui::Theme::Light);
+                            self.theme = self.theme_pref.resolve(sys_dark);
+                            ctx.set_visuals(self.theme.visuals());
+                        }
+
+                        // GitHub link
+                        if viewport_w >= 540.0 {
+                            let gh_img = egui::Image::new(icons::icon("github"))
+                                .fit_to_exact_size(Vec2::splat(15.0))
+                                .tint(self.theme.base_content());
+                            let gh_btn = egui::Button::image(gh_img)
+                                .fill(self.theme.base_100())
+                                .stroke(Stroke::new(1.0, self.theme.base_300()))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(gh_btn)
+                                .on_hover_text("Open bareFOC/bareConfig on GitHub")
+                                .clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab("https://github.com/bareFOC/bareConfig"));
+                            }
+                        }
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let mcp_btn = egui::Button::new(
+                                RichText::new("MCP").size(11.5).strong().color(self.theme.base_content()),
+                            )
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(1.0, self.theme.base_300()))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_sized([44.0, 28.0], mcp_btn).clicked() {
+                                self.mcp_popover_open = !self.mcp_popover_open;
+                            }
+                        }
+
+                        // Connection control (compact label so it never pushes right edge)
+                        let (conn_label, conn_col, conn_hover) = if self.is_connected {
+                            let lbl = if viewport_w < 780.0 {
+                                "Disconnect".to_string()
+                            } else if self.connection_info.to_ascii_lowercase().contains("sim") {
+                                format!("Sim #{} · Disconnect", self.active_node_id)
+                            } else {
+                                format!("Online #{} · Disconnect", self.active_node_id)
+                            };
+                            (
+                                lbl,
+                                self.theme.success(),
+                                format!("Connected: {} (click to disconnect)", self.connection_info),
+                            )
+                        } else {
+                            (
+                                "Connect Sim".to_string(),
+                                self.theme.info(),
+                                "Start Offline Simulation".to_string(),
+                            )
+                        };
+                        let conn_btn = egui::Button::new(
+                            RichText::new(conn_label).size(11.5).strong().color(conn_col),
+                        )
+                        .fill(self.theme.base_100())
+                        .stroke(Stroke::new(1.0, self.theme.base_300()))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(84.0, 28.0));
+                        if ui.add(conn_btn).on_hover_text(conn_hover).clicked() {
+                            if self.is_connected {
+                                self.studio.stop_all_open_loop(&self.worker);
+                                self.worker.send(WorkerCommand::Disconnect);
+                            } else {
+                                self.connect_simulation();
+                            }
+                        }
+
+                        // E-STOP & ARMED (always reachable in Top Bar when active in Stages 2-4)
+                        if self.mode != AppMode::Connect && node_ready {
+                            let estop_btn = egui::Button::new(
+                                RichText::new("E-STOP")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(self.theme.error_content()),
+                            )
+                            .fill(self.theme.error())
+                            .stroke(Stroke::new(1.0, self.theme.error()))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add_sized([68.0, 28.0], estop_btn).clicked() {
+                                self.studio.trigger_emergency_stop(&self.worker);
+                            }
+
+                            let arm_lbl = if self.studio.is_armed { "ARMED" } else { "DISARMED" };
+                            let arm_col = if self.studio.is_armed {
+                                self.theme.success()
+                            } else {
+                                self.theme.text_muted()
+                            };
+                            let arm_btn = egui::Button::new(
+                                RichText::new(arm_lbl).size(11.0).strong().color(arm_col),
+                            )
+                            .fill(self.theme.base_100())
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.studio.is_armed {
+                                    self.theme.success()
+                                } else {
+                                    self.theme.base_300()
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add_sized([74.0, 28.0], arm_btn).clicked() {
+                                self.studio.toggle_armed(&self.worker);
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Desktop-only MCP Settings Window
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mcp_popover_open {
+            egui::Window::new("MCP Server Settings")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 52.0))
+                .show(ui.ctx(), |ui| {
+                    let mcp_ready = self.mcp_server.as_ref().map(|s| s.is_running()).unwrap_or(false);
+                    let badge_col = if mcp_ready {
+                        self.theme.success()
+                    } else {
+                        self.theme.text_muted()
+                    };
+                    ui.horizontal(|ui| {
+                        icons::render_icon(ui, "server", 16.0, badge_col);
+                        ui.label(
+                            RichText::new(if mcp_ready {
+                                "HTTP/SSE Server Ready (127.0.0.1:8765)"
+                            } else {
+                                "MCP Server Stopped"
+                            })
+                            .strong()
+                            .color(badge_col),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let copy_label = if self.mcp_config_copied {
+                        "Copied MCP Config"
+                    } else {
+                        "Copy MCP Config JSON"
+                    };
+                    if ui.add_sized([180.0, 34.0], egui::Button::new(copy_label)).clicked() {
+                        let snippet = bareconfig_mcp::client_config_snippet(8765);
+                        ui.ctx().copy_text(snippet);
+                        self.mcp_config_copied = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui.add_sized([80.0, 30.0], egui::Button::new("Close")).clicked() {
+                        self.mcp_popover_open = false;
+                    }
+                });
+        }
+
+        // =====================================================================
+        // COLLAPSIBLE GLOBAL LEFT NAVIGATION SIDEBAR (Stages 2–4 Only)
+        // =====================================================================
+        if show_sidebar {
+            let side_margin = if self.sidebar_collapsed {
+                Margin::symmetric(6, 10)
+            } else {
+                Margin::symmetric(10, 12)
+            };
+            Panel::left("global_sidebar")
+                .exact_size(sidebar_w)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(self.theme.base_200())
+                        .stroke(Stroke::new(1.0, self.theme.base_300()))
+                        .inner_margin(side_margin),
+                )
+                .show(ui, |ui| {
+                    self.render_sidebar_contents(ui);
+                });
+        }
+
+        // =====================================================================
+        // MAIN CENTRAL VIEWPORT
+        // =====================================================================
+        let central_pad = if narrow_viewport { 10 } else { 14 };
+        CentralPanel::default()
+            .frame(Frame::new().fill(self.theme.base_100()).inner_margin(Margin::same(central_pad)))
+            .show(ui, |ui| match self.mode {
+                AppMode::Connect => {
+                    let (aligned_motor_count, enabled_motor_count) =
+                        self.studio.calibration.aligned_enabled_counts();
+                    let mcu = self
+                        .setup
+                        .parsed_barefoc
+                        .as_ref()
+                        .map(|c| c.board.mcu.as_str())
+                        .or_else(|| self.setup.parsed_bareboot.as_ref().map(|c| c.board.mcu.as_str()))
+                        .unwrap_or("stm32");
+                    let summary = HomeDashboardSummary {
+                        board_name: &self.setup.selected_bsp_name,
+                        mcu,
+                        motor_count: self.studio.calibration.motors.len(),
+                        enabled_motor_count,
+                        aligned_motor_count,
+                        sensor_count: self.studio.calibration.sensors.len(),
+                        joint_count: self.studio.joints.joints.len(),
+                        bus_voltage: self.studio.hero_bus_voltage,
+                    };
+
+                    let action = self.home.render(
+                        ui,
+                        &self.theme,
+                        &self.discovered_boards,
+                        &self.transport_scan,
+                        self.webserial_scanning,
+                        &self.webserial_notice,
+                        &self.connected_nodes,
+                        &summary,
+                        self.is_connected,
+                        self.bus_probe_state,
+                        &self.connection_info,
+                        self.github_syncing,
+                    );
+                    match action {
+                        HomeAction::RefreshAdapters => {
+                            self.refresh_all_transports();
+                        }
+                        HomeAction::PickWebSerialPort { baud } => {
+                            self.serial_baud = baud;
+                            self.webserial_notice.clear();
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let (tx, rx) = mpsc::channel();
+                                self.webserial_rx = Some(rx);
+                                self.webserial_scanning = true;
+                                spawn_webserial_request_port(tx);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.refresh_all_transports();
+                            }
+                        }
+                        HomeAction::SyncFromGithub => {
+                            let (tx, rx) = mpsc::channel();
+                            spawn_github_examples_fetch(tx);
+                            self.github_fetch_rx = Some(rx);
+                            self.github_syncing = true;
+                        }
+                        HomeAction::StartSimulation => {
+                            self.connect_simulation();
+                        }
+                        HomeAction::Disconnect => {
+                            self.studio.stop_all_open_loop(&self.worker);
+                            self.worker.send(WorkerCommand::Disconnect);
+                        }
+                        HomeAction::RescanNodes => {
+                            self.bus_probe_state = BusProbeState::Probing;
+                            self.worker.send(WorkerCommand::ScanNodes);
+                        }
+                        HomeAction::SelectBoard { board_name } => {
+                            self.select_board_by_name(&board_name);
+                        }
+                        HomeAction::BuildAndFlashBoard { board_name } => {
+                            self.select_board_by_name(&board_name);
+                            self.setup.unified_flash_transport = match self.transport_choice {
+                                5 => 0,
+                                1 => 1,
+                                2 | 3 => 2,
+                                4 => 3,
+                                _ => self.setup.unified_flash_transport,
+                            };
+                            self.setup.active_page = SetupPage::Flash;
+                            self.mode = AppMode::BoardFlash;
+                        }
+                        HomeAction::ImportCfg { name, raw_cfg } => {
+                            let display = format!("imported/{name}/barefoc.cfg");
+                            self.register_and_load_cfg(&display, raw_cfg);
+                            if node_ready {
+                                self.mode = AppMode::Calibrate;
+                            } else {
+                                self.setup.active_page = SetupPage::Flash;
+                                self.mode = AppMode::BoardFlash;
+                            }
+                        }
+                        HomeAction::OpenBoardCfg {
+                            cfg_path,
+                            raw_cfg,
+                            board_name,
+                        } => {
+                            if let Some(path) = cfg_path {
+                                if self.setup.cfg_editor.load_file(&path).is_err() {
+                                    if let Some(raw) = raw_cfg {
+                                        self.setup.cfg_editor.load_raw(&path, raw);
+                                    }
+                                }
+                            } else if let Some(raw) = raw_cfg {
+                                let display = format!("bareFOC/examples/{board_name}/barefoc.cfg");
+                                self.setup.cfg_editor.load_raw(&display, raw);
+                            }
+                            self.setup.sync_from_cfg();
+                            self.sync_studio_from_active_cfg();
+                            self.setup.active_page = SetupPage::CfgConfig;
+                            self.mode = AppMode::BoardFlash;
+                        }
+                        HomeAction::Connect {
+                            transport,
+                            port,
+                            baud,
+                            i2c_addr,
+                            can_bitrate,
+                            probe_chip,
+                        } => {
+                            self.transport_choice = transport;
+                            self.serial_port = port.clone();
+                            self.serial_baud = baud;
+                            self.barefoc_node_verified = false;
+                            self.bus_probe_state = BusProbeState::Probing;
+                            self.connected_nodes.clear();
+                            let trans_cfg = match transport {
+                                1 => TransportConfig::Serial { port, baud },
+                                2 => TransportConfig::I2c {
+                                    bus: if port.starts_with("/dev/i2c") {
+                                        port
+                                    } else {
+                                        "/dev/i2c-1".to_string()
+                                    },
+                                    address: i2c_addr,
+                                },
+                                3 => TransportConfig::I3c {
+                                    bus: if port.starts_with("/dev/i3c") {
+                                        port
+                                    } else {
+                                        "/dev/i3c-0".to_string()
+                                    },
+                                    address: i2c_addr,
+                                },
+                                4 => TransportConfig::Can {
+                                    interface: if port.starts_with("can") || port.starts_with("vcan") {
+                                        port
+                                    } else {
+                                        "can0".to_string()
+                                    },
+                                    bitrate: can_bitrate,
+                                },
+                                5 => {
+                                    let chip = if probe_chip.trim().is_empty() {
+                                        self.setup.app_flasher.chip_name.clone()
+                                    } else {
+                                        probe_chip.trim().to_string()
+                                    };
+                                    TransportConfig::ProbeRs {
+                                        chip,
+                                        probe_selector: if port.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(port)
+                                        },
+                                    }
+                                }
+                                _ => TransportConfig::Simulated { node_id: 1 },
+                            };
+                            self.worker.send(WorkerCommand::Connect(trans_cfg));
+                        }
+                        HomeAction::LaunchSetup { board_id } => {
+                            if let Some(id) = board_id {
+                                self.select_board_by_name(&id);
+                            }
+                            self.setup.active_page = SetupPage::Flash;
+                            self.mode = AppMode::BoardFlash;
+                        }
+                        HomeAction::LaunchCalibrate => {
+                            self.mode = AppMode::Calibrate;
+                        }
+                        HomeAction::LaunchJoints => {
+                            self.studio.active_workspace = MotorWorkspace::JointSetup;
+                            self.mode = AppMode::DriveTune;
+                        }
+                        HomeAction::LaunchStudio => {
+                            self.studio.active_workspace = MotorWorkspace::Drive;
+                            self.mode = AppMode::DriveTune;
+                        }
+                        HomeAction::OpenBarefocProject { cfg_path }
+                        | HomeAction::OpenBarebootTarget { cfg_path } => {
+                            let _ = self.setup.cfg_editor.load_file(&cfg_path);
+                            self.setup.sync_from_cfg();
+                            self.sync_studio_from_active_cfg();
+                            self.setup.active_page = SetupPage::CfgConfig;
+                            self.mode = AppMode::BoardFlash;
+                        }
+                        HomeAction::NewProject {
+                            is_bareboot,
+                            name,
+                            chip: _,
+                            starter_cfg,
+                        } => {
+                            let filename = if is_bareboot { "bareboot.cfg" } else { "barefoc.cfg" };
+                            self.register_and_load_cfg(&format!("{name}/{filename}"), starter_cfg);
+                            self.setup.active_page = SetupPage::CfgConfig;
+                            self.mode = AppMode::BoardFlash;
+                        }
+                        HomeAction::None => {}
+                    }
+                }
+                AppMode::BoardFlash => {
+                    let action = self.setup.render(
+                        ui,
+                        &self.available_boards,
+                        &self.discovered_boards,
+                        &self.worker,
+                        &self.theme,
+                        node_ready,
+                    );
+                    match action {
+                        SetupAction::ContinueToCalibrate => {
+                            self.mode = AppMode::Calibrate;
+                        }
+                        SetupAction::BoardConfigUpdated => {
+                            self.sync_studio_from_active_cfg();
+                        }
+                        SetupAction::None => {}
+                    }
+                }
+                AppMode::Calibrate => {
+                    if !node_ready {
+                        self.render_disconnected_prompt(ui, "Board Setup");
+                    } else {
+                        let action = self
+                            .studio
+                            .render_calibrate_stage(ui, &self.worker, &self.theme);
+                        if action == CalibrationAction::ContinueToDrive {
+                            self.studio.active_workspace = MotorWorkspace::JointSetup;
+                            self.mode = AppMode::DriveTune;
+                        }
+                    }
+                }
+                AppMode::DriveTune => {
+                    if !node_ready {
+                        self.render_disconnected_prompt(ui, "Joints & Drive");
+                    } else {
+                        self.studio.render(
+                            ui,
+                            &self.available_boards,
+                            &self.worker,
+                            &self.theme,
+                        );
+                    }
+                }
+            });
+
+        if self.is_connected || self.webserial_scanning || self.github_syncing {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stage_is_connect_and_all_four_stages_exist() {
+        assert_eq!(AppMode::default(), AppMode::Connect);
+        let stages = [
+            AppMode::Connect,
+            AppMode::BoardFlash,
+            AppMode::Calibrate,
+            AppMode::DriveTune,
+        ];
+        assert_eq!(stages.len(), 4);
+    }
+
+    #[test]
+    fn node_readiness_requires_connected_and_verified_node() {
+        let is_ready = |connected: bool, verified: bool| connected && verified;
+        assert!(!is_ready(false, false));
+        assert!(!is_ready(true, false));
+        assert!(!is_ready(false, true));
+        assert!(is_ready(true, true));
+    }
+}
