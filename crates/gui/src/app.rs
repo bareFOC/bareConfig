@@ -10,6 +10,7 @@
 
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use eframe::App;
 use egui::{
     Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
@@ -27,10 +28,11 @@ use bareconfig_core::engine::transports::{
     is_webserial_available, spawn_webserial_list_ports, spawn_webserial_request_port,
 };
 use bareconfig_core::engine::worker::{DiscoveredNode, TransportConfig, UiEvent, WorkerCommand, WorkerHandles};
+use bareconfig_core::services::{SessionConfig, SessionEvent, WorkbenchSession};
 use crate::home::{BusProbeState, HomeAction, HomeDashboardSummary, HomeState};
 use crate::icons;
 #[cfg(not(target_arch = "wasm32"))]
-use bareconfig_mcp::McpServer;
+use bareconfig_mcp::{McpServer, DEFAULT_MCP_PORT};
 use crate::setup::{SetupAction, SetupPage, SetupState};
 use crate::studio::{CalibrationAction, MotorWorkspace, StudioState};
 use crate::theme::{ThemeMode, ThemePreference};
@@ -45,6 +47,8 @@ pub enum AppMode {
 }
 
 pub struct BareconfigApp {
+    pub session: Arc<WorkbenchSession>,
+    pub session_rx: Receiver<SessionEvent>,
     pub worker: WorkerHandles,
     pub mode: AppMode,
     pub theme_pref: ThemePreference,
@@ -86,7 +90,9 @@ pub struct BareconfigApp {
 
 impl Default for BareconfigApp {
     fn default() -> Self {
-        let worker = WorkerHandles::spawn();
+        let session = WorkbenchSession::new(SessionConfig::default());
+        let session_rx = session.subscribe();
+        let worker = session.worker_proxy();
         let discovery = BspDiscovery::new();
         let mut discovered_boards = discovery.discover_with_paths();
         let needs_github_sync = discovered_boards.is_empty();
@@ -121,10 +127,15 @@ impl Default for BareconfigApp {
         #[cfg(not(target_arch = "wasm32"))]
         let (webserial_rx, webserial_scanning) = (None, false);
 
-        // Start offline until user connects physical hardware or starts Offline Simulation.
-
+        // Share the live WorkbenchSession with the embedded desktop MCP server so
+        // autonomous agent actions reflect immediately in the GUI.
         #[cfg(not(target_arch = "wasm32"))]
-        let mcp_server = Some(McpServer::spawn());
+        let mcp_server = McpServer::spawn_with_session(
+            Arc::clone(&session),
+            format!("127.0.0.1:{DEFAULT_MCP_PORT}"),
+            None,
+        )
+        .ok();
 
         // Keep startup board-neutral: do NOT pre-load a board profile until hardware
         // is detected, the user chooses a config for a blank board, or Simulation starts.
@@ -141,6 +152,8 @@ impl Default for BareconfigApp {
         let studio = StudioState::default();
 
         Self {
+            session,
+            session_rx,
             worker,
             mode: AppMode::Connect,
             theme_pref: ThemePreference::System,
@@ -182,6 +195,7 @@ impl Default for BareconfigApp {
 impl BareconfigApp {
     fn set_active_node(&mut self, node_id: u8) {
         self.active_node_id = node_id;
+        self.session.set_active_node_id(node_id);
         self.studio.set_active_node(node_id);
         if self.is_connected {
             self.worker.send(WorkerCommand::ReadControlTable { node_id });
@@ -239,6 +253,7 @@ impl BareconfigApp {
             }
             self.setup.sync_from_cfg();
             self.sync_studio_from_active_cfg();
+            let _ = self.session.select_board("gui", &entry.config.board.name);
         }
     }
 
@@ -876,9 +891,9 @@ impl App for BareconfigApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Advance frame-driven WASM simulation worker (no-op on native threads)
+        // Advance shared session (drives WASM sim worker + watchdog; no-op on native pump thread)
         let dt_s = ctx.input(|i| i.stable_dt as f64);
-        self.worker.tick(dt_s);
+        self.session.tick(dt_s);
 
         let system_is_dark = ctx.system_theme() != Some(egui::Theme::Light);
         let resolved_theme = self.theme_pref.resolve(system_is_dark);
@@ -919,8 +934,34 @@ impl App for BareconfigApp {
         // Poll pending WebSerial enumeration or port-picker result
         self.poll_webserial_events();
 
-        // Drain incoming asynchronous worker events
-        while let Some(event) = self.worker.try_recv() {
+        // Drain incoming live WorkbenchSession events (covers both GUI & autonomous MCP actions)
+        let mut pending_events = Vec::new();
+        while let Ok(sev) = self.session_rx.try_recv() {
+            pending_events.push(sev);
+        }
+        for sev in pending_events {
+            let event = match sev {
+                SessionEvent::Worker(ev) => ev,
+                SessionEvent::BoardChanged { board_name } => {
+                    if !self.setup.selected_bsp_name.eq_ignore_ascii_case(&board_name) {
+                        if let Some((_, raw_cfg)) = self.session.active_cfg_text() {
+                            self.register_and_load_cfg(
+                                &format!("bareFOC/examples/{board_name}/barefoc.cfg"),
+                                raw_cfg,
+                            );
+                            self.setup.selected_bsp_name = board_name;
+                        }
+                    }
+                    continue;
+                }
+                SessionEvent::SafetyChanged(safety) => {
+                    if safety.estop_latched || safety.policy.remote_motion_paused {
+                        self.studio.is_armed = false;
+                    }
+                    continue;
+                }
+                SessionEvent::MotorsChanged | SessionEvent::JointsChanged => continue,
+            };
             match event {
                 UiEvent::Connected { info } => {
                     self.is_connected = true;
@@ -1342,6 +1383,11 @@ impl App for BareconfigApp {
                             .corner_radius(CornerRadius::same(5));
                             if ui.add_sized([68.0, 28.0], estop_btn).clicked() {
                                 self.studio.trigger_emergency_stop(&self.worker);
+                                self.session.emergency_stop(
+                                    "gui",
+                                    Some(self.active_node_id),
+                                    "Operator E-STOP pressed in top bar",
+                                );
                             }
 
                             let arm_lbl = if self.studio.is_armed { "ARMED" } else { "DISARMED" };
@@ -1364,6 +1410,9 @@ impl App for BareconfigApp {
                             ))
                             .corner_radius(CornerRadius::same(5));
                             if ui.add_sized([74.0, 28.0], arm_btn).clicked() {
+                                if !self.studio.is_armed {
+                                    let _ = self.session.clear_estop("gui", true);
+                                }
                                 self.studio.toggle_armed(&self.worker);
                             }
                         }
@@ -1371,16 +1420,28 @@ impl App for BareconfigApp {
                 });
             });
 
-        // Desktop-only MCP Settings Window
+        // Desktop-only Autonomous MCP Server & Safety Supervisor Popover
         #[cfg(not(target_arch = "wasm32"))]
         if self.mcp_popover_open {
-            egui::Window::new("MCP Server Settings")
+            egui::Window::new("Autonomous MCP Control Plane")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 52.0))
                 .show(ui.ctx(), |ui| {
-                    let mcp_ready = self.mcp_server.as_ref().map(|s| s.is_running()).unwrap_or(false);
-                    let badge_col = if mcp_ready {
+                    let mcp_ready = self
+                        .mcp_server
+                        .as_ref()
+                        .map(|s| s.is_running())
+                        .unwrap_or(false);
+                    let port = self
+                        .mcp_server
+                        .as_ref()
+                        .map(|s| s.port)
+                        .unwrap_or(DEFAULT_MCP_PORT);
+                    let safety = self.session.safety_status();
+                    let badge_col = if safety.estop_latched {
+                        self.theme.error()
+                    } else if mcp_ready {
                         self.theme.success()
                     } else {
                         self.theme.text_muted()
@@ -1389,29 +1450,87 @@ impl App for BareconfigApp {
                         icons::render_icon(ui, "server", 16.0, badge_col);
                         ui.label(
                             RichText::new(if mcp_ready {
-                                "HTTP/SSE Server Ready (127.0.0.1:8765)"
+                                format!("MCP Ready · 127.0.0.1:{port} (/mcp & /sse)")
                             } else {
-                                "MCP Server Stopped"
+                                "MCP Server Stopped".to_string()
                             })
                             .strong()
                             .color(badge_col),
                         );
                     });
-                    ui.add_space(6.0);
-                    let copy_label = if self.mcp_config_copied {
-                        "Copied MCP Config"
-                    } else {
-                        "Copy MCP Config JSON"
-                    };
-                    if ui.add_sized([180.0, 34.0], egui::Button::new(copy_label)).clicked() {
-                        let snippet = bareconfig_mcp::client_config_snippet(8765);
-                        ui.ctx().copy_text(snippet);
-                        self.mcp_config_copied = true;
-                    }
                     ui.add_space(4.0);
-                    if ui.add_sized([80.0, 30.0], egui::Button::new("Close")).clicked() {
-                        self.mcp_popover_open = false;
+                    ui.label(
+                        RichText::new(format!(
+                            "Remote Clients: {}  ·  Guardrails: {:.1} V / {:.1} A / {:.0} rad/s",
+                            safety.active_remote_clients,
+                            safety.policy.max_voltage_v,
+                            safety.policy.max_current_a,
+                            safety.policy.max_velocity_rad_s
+                        ))
+                        .size(11.5)
+                        .color(self.theme.text_muted()),
+                    );
+                    if safety.motion_lease_active {
+                        ui.label(
+                            RichText::new(format!(
+                                "Active Motion Lease: {:.1}s remaining (auto-disarms on timeout)",
+                                safety.lease_remaining_secs
+                            ))
+                            .size(11.5)
+                            .color(self.theme.warning()),
+                        );
                     }
+                    if safety.estop_latched {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "E-STOP LATCHED: {}",
+                                    safety.estop_reason.as_deref().unwrap_or("Operator latch")
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(self.theme.error()),
+                            );
+                            if ui.button("Clear Latch").clicked() {
+                                let _ = self.session.clear_estop("gui", true);
+                            }
+                        });
+                    }
+                    if let Some(ref action) = safety.last_agent_action {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Last Agent Action: {action}"))
+                                .size(11.0)
+                                .monospace()
+                                .color(self.theme.base_content()),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let pause_lbl = if safety.policy.remote_motion_paused {
+                            "Resume Remote Motion"
+                        } else {
+                            "Pause Remote Motion"
+                        };
+                        if ui.button(pause_lbl).clicked() {
+                            self.session
+                                .set_remote_motion_paused(!safety.policy.remote_motion_paused);
+                        }
+                        let copy_label = if self.mcp_config_copied {
+                            "Copied MCP Config"
+                        } else {
+                            "Copy MCP Config JSON"
+                        };
+                        if ui.button(copy_label).clicked() {
+                            let snippet = bareconfig_mcp::client_config_snippet(port);
+                            ui.ctx().copy_text(snippet);
+                            self.mcp_config_copied = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            self.mcp_popover_open = false;
+                        }
+                    });
                 });
         }
 

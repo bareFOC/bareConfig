@@ -218,6 +218,8 @@ impl StudioState {
     }
 
     pub fn update_control_table(&mut self, table: Vec<u8>) {
+        self.calibration.sync_from_control_table(&table);
+        self.joints.reconcile_with_calibration(&self.calibration);
         self.board_health.sync_from_control_table(&table);
         self.hex_inspector.table_bytes = table;
     }

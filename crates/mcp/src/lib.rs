@@ -1,27 +1,28 @@
-//! Embedded Model Context Protocol (MCP) Server for bareConfig.
+//! # bareconfig-mcp
 //!
-//! Provides dual transports:
-//! - CLI Stdio transport (`bareconfig --mcp`)
-//! - In-app background HTTP/SSE transport on `127.0.0.1:8765`
+//! Headless-first Model Context Protocol (MCP `2025-03-26`) control plane for
+//! `bareConfig`. Shares `Arc<WorkbenchSession>` with the desktop GUI when embedded,
+//! or runs standalone in CI/CD pipelines over `stdio` or Streamable HTTP/SSE with
+//! zero GUI (`egui`/`eframe`) dependencies.
 
+pub mod prompts;
 pub mod protocol;
+pub mod resources;
+pub mod router;
 pub mod server;
 pub mod stdio;
 pub mod tools;
 
-pub use protocol::{JsonRpcRequest, JsonRpcResponse, McpTool, ToolCallResult};
-pub use server::McpServer;
-pub use stdio::{handle_request, run_stdio_server};
-pub use tools::{execute_tool, list_tools};
+pub use router::McpRouter;
+pub use server::{McpServer, DEFAULT_MCP_PORT};
 
-/// Returns standard configuration JSON snippet for MCP clients.
+/// Generates a ready-to-paste MCP client configuration snippet for Streamable HTTP.
 pub fn client_config_snippet(port: u16) -> String {
     serde_json::json!({
         "mcpServers": {
             "bareconfig": {
-                "url": format!("http://127.0.0.1:{port}/sse"),
-                "command": "bareconfig",
-                "args": ["--mcp"]
+                "url": format!("http://127.0.0.1:{port}/mcp"),
+                "sseUrl": format!("http://127.0.0.1:{port}/sse")
             }
         }
     })

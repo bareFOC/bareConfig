@@ -9,7 +9,7 @@ use std::process::Command;
 
 use barefoc_master::{Transport, TransportError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AdapterKind {
     Serial,
     I2c,
@@ -60,14 +60,14 @@ impl AdapterKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DetectedAdapter {
     pub kind: AdapterKind,
     pub label: String,
     pub path_or_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransportAvailability {
     /// One or more physical devices/ports detected and ready to connect.
     Ready,
@@ -81,7 +81,7 @@ pub enum TransportAvailability {
     BrowserUnsupported,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransportProbeEntry {
     pub kind: AdapterKind,
     pub availability: TransportAvailability,
@@ -89,7 +89,7 @@ pub struct TransportProbeEntry {
     pub adapters: Vec<DetectedAdapter>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TransportScanReport {
     pub entries: Vec<TransportProbeEntry>,
     pub scan_count: u32,

@@ -604,9 +604,18 @@ impl JointSetupState {
     }
 
     pub fn motor_conflict_message(&self, cal: &CalibrationState) -> Option<String> {
+        if cal.motors.is_empty() {
+            return Some(
+                "No motors are configured yet. Add at least one motor in Motors & Hardware."
+                    .to_string(),
+            );
+        }
         let enabled_count = cal.enabled_motor_indices().len();
         if enabled_count == 0 {
-            return Some("No motor drivers are enabled in Board Setup. Enable at least one motor driver.".to_string());
+            return Some(
+                "No motors are enabled in Motors & Hardware. Enable at least one motor."
+                    .to_string(),
+            );
         }
         let motor_count = cal.motors.len().max(1);
         let mut claimed_by: Vec<Option<usize>> = vec![None; motor_count];
@@ -1252,10 +1261,10 @@ fn render_joint_builder_pane(
                 );
                 ui.add_space(8.0);
 
-                let combo_motor_w: f32 = 148.0;
+                let combo_motor_w: f32 = 176.0;
                 let motor_label = |m_idx: usize| -> String {
                     if let Some(m) = cal.motors.get(m_idx) {
-                        format!("M{m_idx} · {}", m.name)
+                        format!("M{m_idx} · {} ({})", m.name, m.port_label())
                     } else {
                         format!("M{m_idx}")
                     }

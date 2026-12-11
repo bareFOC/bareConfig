@@ -14,9 +14,12 @@
 
 use std::f32::consts::{PI, TAU};
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, RichText, Stroke, Ui, UiBuilder, Vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
 
 use bareconfig_core::bsp::schema::BarefocBoardConfig;
+use bareconfig_core::bsp::{
+    motor_type_short_name, DriverResourcePool, MotorHardwareAllocation, MAX_LOGICAL_MOTORS,
+};
 use bareconfig_core::engine::registers::{self, MotorType, SensorType};
 use bareconfig_core::engine::worker::{DiscoveredSensorInfo, TelemetryData, WorkerCommand, WorkerHandles};
 use crate::icons;
@@ -168,6 +171,7 @@ pub struct MotorSlotConfig {
     pub runtime_configurable: bool,
     pub half_bridge_count: u8,
     pub has_per_phase_shunts: bool,
+    pub allocation: Option<MotorHardwareAllocation>,
     pub enabled: bool,
     pub cfg_defined: bool,
     pub pole_pairs: u16,
@@ -201,13 +205,20 @@ impl MotorSlotConfig {
     pub fn default_for(slot: usize) -> Self {
         Self {
             slot,
-            name: format!("m{slot}"),
+            name: format!("Motor {}", slot + 1),
             driver_ic: "drv8311".to_string(),
             motor_type: MotorType::Bldc,
             capable_motor_mask: MotorType::Bldc.bit(),
             runtime_configurable: false,
             half_bridge_count: 3,
             has_per_phase_shunts: true,
+            allocation: Some(MotorHardwareAllocation {
+                stage_idx: 0,
+                hb_start: 0,
+                hb_count: 3,
+                port_label: format!("Port {}", slot + 1),
+                motor_type: MotorType::Bldc,
+            }),
             enabled: true,
             cfg_defined: true,
             pole_pairs: 7,
@@ -236,12 +247,34 @@ impl MotorSlotConfig {
         }
     }
 
+    /// Clean user-facing wiring port label (e.g. `"Port A"`, `"Port B"`, `"Port 1"`).
+    pub fn port_label(&self) -> String {
+        self.allocation
+            .as_ref()
+            .map(|a| a.port_label.clone())
+            .unwrap_or_else(|| format!("Port {}", self.slot + 1))
+    }
+
+    /// Applies an automatic `MotorHardwareAllocation` from the board's `DriverResourcePool`.
+    pub fn apply_allocation(&mut self, alloc: MotorHardwareAllocation, pool: &DriverResourcePool) {
+        self.motor_type = alloc.motor_type;
+        if let Some(stage) = pool.stage_for(&alloc) {
+            self.driver_ic = stage.driver_ic.clone();
+            self.capable_motor_mask = stage.capable_motor_mask;
+            self.runtime_configurable = stage.runtime_configurable;
+            self.half_bridge_count = stage.total_half_bridges;
+            self.has_per_phase_shunts = stage.has_per_phase_shunts;
+            self.pwm_frequency_hz = stage.pwm_frequency_hz;
+        }
+        self.allocation = Some(alloc);
+    }
+
     pub fn short_spec_summary(&self) -> String {
         match self.motor_type {
             MotorType::Bldc => format!("BLDC · {} PP", self.pole_pairs),
-            MotorType::Dc => "DC · H-Bridge".to_string(),
+            MotorType::Dc => "DC".to_string(),
             MotorType::Stepper => format!("Stepper · {} stp/rev", self.full_steps_per_rev),
-            MotorType::None => "None (Unassigned)".to_string(),
+            MotorType::None => "Unassigned".to_string(),
         }
     }
 }
@@ -408,9 +441,12 @@ pub struct CalibrationState {
     pub active_node_id: u8,
     pub selected_motor_slot: usize,
     pub right_tab: BoardSetupRightTab,
+    pub driver_pool: DriverResourcePool,
+    pub default_pole_pairs: u16,
     pub motors: Vec<MotorSlotConfig>,
     pub sensors: Vec<LiveSensorChannel>,
     pub show_advanced_driver: bool,
+    pub show_hardware_mapping: bool,
     pub show_sensor_bus_tuning: bool,
 
     // Sensor bus tuning registers (0x54..0x5A)
@@ -470,9 +506,12 @@ impl Default for CalibrationState {
             active_node_id: 1,
             selected_motor_slot: 0,
             right_tab: BoardSetupRightTab::RotorSensor,
+            driver_pool: DriverResourcePool::default_single_bldc(),
+            default_pole_pairs: 7,
             motors: vec![MotorSlotConfig::default_for(0)],
             sensors: vec![LiveSensorChannel::default_for(0)],
             show_advanced_driver: false,
+            show_hardware_mapping: false,
             show_sensor_bus_tuning: false,
             sensor_bus_freq_hz: 1_000_000,
             sensor_range: 0,
@@ -532,88 +571,34 @@ impl CalibrationState {
         self.active_open_loop_motor = None;
         self.active_open_loop_dir = 0;
 
-        // 1. Hydrate Motor Drivers dynamically from `motor_driver_slots()` FIRST
+        // 1. Hydrate the board's underlying DriverResourcePool and pre-populate
+        // logical motors automatically from its stages (fully editable by the user).
+        let pool = DriverResourcePool::from_board_config(cfg);
+        let default_pp = (cfg.defaults.pole_pairs.max(1)) as u16;
+        self.default_pole_pairs = default_pp;
+        self.show_hardware_mapping = false;
+
         let mut motors: Vec<MotorSlotConfig> = Vec::new();
-        let driver_slots = cfg.motor_driver_slots();
-        let default_pp = cfg.defaults.pole_pairs.max(1);
-        for (drv_name, md) in driver_slots {
-            let preset = bare_bsp::lookup_driver_preset(&md.driver_type);
-            let topo_low = md.topology.trim().to_ascii_lowercase();
-            let topo_hint = if topo_low.contains("step") {
-                Some(MotorType::Stepper)
-            } else if topo_low.contains("dc") || topo_low.contains("h_bridge") || topo_low.contains("hbridge") {
-                Some(MotorType::Dc)
-            } else if topo_low.contains("bldc") || topo_low.contains("3phase") || topo_low.contains("foc") {
-                Some(MotorType::Bldc)
-            } else {
-                None
-            };
-
-            let (capable_mask, runtime_cfg, hb_count, has_shunts, default_motor_type) =
-                if let Some(p) = preset {
-                    let chosen = topo_hint
-                        .filter(|ty| p.supports(*ty))
-                        .unwrap_or_else(|| {
-                            if p.supports(MotorType::Bldc) {
-                                MotorType::Bldc
-                            } else if p.supports(MotorType::Dc) {
-                                MotorType::Dc
-                            } else if p.supports(MotorType::Stepper) {
-                                MotorType::Stepper
-                            } else {
-                                MotorType::None
-                            }
-                        });
-                    (
-                        p.capable_motor_mask,
-                        p.runtime_configurable,
-                        p.half_bridge_count,
-                        p.has_per_phase_shunts,
-                        chosen,
-                    )
-                } else {
-                    let inferred = topo_hint.unwrap_or(MotorType::Bldc);
-                    let hb = bare_bsp::fallback_half_bridge_count(
-                        &md.topology,
-                        md.pwm_pin.len(),
-                        md.high_pwm_pin.len() + md.low_pwm_pin.len(),
-                    );
-                    (inferred.bit(), false, hb, true, inferred)
-                };
-
-            let ch_count = md.channel_count().max(1);
-            for ch in 0..ch_count {
+        let mut allocs: Vec<MotorHardwareAllocation> = Vec::new();
+        for stage in &pool.stages {
+            if motors.len() >= MAX_LOGICAL_MOTORS {
+                break;
+            }
+            let preferred = stage.preferred_motor_type;
+            if let Some(alloc) = pool.allocate_best_fit(preferred, &allocs) {
                 let slot = motors.len();
-                let display_name = if ch_count == 1 {
-                    drv_name.to_string()
-                } else {
-                    format!("{drv_name}_ch{ch}")
-                };
                 let mut m = MotorSlotConfig::default_for(slot);
-                m.name = display_name;
-                m.driver_ic = md.driver_type.clone();
-                m.motor_type = default_motor_type;
-                m.capable_motor_mask = capable_mask;
-                m.runtime_configurable = runtime_cfg;
-                m.half_bridge_count = hb_count;
-                m.has_per_phase_shunts = has_shunts;
+                m.name = stage.cfg_name.clone();
+                m.apply_allocation(alloc.clone(), &pool);
                 m.enabled = true;
                 m.cfg_defined = true;
-                m.pole_pairs = default_pp as u16;
-                m.pwm_frequency_hz = if md.pwm_frequency_hz > 0 {
-                    md.pwm_frequency_hz
-                } else {
-                    24_000
-                };
+                m.pole_pairs = default_pp;
                 m.assigned_sensor_slot = None;
+                allocs.push(alloc);
                 motors.push(m);
             }
         }
-        if motors.is_empty() {
-            let mut m = MotorSlotConfig::default_for(0);
-            m.assigned_sensor_slot = None;
-            motors.push(m);
-        }
+        self.driver_pool = pool;
 
         // 2. Hydrate `.cfg` Sensors and classify into `MotorBound` vs `ExternalJoint`
         let mut sensors: Vec<LiveSensorChannel> = Vec::new();
@@ -997,8 +982,282 @@ impl CalibrationState {
 
     pub fn aligned_enabled_counts(&self) -> (usize, usize) {
         let enabled = self.motors.iter().filter(|m| m.enabled).count();
-        let aligned = self.motors.iter().filter(|m| m.enabled && m.align_complete).count();
-        (aligned, enabled)
+        let ready = self
+            .motors
+            .iter()
+            .filter(|m| {
+                m.enabled
+                    && (m.align_complete
+                        || (m.motor_type != MotorType::Bldc && m.motor_type != MotorType::None))
+            })
+            .count();
+        (ready, enabled)
+    }
+
+    /// Snapshot of all current physical port allocations across configured logical motors.
+    pub fn active_allocations(&self) -> Vec<MotorHardwareAllocation> {
+        self.motors
+            .iter()
+            .filter_map(|m| m.allocation.clone())
+            .collect()
+    }
+
+    /// Re-indexes logical motor slot numbers and their MotorBound sensor links after add/remove.
+    fn reindex_motor_slots(&mut self) {
+        for (idx, m) in self.motors.iter_mut().enumerate() {
+            m.slot = idx;
+            if let Some(s_idx) = m.assigned_sensor_slot {
+                if let Some(s) = self.sensors.get_mut(s_idx) {
+                    s.role = SensorRole::MotorBound { motor_slot: idx };
+                }
+            }
+        }
+        if self.motors.is_empty() {
+            self.selected_motor_slot = 0;
+            self.assign_motor_slot = 0;
+        } else {
+            self.selected_motor_slot = self.selected_motor_slot.min(self.motors.len() - 1);
+            self.assign_motor_slot = self.selected_motor_slot;
+        }
+        self.refresh_motor_sensor_labels();
+    }
+
+    /// Syncs hardware capability pool and active logical motors from a live firmware control table.
+    pub fn sync_from_control_table(&mut self, table: &[u8]) {
+        if let Some(live_pool) = DriverResourcePool::from_control_table(table) {
+            if self.driver_pool.stages.is_empty() {
+                self.driver_pool = live_pool;
+            } else {
+                for (i, live_stage) in live_pool.stages.iter().enumerate() {
+                    if let Some(local) = self.driver_pool.stages.get_mut(i) {
+                        if live_stage.capable_motor_mask != 0 {
+                            local.capable_motor_mask = live_stage.capable_motor_mask;
+                        }
+                        if live_stage.total_half_bridges > 0 {
+                            local.total_half_bridges = live_stage.total_half_bridges;
+                        }
+                        local.runtime_configurable = live_stage.runtime_configurable;
+                    }
+                }
+            }
+        }
+
+        if self.dirty {
+            return;
+        }
+        let mut live_types: Vec<MotorType> = Vec::new();
+        let mut any_nonzero = false;
+        for slot in 0..MAX_LOGICAL_MOTORS {
+            let ty = registers::reg_motor_type(slot)
+                .and_then(|off| table.get(off).copied())
+                .and_then(|raw| MotorType::try_from(raw).ok())
+                .unwrap_or(MotorType::None);
+            if ty != MotorType::None {
+                any_nonzero = true;
+                live_types.push(ty);
+            }
+        }
+        if !any_nonzero {
+            return;
+        }
+
+        if live_types.len() == self.motors.len()
+            && live_types
+                .iter()
+                .zip(self.motors.iter())
+                .all(|(&ty, m)| m.motor_type == ty)
+        {
+            return;
+        }
+
+        let mut rebuilt: Vec<MotorSlotConfig> = Vec::new();
+        let mut allocs: Vec<MotorHardwareAllocation> = Vec::new();
+        for (idx, ty) in live_types.into_iter().enumerate() {
+            if let Some(alloc) = self.driver_pool.allocate_best_fit(ty, &allocs) {
+                let mut m = self
+                    .motors
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| MotorSlotConfig::default_for(idx));
+                m.slot = idx;
+                m.apply_allocation(alloc.clone(), &self.driver_pool);
+                m.pole_pairs = self.default_pole_pairs;
+                allocs.push(alloc);
+                rebuilt.push(m);
+            }
+        }
+        if !rebuilt.is_empty() {
+            self.motors = rebuilt;
+            for idx in 0..self.motors.len() {
+                if self.motors[idx].assigned_sensor_slot.is_none() {
+                    let s_slot = self.sensors.len();
+                    if s_slot < 4 {
+                        self.slot_supported_masks[s_slot] = 0x7FFF;
+                    }
+                    self.sensors.push(LiveSensorChannel::new_motor_slot(s_slot, idx));
+                    self.motors[idx].assigned_sensor_slot = Some(s_slot);
+                }
+            }
+            self.reindex_motor_slots();
+        }
+    }
+
+    /// Adds a new logical motor of `motor_type` by automatically claiming a compatible
+    /// physical port from `self.driver_pool`.
+    pub fn add_motor(&mut self, motor_type: MotorType, worker: &WorkerHandles) -> bool {
+        let existing = self.active_allocations();
+        let Some(alloc) = self.driver_pool.allocate_best_fit(motor_type, &existing) else {
+            return false;
+        };
+
+        let slot = self.motors.len();
+        let mut m = MotorSlotConfig::default_for(slot);
+        m.name = format!("Motor {}", slot + 1);
+        m.apply_allocation(alloc.clone(), &self.driver_pool);
+        m.pole_pairs = self.default_pole_pairs;
+        m.enabled = true;
+        m.cfg_defined = false;
+
+        let s_slot = self.sensors.len();
+        if s_slot < 4 {
+            self.slot_supported_masks[s_slot] = 0x7FFF;
+        }
+        self.sensors.push(LiveSensorChannel::new_motor_slot(s_slot, slot));
+        m.assigned_sensor_slot = Some(s_slot);
+
+        let port_label = alloc.port_label.clone();
+        self.motors.push(m);
+        self.selected_motor_slot = slot;
+        self.assign_motor_slot = slot;
+        self.dirty = true;
+        self.save_status = format!(
+            "Added M{slot} ({} · {port_label})",
+            motor_type_short_name(motor_type)
+        );
+        self.refresh_motor_sensor_labels();
+
+        let node_id = self.active_node_id;
+        if let Some(reg_off) = registers::reg_motor_type(slot) {
+            worker.send(WorkerCommand::WriteRegister {
+                node_id,
+                address: reg_off as u16,
+                data: vec![motor_type as u8],
+            });
+        }
+        worker.send(WorkerCommand::SetMotorEnabled {
+            node_id,
+            motor_slot: slot,
+            enabled: true,
+        });
+        worker.send(WorkerCommand::ConfigureSimBoard {
+            motor_count: self.motors.len().max(1),
+            sensor_count: self.sensors.len().max(1),
+        });
+        true
+    }
+
+    /// Removes the logical motor at `slot`, frees its physical port allocation,
+    /// and notifies the controller / simulator.
+    pub fn remove_motor(&mut self, slot: usize, worker: &WorkerHandles) -> bool {
+        if slot >= self.motors.len() {
+            return false;
+        }
+        self.stop_open_loop(worker);
+
+        let removed = self.motors.remove(slot);
+        let removed_port = removed.port_label();
+        let removed_name = removed.name.clone();
+
+        if let Some(s_idx) = removed.assigned_sensor_slot {
+            if s_idx < self.sensors.len()
+                && matches!(self.sensors[s_idx].role, SensorRole::MotorBound { .. })
+            {
+                self.sensors.remove(s_idx);
+                for (i, s) in self.sensors.iter_mut().enumerate() {
+                    s.slot = i;
+                }
+                for m in &mut self.motors {
+                    if let Some(ref mut idx) = m.assigned_sensor_slot {
+                        if *idx > s_idx {
+                            *idx -= 1;
+                        } else if *idx == s_idx {
+                            m.assigned_sensor_slot = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.reindex_motor_slots();
+        self.dirty = true;
+        self.save_status = format!("Removed {removed_name} · freed {removed_port}");
+
+        let node_id = self.active_node_id;
+        for (idx, m) in self.motors.iter().enumerate() {
+            if let Some(reg_off) = registers::reg_motor_type(idx) {
+                worker.send(WorkerCommand::WriteRegister {
+                    node_id,
+                    address: reg_off as u16,
+                    data: vec![m.motor_type as u8],
+                });
+            }
+        }
+        for empty_slot in self.motors.len()..MAX_LOGICAL_MOTORS {
+            if let Some(reg_off) = registers::reg_motor_type(empty_slot) {
+                worker.send(WorkerCommand::WriteRegister {
+                    node_id,
+                    address: reg_off as u16,
+                    data: vec![MotorType::None as u8],
+                });
+            }
+            worker.send(WorkerCommand::SetMotorEnabled {
+                node_id,
+                motor_slot: empty_slot,
+                enabled: false,
+            });
+        }
+        worker.send(WorkerCommand::ConfigureSimBoard {
+            motor_count: self.motors.len().max(1),
+            sensor_count: self.sensors.len().max(1),
+        });
+        true
+    }
+
+    /// Re-allocates an existing motor at `slot` to `new_type` if the board has capacity.
+    pub fn change_motor_type(
+        &mut self,
+        slot: usize,
+        new_type: MotorType,
+        worker: &WorkerHandles,
+    ) -> bool {
+        if slot >= self.motors.len() || self.motors[slot].motor_type == new_type {
+            return false;
+        }
+        let existing = self.active_allocations();
+        let Some(new_alloc) = self.driver_pool.reallocate_motor(slot, new_type, &existing) else {
+            return false;
+        };
+
+        if self.active_open_loop_motor == Some(slot) {
+            self.stop_open_loop(worker);
+        }
+        let port_label = new_alloc.port_label.clone();
+        self.motors[slot].apply_allocation(new_alloc, &self.driver_pool);
+        self.motors[slot].align_complete = false;
+        self.dirty = true;
+        self.save_status = format!(
+            "Switched M{slot} to {} ({port_label})",
+            motor_type_short_name(new_type)
+        );
+
+        if let Some(reg_off) = registers::reg_motor_type(slot) {
+            worker.send(WorkerCommand::WriteRegister {
+                node_id: self.active_node_id,
+                address: reg_off as u16,
+                data: vec![new_type as u8],
+            });
+        }
+        true
     }
 
     pub fn stop_open_loop(&mut self, worker: &WorkerHandles) {
@@ -1052,6 +1311,20 @@ impl CalibrationState {
                 });
             }
         }
+        for empty_slot in self.motors.len()..MAX_LOGICAL_MOTORS {
+            if let Some(reg_off) = registers::reg_motor_type(empty_slot) {
+                worker.send(WorkerCommand::WriteRegister {
+                    node_id,
+                    address: reg_off as u16,
+                    data: vec![MotorType::None as u8],
+                });
+            }
+            worker.send(WorkerCommand::SetMotorEnabled {
+                node_id,
+                motor_slot: empty_slot,
+                enabled: false,
+            });
+        }
         for (slot, s) in self.sensors.iter().enumerate() {
             if !s.cfg_locked {
                 worker.send(WorkerCommand::ConfigureSensorPort {
@@ -1062,7 +1335,6 @@ impl CalibrationState {
                 });
             }
         }
-        // Persist sensor bus tuning registers
         worker.send(WorkerCommand::WriteRegister {
             node_id,
             address: registers::REG_SENSOR_BUS_FREQ_HZ,
@@ -1122,34 +1394,39 @@ pub fn render_calibration(
     let success = theme.success();
     let warning = theme.warning();
 
-    if state.motors.is_empty() {
-        state.motors.push(MotorSlotConfig::default_for(0));
-    }
-    if state.sensors.is_empty() {
-        state.sensors.push(LiveSensorChannel::default_for(0));
-    }
-    if state.selected_motor_slot >= state.motors.len() {
-        state.selected_motor_slot = 0;
+    if !state.motors.is_empty() && state.selected_motor_slot >= state.motors.len() {
+        state.selected_motor_slot = state.motors.len() - 1;
     }
 
     let outer_w = (ui.available_width() - 4.0).max(260.0);
-    let (cal_count, enabled_count) = state.aligned_enabled_counts();
-    let subtitle = format!(
-        "{enabled_count}/{} motors enabled · {cal_count} aligned · Configure drivers, rotor sensors, alignment & external sensors.",
-        state.motors.len()
-    );
+    let (ready_count, enabled_count) = state.aligned_enabled_counts();
+    let any_non_bldc = state
+        .motors
+        .iter()
+        .any(|m| m.motor_type != MotorType::Bldc && m.motor_type != MotorType::None);
+    let ready_word = if any_non_bldc { "ready" } else { "aligned" };
+    let base_subtitle = if state.motors.is_empty() {
+        "No motors configured yet · Add motors using the buttons below.".to_string()
+    } else {
+        format!(
+            "{enabled_count}/{} motors enabled · {ready_count} {ready_word} · Configure motors, shaft encoders & external sensors.",
+            state.motors.len()
+        )
+    };
+    let subtitle = if state.save_status.is_empty() {
+        base_subtitle
+    } else {
+        format!("{base_subtitle} · {}", state.save_status)
+    };
     let save_label = if state.dirty {
         "Save to Board & Profile *"
     } else {
         "Save to Board & Profile"
     };
-    let status_text = state.save_status.clone();
     let mut do_save = false;
     let mut do_continue = false;
 
-    // =========================================================================
-    // UNIFIED WORKSPACE PAGE HEADER (Primary Save Action TOP-RIGHT)
-    // =========================================================================
+    // Keep header height fixed (2 lines) so status updates never cause layout jump.
     ui_kit::workspace_header(
         ui,
         theme,
@@ -1157,11 +1434,7 @@ pub fn render_calibration(
         "settings",
         "Motors & Hardware",
         &subtitle,
-        if status_text.is_empty() {
-            None
-        } else {
-            Some((status_text.as_str(), success))
-        },
+        None,
         |ui| {
             if ui_kit::primary_button(ui, theme, save_label, true).clicked() {
                 do_save = true;
@@ -1181,9 +1454,6 @@ pub fn render_calibration(
 
     ui.add_space(10.0);
 
-    // -------------------------------------------------------------------------
-    // FULL-HEIGHT SCROLLABLE TWO-SECTION WORKSPACE
-    // -------------------------------------------------------------------------
     egui::ScrollArea::vertical()
         .id_salt("board_setup_stacked_scroll")
         .auto_shrink([false, false])
@@ -1191,7 +1461,6 @@ pub fn render_calibration(
             let content_w = (ui.available_width() - 4.0).max(260.0);
             ui.set_max_width(content_w);
 
-            // Dynamic 1..N Motor Rail
             render_motor_channel_rail(
                 state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
                 content_w,
@@ -1199,52 +1468,59 @@ pub fn render_calibration(
 
             ui.add_space(ui_kit::COL_GAP);
 
-            // 2-Pane Split inside Motors & Hardware (single-elevation ui_kit cards):
-            // Left (52%): Driver Enable, Specs, Open-Loop Spin & Auto-Alignment
-            // Right (48%): Selected Motor's Rotor Sensor | Selected Motor's FOC Diagnostics
-            let inner_surface = theme.base_100();
-            ui_kit::two_column_split_with(
-                ui,
-                content_w,
-                0.52,
-                state,
-                |state, ui, left_w| {
-                    ui_kit::section_card(ui, theme, left_w, |ui, _inner_w| {
-                        render_motor_bringup_pane(
-                            state, ui, worker, theme, border, text_main, text_muted, accent,
-                            success, warning,
-                        );
-                    });
-                },
-                |state, ui, right_w| {
-                    ui_kit::section_card(ui, theme, right_w, |ui, _inner_w| {
-                        render_motor_right_header(
-                            state, ui, theme, border, text_main, text_muted, accent,
-                        );
-                        ui.add_space(10.0);
-                        match state.right_tab {
-                            BoardSetupRightTab::RotorSensor => {
-                                render_motor_rotor_sensor_pane(
-                                    state, ui, worker, theme, inner_surface, border, text_main,
-                                    text_muted, accent, success, warning,
-                                );
+            if state.motors.is_empty() {
+                render_empty_motors_card(
+                    state, ui, worker, theme, border, text_main, text_muted, accent, content_w,
+                );
+            } else {
+                let inner_surface = theme.base_100();
+                let mut remove_requested_slot: Option<usize> = None;
+                let selected_slot = state.selected_motor_slot.min(state.motors.len() - 1);
+                ui_kit::two_column_split_with(
+                    ui,
+                    content_w,
+                    0.52,
+                    state,
+                    |state, ui, left_w| {
+                        ui_kit::section_card(ui, theme, left_w, |ui, _inner_w| {
+                            if render_motor_bringup_pane(
+                                state, ui, worker, theme, border, text_main, text_muted, accent,
+                                success, warning,
+                            ) {
+                                remove_requested_slot = Some(selected_slot);
                             }
-                            BoardSetupRightTab::MotorDiagnostics => {
-                                render_motor_diagnostics_pane(
-                                    state, vector_scope, ui, theme, inner_surface, border, text_main,
-                                    text_muted, accent, success, warning,
-                                );
+                        });
+                    },
+                    |state, ui, right_w| {
+                        ui_kit::section_card(ui, theme, right_w, |ui, _inner_w| {
+                            render_motor_right_header(
+                                state, ui, theme, border, text_main, text_muted, accent,
+                            );
+                            ui.add_space(10.0);
+                            match state.right_tab {
+                                BoardSetupRightTab::RotorSensor => {
+                                    render_motor_rotor_sensor_pane(
+                                        state, ui, worker, theme, inner_surface, border, text_main,
+                                        text_muted, accent, success, warning,
+                                    );
+                                }
+                                BoardSetupRightTab::MotorDiagnostics => {
+                                    render_motor_diagnostics_pane(
+                                        state, vector_scope, ui, theme, inner_surface, border, text_main,
+                                        text_muted, accent, success, warning,
+                                    );
+                                }
                             }
-                        }
-                    });
-                },
-            );
+                        });
+                    },
+                );
+                if let Some(rm_slot) = remove_requested_slot {
+                    state.remove_motor(rm_slot, worker);
+                }
+            }
 
             ui.add_space(14.0);
 
-            // =================================================================
-            // SECTION 2: EXTERNAL & JOINT SENSORS (Stacked Below Motors)
-            // =================================================================
             render_external_sensors_section(
                 state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
                 content_w,
@@ -1254,6 +1530,74 @@ pub fn render_calibration(
         });
 
     action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_empty_motors_card(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    content_w: f32,
+) {
+    let supported = state.driver_pool.supported_motor_types();
+    let capacity_summary = state.driver_pool.remaining_capacity_summary(&[]);
+    let mut add_requested: Option<MotorType> = None;
+
+    ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("No Motors Configured")
+                .size(16.0)
+                .strong()
+                .color(text_main),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Add a motor to automatically claim an available wiring port on this board. {capacity_summary}."
+            ))
+            .size(12.5)
+            .color(text_muted),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for ty in &supported {
+                let lbl = format!("+ Add {} Motor", motor_type_short_name(*ty));
+                let btn = egui::Button::new(
+                    RichText::new(lbl)
+                        .size(12.5)
+                        .strong()
+                        .color(theme.primary_content()),
+                )
+                .fill(theme.primary())
+                .stroke(Stroke::new(1.0, theme.primary()))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(132.0, 34.0));
+                if ui.add(btn).clicked() {
+                    add_requested = Some(*ty);
+                }
+            }
+            if supported.is_empty() {
+                ui.label(
+                    RichText::new("This board does not expose any motor outputs.")
+                        .size(12.0)
+                        .color(accent),
+                );
+            }
+        });
+        ui.add_space(6.0);
+    });
+
+    if let Some(ty) = add_requested {
+        state.add_motor(ty, worker);
+    }
+    let _ = border;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1271,201 +1615,190 @@ fn render_motor_channel_rail(
     avail_w: f32,
 ) {
     let total = state.motors.len();
+    let existing = state.active_allocations();
+    let supported = state.driver_pool.supported_motor_types();
+    let capacity_summary = state.driver_pool.remaining_capacity_summary(&existing);
+    let quick_add_items: Vec<(MotorType, bool, Option<String>)> = supported
+        .iter()
+        .map(|&ty| {
+            let can_add = state.driver_pool.can_allocate(ty, &existing);
+            let reason = state.driver_pool.allocation_block_reason(ty, &existing);
+            (ty, can_add, reason)
+        })
+        .collect();
+    let mut add_requested: Option<MotorType> = None;
 
-    // Half-Bridge Power Stage Budget Strip (shown when board exposes half-bridge stages across
-    // multiple slots or runtime-reconfigurable drivers)
-    let motor_types: Vec<MotorType> = state.motors.iter().map(|m| m.motor_type).collect();
-    let hb_counts: Vec<u8> = state.motors.iter().map(|m| m.half_bridge_count).collect();
-    let (hb_claimed, hb_total) = bare_bsp::total_half_bridge_claim(&motor_types, &hb_counts);
-    let any_runtime_cfg = state.motors.iter().any(|m| m.runtime_configurable);
-    if hb_total > 0 && (total > 1 || any_runtime_cfg) {
-        let over_budget = hb_claimed > hb_total;
-        let budget_txt = registers::half_bridge_budget_label(&motor_types, &hb_counts);
-        let strip_stroke = if over_budget { theme.error() } else { border };
-        Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, strip_stroke))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                let inner_w = (avail_w - 26.0).max(160.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Half-Bridge Budget")
-                            .size(11.5)
-                            .strong()
-                            .color(if over_budget { theme.error() } else { text_main }),
-                    );
-                    ui.label(
-                        RichText::new(budget_txt)
-                            .monospace()
-                            .size(11.5)
-                            .color(if over_budget { theme.error() } else { text_muted }),
-                    );
-                    if over_budget {
-                        ui.label(
-                            RichText::new("· Over capacity — disable or switch a slot")
-                                .size(11.5)
-                                .strong()
-                                .color(theme.error()),
-                        );
-                    }
-                });
+    let rail_h = 44.0;
+    let show_cap_text = avail_w >= 760.0;
+    let btns_est_w: f32 = quick_add_items
+        .iter()
+        .map(|(ty, _, _)| match ty {
+            MotorType::Stepper => 90.0,
+            MotorType::Bldc => 74.0,
+            MotorType::Dc => 62.0,
+            MotorType::None => 64.0,
+        })
+        .sum::<f32>()
+        + (quick_add_items.len().saturating_sub(1) as f32 * 6.0);
+    let cap_est_w = if show_cap_text {
+        (capacity_summary.len() as f32 * 7.2 + 24.0).clamp(150.0, 260.0)
+    } else {
+        0.0
+    };
+    let right_w = (btns_est_w + cap_est_w + 16.0).min((avail_w * 0.56).max(160.0));
+    let left_w = (avail_w - right_w - 10.0).max(140.0);
+
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, rail_h), egui::Sense::hover());
+    let left_rect = Rect::from_min_size(full_rect.min, Vec2::new(left_w, rail_h));
+    let right_rect = Rect::from_min_size(
+        Pos2::new(left_rect.right() + 10.0, full_rect.top()),
+        Vec2::new((avail_w - left_w - 10.0).max(100.0), rail_h),
+    );
+
+    ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
+        if total == 0 {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("No motors added yet")
+                        .size(12.5)
+                        .color(text_muted),
+                );
             });
-        ui.add_space(6.0);
-    }
+        } else {
+            let slot_gap = 8.0;
+            let tab_w = ((left_w - slot_gap * (total.saturating_sub(1) as f32) - 2.0) / (total as f32))
+                .floor()
+                .clamp(132.0, 200.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("motor_channel_rail_hscroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = slot_gap;
+                        for slot in 0..total {
+                            let m = &state.motors[slot];
+                            let selected = state.selected_motor_slot == slot;
+                            let port_lbl = m.port_label();
+                            let type_lbl = motor_type_short_name(m.motor_type);
+                            let sub_line = if !m.enabled {
+                                format!("Disabled · {port_lbl}")
+                            } else if m.motor_type == MotorType::Bldc && m.align_complete {
+                                format!("{type_lbl} · {port_lbl} · Aligned")
+                            } else {
+                                format!("{type_lbl} · {port_lbl}")
+                            };
 
-    // 1-motor board: clean single-motor hardware strip (zero phantom M1/M2/M3 tabs)
-    if total == 1 {
-        let m = &state.motors[0];
-        let sensor_summary = state
-            .motor_sensor(0)
-            .map(|s| s.short_chip.clone())
-            .unwrap_or_else(|| "None".to_string());
-        let spec = m.short_spec_summary();
-        Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                let inner_w = (avail_w - 26.0).max(160.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("M0 · {}", m.name))
-                            .size(13.5)
-                            .strong()
-                            .color(text_main),
-                    );
-                    let sensor_tag = if m.motor_type == MotorType::Bldc {
-                        format!("Rotor: {sensor_summary}")
-                    } else {
-                        format!("Encoder: {sensor_summary}")
-                    };
-                    ui.label(
-                        RichText::new(format!("({})  ·  {spec}  ·  {sensor_tag}", m.driver_ic))
-                            .monospace()
-                            .size(11.5)
-                            .color(text_muted),
-                    );
-                    let (badge, col) = if !m.enabled {
-                        ("Driver Disabled", warning)
-                    } else if m.motor_type == MotorType::None {
-                        ("Unassigned", text_muted)
-                    } else if m.motor_type != MotorType::Bldc {
-                        ("Driver Ready", success)
-                    } else if !state.motor_has_physical_encoder(0) {
-                        ("Enabled · Open-Loop / Sensorless", text_muted)
-                    } else if m.align_complete {
-                        ("Aligned & Ready", success)
-                    } else {
-                        ("Enabled · Needs Alignment", text_muted)
-                    };
-                    ui.label(RichText::new(format!("· {badge}")).monospace().size(11.5).strong().color(col));
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(tab_w, 42.0), egui::Sense::click());
+                            let fill = if selected {
+                                theme.primary()
+                            } else if resp.hovered() {
+                                theme.base_300()
+                            } else {
+                                surface
+                            };
+                            let stroke_col = if selected {
+                                theme.primary()
+                            } else if !m.enabled {
+                                border
+                            } else if m.align_complete
+                                || (m.motor_type != MotorType::Bldc && m.motor_type != MotorType::None)
+                            {
+                                success
+                            } else {
+                                border
+                            };
+
+                            let painter = ui.painter().with_clip_rect(rect);
+                            painter.rect_filled(rect, CornerRadius::same(7), fill);
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0, stroke_col),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            let title_col = if selected {
+                                theme.primary_content()
+                            } else if !m.enabled {
+                                text_muted
+                            } else {
+                                text_main
+                            };
+                            let sub_col = if selected {
+                                theme.primary_content()
+                            } else if !m.enabled {
+                                warning
+                            } else if m.align_complete {
+                                success
+                            } else {
+                                text_muted
+                            };
+
+                            painter.text(
+                                Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("M{slot} · {}", m.name),
+                                egui::FontId::proportional(12.5),
+                                title_col,
+                            );
+                            painter.text(
+                                Pos2::new(rect.left() + 10.0, rect.top() + 24.0),
+                                egui::Align2::LEFT_TOP,
+                                sub_line,
+                                egui::FontId::monospace(10.5),
+                                sub_col,
+                            );
+
+                            if resp.clicked() && state.selected_motor_slot != slot {
+                                state.stop_open_loop(worker);
+                                state.selected_motor_slot = slot;
+                                state.assign_motor_slot = slot;
+                            }
+                        }
+                    });
                 });
-            });
-        return;
-    }
+        }
+    });
 
-    // Multi-motor board (2..N motors): dynamic channel tabs with horizontal scroll fallback
-    let slot_gap = 8.0;
-    let tab_w = ((avail_w - slot_gap * (total.saturating_sub(1) as f32) - 2.0) / (total as f32))
-        .floor()
-        .clamp(124.0, 224.0);
-
-    egui::ScrollArea::horizontal()
-        .id_salt("motor_channel_rail_hscroll")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = slot_gap;
-                for slot in 0..total {
-                    let m = &state.motors[slot];
-                    let selected = state.selected_motor_slot == slot;
-                    let has_enc = state.motor_has_physical_encoder(slot);
-                    let rotor_short = state
-                        .motor_sensor(slot)
-                        .map(|s| s.short_chip.as_str())
-                        .unwrap_or("None");
-                    let sub_line = if !m.enabled {
-                        format!("Disabled · {}", m.short_spec_summary())
-                    } else if m.motor_type == MotorType::Bldc && has_enc && m.align_complete {
-                        format!("{} · Aligned", m.short_spec_summary())
-                    } else {
-                        format!("{} · {rotor_short}", m.short_spec_summary())
-                    };
-
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 42.0), egui::Sense::click());
-                    let fill = if selected {
-                        theme.primary()
-                    } else if resp.hovered() {
-                        theme.base_300()
-                    } else {
-                        surface
-                    };
-                    let stroke_col = if selected {
-                        theme.primary()
-                    } else if !m.enabled {
-                        border
-                    } else if m.align_complete || (m.motor_type != MotorType::Bldc && m.motor_type != MotorType::None) {
-                        success
-                    } else {
-                        border
-                    };
-
-                    let painter = ui.painter().with_clip_rect(rect);
-                    painter.rect_filled(rect, CornerRadius::same(7), fill);
-                    painter.rect_stroke(
-                        rect,
-                        CornerRadius::same(7),
-                        Stroke::new(1.0, stroke_col),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let title_col = if selected {
-                        theme.primary_content()
-                    } else if !m.enabled {
-                        text_muted
-                    } else {
-                        text_main
-                    };
-                    let sub_col = if selected {
-                        theme.primary_content()
-                    } else if !m.enabled {
-                        warning
-                    } else if m.align_complete {
-                        success
-                    } else {
-                        text_muted
-                    };
-
-                    painter.text(
-                        Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("M{slot} · {}", m.name),
-                        egui::FontId::proportional(12.5),
-                        title_col,
-                    );
-                    painter.text(
-                        Pos2::new(rect.left() + 10.0, rect.top() + 24.0),
-                        egui::Align2::LEFT_TOP,
-                        sub_line,
-                        egui::FontId::monospace(10.5),
-                        sub_col,
-                    );
-
-                    if resp.clicked() && state.selected_motor_slot != slot {
-                        state.stop_open_loop(worker);
-                        state.selected_motor_slot = slot;
-                        state.assign_motor_slot = slot;
-                    }
+    // Right: pinned typed quick-add buttons flush right, with capacity summary to their left
+    ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (ty, can_add, reason) in quick_add_items.iter().rev() {
+                let lbl = format!("+ {}", motor_type_short_name(*ty));
+                let btn = egui::Button::new(
+                    RichText::new(lbl)
+                        .size(12.0)
+                        .strong()
+                        .color(if *can_add { theme.primary() } else { text_muted }),
+                )
+                .fill(if *can_add { theme.base_100() } else { surface })
+                .stroke(Stroke::new(1.0, if *can_add { theme.primary() } else { border }))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(56.0, 32.0));
+                let resp = ui.add_enabled(*can_add, btn);
+                if let Some(tip) = reason {
+                    resp.on_disabled_hover_text(tip);
+                } else if resp.clicked() {
+                    add_requested = Some(*ty);
                 }
-            });
+            }
+            if show_cap_text {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&capacity_summary)
+                        .monospace()
+                        .size(11.0)
+                        .color(text_muted),
+                );
+            }
         });
+    });
+
+    if let Some(ty) = add_requested {
+        state.add_motor(ty, worker);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1536,32 +1869,52 @@ fn render_motor_bringup_pane(
     accent: egui::Color32,
     success: egui::Color32,
     warning: egui::Color32,
-) {
+) -> bool {
     let slot = state.selected_motor_slot.min(state.motors.len().saturating_sub(1));
     let active_node = state.active_node_id;
     let pane_w = ui.available_width().max(240.0);
     let has_encoder = state.motor_has_physical_encoder(slot);
+    let port_label = state.motors[slot].port_label();
+    let mut remove_requested = false;
 
-    // -------------------------------------------------------------------------
-    // DRIVER ENABLE, MOTOR TYPE & HARDWARE PARAMETERS
-    // -------------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("M{slot} · {}", state.motors[slot].name))
-                .size(15.5)
+            RichText::new(format!("M{slot}"))
+                .monospace()
+                .size(14.5)
                 .strong()
-                .color(text_main),
+                .color(accent),
         );
+        let name_edit = egui::TextEdit::singleline(&mut state.motors[slot].name)
+            .desired_width((pane_w * 0.28).clamp(84.0, 148.0))
+            .font(egui::FontId::proportional(14.5));
+        if ui.add(name_edit).changed() {
+            state.dirty = true;
+        }
         ui.label(
-            RichText::new(&state.motors[slot].driver_ic)
+            RichText::new(format!("· {port_label}"))
                 .monospace()
                 .size(11.5)
                 .color(text_muted),
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let rm_btn = egui::Button::new(
+                RichText::new("Remove").size(11.5).color(theme.error()),
+            )
+            .fill(theme.base_100())
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(5));
+            if ui
+                .add_sized([66.0, 26.0], rm_btn)
+                .on_hover_text("Remove this motor and free its wiring port")
+                .clicked()
+            {
+                remove_requested = true;
+            }
+
             let enabled = state.motors[slot].enabled;
-            let toggle_lbl = if enabled { "Driver Enabled" } else { "Driver Disabled" };
+            let toggle_lbl = if enabled { "Enabled" } else { "Disabled" };
             let toggle_col = if enabled { success } else { warning };
             let toggle_btn = egui::Button::new(
                 RichText::new(toggle_lbl).size(11.5).strong().color(toggle_col),
@@ -1569,7 +1922,7 @@ fn render_motor_bringup_pane(
             .fill(theme.base_100())
             .stroke(Stroke::new(1.0, toggle_col))
             .corner_radius(CornerRadius::same(5));
-            if ui.add_sized([116.0, 26.0], toggle_btn).clicked() {
+            if ui.add_sized([78.0, 26.0], toggle_btn).clicked() {
                 let next_en = !enabled;
                 state.motors[slot].enabled = next_en;
                 state.dirty = true;
@@ -1587,70 +1940,51 @@ fn render_motor_bringup_pane(
 
     ui.add_space(6.0);
 
-    // Motor Type selector (or locked preset label) + half-bridge capability summary
     let current_ty = state.motors[slot].motor_type;
-    let capable_mask = state.motors[slot].capable_motor_mask;
-    let runtime_cfg = state.motors[slot].runtime_configurable;
-    let has_shunts = state.motors[slot].has_per_phase_shunts;
-    let hb_count = state.motors[slot].half_bridge_count;
+    let existing_allocs = state.active_allocations();
+    let switchable_types: Vec<MotorType> = [MotorType::Bldc, MotorType::Dc, MotorType::Stepper]
+        .into_iter()
+        .filter(|&ty| ty == current_ty || state.driver_pool.can_change_type(slot, ty, &existing_allocs))
+        .collect();
+    let mut pending_type_change: Option<MotorType> = None;
 
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Motor Type:").size(12.0).color(text_muted));
-        if runtime_cfg {
-            let options = registers::motor_type_options(capable_mask, true);
-            let cur_lbl = registers::motor_type_label(current_ty, true, has_shunts);
-            let mut type_changed = false;
+        if switchable_types.len() > 1 {
+            let mut selected_ty = current_ty;
             egui::ComboBox::from_id_salt(format!("motor_type_cb_{slot}"))
-                .selected_text(cur_lbl)
-                .width(196.0)
+                .selected_text(motor_type_short_name(current_ty))
+                .width(124.0)
                 .show_ui(ui, |ui| {
-                    for ty in options {
-                        let lbl = registers::motor_type_label(ty, true, has_shunts);
+                    for &ty in &switchable_types {
                         if ui
-                            .selectable_value(&mut state.motors[slot].motor_type, ty, lbl)
+                            .selectable_value(&mut selected_ty, ty, motor_type_short_name(ty))
                             .changed()
                         {
-                            type_changed = true;
+                            pending_type_change = Some(ty);
                         }
                     }
                 });
-            if type_changed {
-                let next_ty = state.motors[slot].motor_type;
-                state.dirty = true;
-                if state.active_open_loop_motor == Some(slot) {
-                    state.stop_open_loop(worker);
-                }
-                if let Some(reg_off) = registers::reg_motor_type(slot) {
-                    worker.send(WorkerCommand::WriteRegister {
-                        node_id: active_node,
-                        address: reg_off as u16,
-                        data: vec![next_ty as u8],
-                    });
-                }
-            }
         } else {
-            let locked_lbl = registers::motor_type_label(current_ty, false, has_shunts);
             ui.label(
-                RichText::new(locked_lbl)
+                RichText::new(motor_type_short_name(current_ty))
                     .monospace()
-                    .size(11.5)
+                    .size(12.0)
                     .strong()
                     .color(text_main),
             );
         }
 
-        let stage_tag = if hb_count == 0 {
-            "Indexed STEP/DIR".to_string()
-        } else {
-            format!("{hb_count} HB stage")
-        };
         ui.label(
-            RichText::new(format!("· {stage_tag}"))
+            RichText::new(format!("· Wiring: {port_label}"))
                 .monospace()
-                .size(11.0)
+                .size(11.5)
                 .color(text_muted),
         );
     });
+    if let Some(next_ty) = pending_type_change {
+        state.change_motor_type(slot, next_ty, worker);
+    }
 
     ui.add_space(4.0);
     let sensor_field_lbl = if state.motors[slot].motor_type == MotorType::Bldc {
@@ -1681,7 +2015,7 @@ fn render_motor_bringup_pane(
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Motor driver is disabled. Enable the driver above to run test spins, configure parameters, or assign this motor to a joint.",
+                        "Motor output is disabled. Enable it above to run test spins, tune parameters, or assign this motor to a joint.",
                     )
                     .size(12.0)
                     .color(warning),
@@ -1718,7 +2052,7 @@ fn render_motor_bringup_pane(
                 });
         }
         MotorType::Bldc => {
-            if !has_shunts {
+            if !state.motors[slot].has_per_phase_shunts {
                 Frame::new()
                     .fill(theme.base_100())
                     .stroke(Stroke::new(1.0, warning))
@@ -1727,7 +2061,7 @@ fn render_motor_bringup_pane(
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "Driver lacks per-phase current shunts — BLDC runs in Voltage / Total-Current mode.",
+                                "This output port runs BLDC in Voltage / Total-Current mode (no per-phase current shunts).",
                             )
                             .size(11.0)
                             .color(warning),
@@ -2039,67 +2373,66 @@ fn render_motor_bringup_pane(
                     .size(11.5)
                     .color(text_muted),
                 );
-                return;
-            }
+            } else {
+                ui.add_enabled_ui(motor_enabled, |ui| {
+                    ui.checkbox(
+                        &mut state.safety_gate_confirmed,
+                        RichText::new("Motor shaft is unobstructed and safe to spin freely")
+                            .size(12.0)
+                            .color(text_main),
+                    );
+                    ui.add_space(8.0);
 
-            ui.add_enabled_ui(motor_enabled, |ui| {
-                ui.checkbox(
-                    &mut state.safety_gate_confirmed,
-                    RichText::new("Motor shaft is unobstructed and safe to spin freely")
-                        .size(12.0)
-                        .color(text_main),
-                );
-                ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let align_enabled =
+                            motor_enabled && state.safety_gate_confirmed && !state.motors[slot].align_in_progress;
+                        let align_label = if state.motors[slot].align_in_progress {
+                            "Aligning..."
+                        } else if state.motors[slot].align_complete {
+                            "Re-Run Alignment"
+                        } else {
+                            "Run Auto-Alignment"
+                        };
+                        let align_btn = egui::Button::new(
+                            RichText::new(align_label)
+                                .size(12.5)
+                                .strong()
+                                .color(if align_enabled { theme.primary_content() } else { text_muted }),
+                        )
+                        .fill(if align_enabled { theme.primary() } else { theme.base_100() })
+                        .stroke(Stroke::new(1.0, if align_enabled { theme.primary() } else { border }))
+                        .corner_radius(CornerRadius::same(6));
 
-                ui.horizontal_wrapped(|ui| {
-                    let align_enabled =
-                        motor_enabled && state.safety_gate_confirmed && !state.motors[slot].align_in_progress;
-                    let align_label = if state.motors[slot].align_in_progress {
-                        "Aligning..."
-                    } else if state.motors[slot].align_complete {
-                        "Re-Run Alignment"
-                    } else {
-                        "Run Auto-Alignment"
-                    };
-                    let align_btn = egui::Button::new(
-                        RichText::new(align_label)
-                            .size(12.5)
-                            .strong()
-                            .color(if align_enabled { theme.primary_content() } else { text_muted }),
-                    )
-                    .fill(if align_enabled { theme.primary() } else { theme.base_100() })
-                    .stroke(Stroke::new(1.0, if align_enabled { theme.primary() } else { border }))
-                    .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(align_enabled, align_btn).clicked() {
+                            state.stop_open_loop(worker);
+                            state.motors[slot].align_in_progress = true;
+                            state.align_in_progress = true;
+                            worker.send(WorkerCommand::TriggerSlotAlignment {
+                                node_id: active_node,
+                                motor_slot: slot,
+                                expected_pole_pairs: state.motors[slot].pole_pairs,
+                                align_voltage: state.motors[slot].voltage_align,
+                            });
+                        }
 
-                    if ui.add_enabled(align_enabled, align_btn).clicked() {
-                        state.stop_open_loop(worker);
-                        state.motors[slot].align_in_progress = true;
-                        state.align_in_progress = true;
-                        worker.send(WorkerCommand::TriggerSlotAlignment {
-                            node_id: active_node,
-                            motor_slot: slot,
-                            expected_pole_pairs: state.motors[slot].pole_pairs,
-                            align_voltage: state.motors[slot].voltage_align,
-                        });
-                    }
-
-                    let m = &state.motors[slot];
-                    if m.align_complete {
-                        let dir_str = if m.direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
-                        ui.label(
-                            RichText::new(format!(
-                                "Zero {:.1}° · {} · {} PP",
-                                m.zero_angle_rad.to_degrees(),
-                                dir_str,
-                                m.validated_pole_pairs
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(success),
-                        );
-                    }
+                        let m = &state.motors[slot];
+                        if m.align_complete {
+                            let dir_str = if m.direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Zero {:.1}° · {} · {} PP",
+                                    m.zero_angle_rad.to_degrees(),
+                                    dir_str,
+                                    m.validated_pole_pairs
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(success),
+                            );
+                        }
+                    });
                 });
-            });
+            }
         }
         MotorType::Dc => {
             // BRUSHED DC H-BRIDGE CONTROLS (NO Pole Pairs / Align Voltage / Auto-Alignment!)
@@ -2581,6 +2914,104 @@ fn render_motor_bringup_pane(
                 });
         }
     }
+
+    // =========================================================================
+    // COLLAPSED BY DEFAULT: HARDWARE MAPPING (Driver IC, Half-Bridge Slice, Stage)
+    // =========================================================================
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(8.0);
+    let hw_toggle_lbl = if state.show_hardware_mapping {
+        "v Hardware Mapping (driver & port details)"
+    } else {
+        "> Hardware Mapping (driver & port details)"
+    };
+    if ui
+        .add(
+            egui::Button::new(RichText::new(hw_toggle_lbl).size(11.5).strong().color(text_muted))
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(Stroke::NONE),
+        )
+        .clicked()
+    {
+        state.show_hardware_mapping = !state.show_hardware_mapping;
+    }
+
+    if state.show_hardware_mapping {
+        ui.add_space(6.0);
+        let m = &state.motors[slot];
+        let alloc = m.allocation.clone();
+        let stage_info = alloc.as_ref().and_then(|a| state.driver_pool.stage_for(a));
+        Frame::new()
+            .fill(theme.base_100())
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                egui::Grid::new(format!("m_hw_map_grid_{slot}"))
+                    .num_columns(2)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Wiring Port").size(11.5).color(text_muted));
+                        ui.label(RichText::new(m.port_label()).monospace().size(11.5).color(text_main));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Driver IC").size(11.5).color(text_muted));
+                        ui.label(
+                            RichText::new(
+                                stage_info
+                                    .map(|s| s.driver_ic.as_str())
+                                    .unwrap_or(m.driver_ic.as_str()),
+                            )
+                            .monospace()
+                            .size(11.5)
+                            .color(text_main),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Power Stage").size(11.5).color(text_muted));
+                        let range_txt = alloc
+                            .as_ref()
+                            .map(|a| a.channel_range_summary())
+                            .unwrap_or_else(|| format!("{} half-bridges", m.half_bridge_count));
+                        ui.label(RichText::new(range_txt).monospace().size(11.5).color(text_main));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Current Sense").size(11.5).color(text_muted));
+                        let sense_txt = stage_info
+                            .map(|s| s.current_sense_summary())
+                            .unwrap_or(if m.has_per_phase_shunts {
+                                "Per-phase current shunts"
+                            } else {
+                                "Total-current / voltage mode"
+                            });
+                        ui.label(RichText::new(sense_txt).size(11.5).color(text_muted));
+                        ui.end_row();
+
+                        ui.label(RichText::new("PWM Carrier").size(11.5).color(text_muted));
+                        ui.label(
+                            RichText::new(format!("{} Hz", m.pwm_frequency_hz))
+                                .monospace()
+                                .size(11.5)
+                                .color(text_main),
+                        );
+                        ui.end_row();
+
+                        if let Some(s) = stage_info {
+                            ui.label(RichText::new("Board Stage").size(11.5).color(text_muted));
+                            ui.label(
+                                RichText::new(format!("[motor_driver {}]", s.cfg_name))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(text_muted),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    remove_requested
 }
 
 /// Renders ONLY the selected motor's bound rotor commutation sensor inside `Motors & Hardware`.

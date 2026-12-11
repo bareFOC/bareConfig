@@ -260,7 +260,7 @@ pub struct DiscoveredNode {
     pub uid: [u8; 12],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredSensorInfo {
     pub sensor_type: String,
     pub sensor_type_id: u8,
@@ -567,12 +567,13 @@ impl ActiveHomingJob {
 pub struct WorkerHandles {
     pub command_tx: Sender<WorkerCommand>,
     pub event_rx: Receiver<UiEvent>,
+    owns_worker: bool,
     #[cfg(not(target_arch = "wasm32"))]
     thread: Option<JoinHandle<()>>,
     #[cfg(target_arch = "wasm32")]
-    command_rx: Receiver<WorkerCommand>,
+    command_rx: Option<Receiver<WorkerCommand>>,
     #[cfg(target_arch = "wasm32")]
-    wasm_worker: WasmSimWorker,
+    wasm_worker: Option<WasmSimWorker>,
 }
 
 impl WorkerHandles {
@@ -589,6 +590,7 @@ impl WorkerHandles {
             Self {
                 command_tx,
                 event_rx,
+                owns_worker: true,
                 thread: Some(thread),
             }
         }
@@ -598,8 +600,34 @@ impl WorkerHandles {
             Self {
                 command_tx,
                 event_rx,
-                command_rx,
-                wasm_worker: WasmSimWorker::new(event_tx),
+                owns_worker: true,
+                command_rx: Some(command_rx),
+                wasm_worker: Some(WasmSimWorker::new(event_tx)),
+            }
+        }
+    }
+
+    /// Creates a non-owning command proxy pointing at an existing worker channel
+    /// (used by the GUI when `WorkbenchSession` owns the underlying worker).
+    pub fn from_sender(command_tx: Sender<WorkerCommand>) -> Self {
+        let (_dummy_tx, event_rx) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                command_tx,
+                event_rx,
+                owns_worker: false,
+                thread: None,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                command_tx,
+                event_rx,
+                owns_worker: false,
+                command_rx: None,
+                wasm_worker: None,
             }
         }
     }
@@ -617,22 +645,26 @@ impl WorkerHandles {
     pub fn tick(&mut self, _dt_s: f64) {
         #[cfg(target_arch = "wasm32")]
         {
-            while let Ok(cmd) = self.command_rx.try_recv() {
-                if !matches!(cmd, WorkerCommand::Shutdown) {
-                    self.wasm_worker.handle_command(cmd);
+            if let (Some(rx), Some(worker)) = (&self.command_rx, &mut self.wasm_worker) {
+                while let Ok(cmd) = rx.try_recv() {
+                    if !matches!(cmd, WorkerCommand::Shutdown) {
+                        worker.handle_command(cmd);
+                    }
                 }
+                worker.tick(_dt_s);
             }
-            self.wasm_worker.tick(_dt_s);
         }
     }
 }
 
 impl Drop for WorkerHandles {
     fn drop(&mut self) {
-        let _ = self.command_tx.send(WorkerCommand::Shutdown);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if self.owns_worker {
+            let _ = self.command_tx.send(WorkerCommand::Shutdown);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
         }
     }
 }

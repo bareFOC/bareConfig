@@ -10,6 +10,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use bareconfig_core::engine::registers;
 use bareconfig_core::engine::worker::{TelemetryData, WorkerCommand, WorkerHandles};
+use bareconfig_core::services::health::decode_active_faults;
 use crate::theme::ThemeMode;
 use crate::ui_kit;
 
@@ -105,45 +106,7 @@ fn read_f64(table: &[u8], addr: usize) -> f64 {
     }
 }
 
-fn decode_active_faults(err: u16, ext: u32) -> Vec<(&'static str, &'static str)> {
-    let mut out = Vec::new();
-    let base_flags: &[(u16, &str, &str)] = &[
-        (registers::error_flags::OVERCURRENT, "OVERCURRENT", "Motor current exceeded limit; outputs disarmed"),
-        (registers::error_flags::OVERHEAT, "OVERHEAT", "Thermal limit tripped; outputs shut down"),
-        (registers::error_flags::OVERVOLTAGE, "OVERVOLTAGE", "DC bus voltage exceeded MaxBusVoltage"),
-        (registers::error_flags::UNDERVOLTAGE, "UNDERVOLTAGE", "DC bus voltage dropped below MinBusVoltage"),
-        (registers::error_flags::POSITION_LIMIT, "POSITION_LIMIT", "Target exceeded soft position bounds"),
-        (registers::error_flags::VELOCITY_LIMIT, "VELOCITY_LIMIT", "Velocity exceeded safety ceiling"),
-        (registers::error_flags::DRIVER_FAULT, "DRIVER_FAULT", "Hardware gate-driver bridge fault asserted"),
-        (registers::error_flags::FLASH_CORRUPT, "FLASH_CORRUPT", "NVM header CRC32 invalid; defaults loaded"),
-        (registers::error_flags::OVERHEAT_MOSFET, "OVERHEAT_MOSFET", "Power inverter MOSFET stage over-temp"),
-        (registers::error_flags::OVERHEAT_MOTOR, "OVERHEAT_MOTOR", "Motor stator windings over-temp"),
-        (registers::error_flags::OVERHEAT_MCU, "OVERHEAT_MCU", "MCU silicon over-temp"),
-        (registers::error_flags::STALL, "STALL", "Rotor stalled under sustained drive effort"),
-        (registers::error_flags::SENSOR_FAULT, "SENSOR_FAULT", "Encoder disconnected, CRC error, or magnet fault"),
-        (registers::error_flags::COMM_TIMEOUT, "COMM_TIMEOUT", "Host bus watchdog expired"),
-        (registers::error_flags::DESYNC, "DESYNC", "Stepper following-error desync exceeded threshold"),
-    ];
-    for &(mask, name, desc) in base_flags {
-        if (err & mask) != 0 {
-            out.push((name, desc));
-        }
-    }
 
-    let ext_flags: &[(u32, &str, &str)] = &[
-        (registers::ERR_EXT_STALL_DETECTED, "EXT_STALL_DETECTED", "Extended stall detector tripped"),
-        (registers::ERR_EXT_BUS_WATCHDOG, "EXT_BUS_WATCHDOG", "Extended host watchdog timeout"),
-        (registers::ERR_EXT_SENSOR_LOSS, "EXT_SENSOR_LOSS", "Extended encoder link loss"),
-        (registers::ERR_EXT_MAGNET_FAULT, "EXT_MAGNET_FAULT", "Magnetic encoder field out of range"),
-        (registers::ERR_EXT_PHASE_OPEN, "EXT_PHASE_OPEN", "Open motor phase continuity detected"),
-    ];
-    for &(mask, name, desc) in ext_flags {
-        if (ext & mask) != 0 {
-            out.push((name, desc));
-        }
-    }
-    out
-}
 
 fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
     let cleaned = input.replace(',', " ").replace("0x", " ").replace("0X", " ");
@@ -294,7 +257,7 @@ fn render_faults_card(
                         });
                     });
             } else {
-                for (name, desc) in &faults {
+                for fault in &faults {
                     Frame::new()
                         .fill(theme.base_100())
                         .stroke(Stroke::new(1.0, theme.error().gamma_multiply(0.55)))
@@ -303,14 +266,14 @@ fn render_faults_card(
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(*name)
+                                    RichText::new(&fault.code)
                                         .monospace()
                                         .size(11.5)
                                         .strong()
                                         .color(theme.error()),
                                 );
                                 ui.label(
-                                    RichText::new(*desc)
+                                    RichText::new(&fault.description)
                                         .size(11.5)
                                         .color(theme.base_content()),
                                 );
@@ -363,9 +326,9 @@ fn render_faults_card(
                 );
             } else {
                 for (slot, code, stamp) in entries {
-                    let names: Vec<&str> = decode_active_faults(code, 0)
+                    let names: Vec<String> = decode_active_faults(code, 0)
                         .into_iter()
-                        .map(|(n, _)| n)
+                        .map(|f| f.code)
                         .collect();
                     let label = if names.is_empty() {
                         format!("Code 0x{code:04X}")
