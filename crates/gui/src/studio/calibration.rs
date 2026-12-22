@@ -462,6 +462,25 @@ pub struct CalibrationState {
     pub nvm_message: String,
     pub dirty: bool,
     pub save_status: String,
+
+    // 1-Click Auto-Calibrate wizard state
+    pub auto_calib_running: bool,
+    pub auto_calib_scan_sensors: bool,
+    pub auto_calib_tmag_ellipse: bool,
+    pub auto_calib_is_2dof: bool,
+    pub auto_calib_use_adrc: bool,
+    pub auto_calib_commit_flash: bool,
+    pub auto_calib_progress: f32,
+    pub auto_calib_stage_label: String,
+    pub auto_calib_status: String,
+    pub auto_calib_last_report: Option<bareconfig_core::engine::auto_calib::AutoCalibReport>,
+
+    // Host-side f64 kinematic model fitting state
+    pub kin_temp_sensor_enabled: bool,
+    pub kin_samples: Vec<(f64, f64)>,
+    pub kin_fit_report: Option<bareconfig_core::engine::kinematics_fit::KinematicFitReport>,
+    pub kin_selected_candidate: usize,
+    pub kin_fit_status: String,
 }
 
 impl Default for CalibrationState {
@@ -512,6 +531,21 @@ impl Default for CalibrationState {
             nvm_message: String::new(),
             dirty: false,
             save_status: String::new(),
+            auto_calib_running: false,
+            auto_calib_scan_sensors: true,
+            auto_calib_tmag_ellipse: false,
+            auto_calib_is_2dof: false,
+            auto_calib_use_adrc: false,
+            auto_calib_commit_flash: true,
+            auto_calib_progress: 0.0,
+            auto_calib_stage_label: "Idle".to_string(),
+            auto_calib_status: "Ready to run 6-stage auto-calibration".to_string(),
+            auto_calib_last_report: None,
+            kin_temp_sensor_enabled: false,
+            kin_samples: Vec::new(),
+            kin_fit_report: None,
+            kin_selected_candidate: 0,
+            kin_fit_status: "Collect samples or run preview sweep to fit kinematic model".to_string(),
         };
         s.refresh_motor_sensor_labels();
         s
@@ -1248,6 +1282,25 @@ pub fn render_calibration(
             render_external_sensors_section(
                 state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
                 content_w,
+            );
+
+            ui.add_space(14.0);
+
+            // =================================================================
+            // SECTION 3: 1-CLICK AUTO-CALIBRATE WIZARD
+            // =================================================================
+            render_auto_calibrate_section(
+                state, ui, worker, surface, border, text_main, text_muted, accent, success, warning,
+                theme.error(),
+            );
+
+            ui.add_space(14.0);
+
+            // =================================================================
+            // SECTION 4: HOST-SIDE KINEMATIC MODEL FITTER
+            // =================================================================
+            render_kinematics_fit_section(
+                state, ui, worker, surface, border, text_main, text_muted, accent, success, warning,
             );
 
             ui.add_space(8.0);
@@ -3701,6 +3754,246 @@ fn render_motor_diagnostics_pane(
         }
         MotorType::None => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_auto_calibrate_section(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    surface: egui::Color32,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    success: egui::Color32,
+    warning: egui::Color32,
+    danger: egui::Color32,
+) {
+    Frame::new()
+        .fill(surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("1-CLICK AUTO-CALIBRATE (6-STAGE)")
+                        .size(12.0)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let abort_btn = ui.add_enabled(
+                        state.auto_calib_running,
+                        egui::Button::new(RichText::new("Abort / E-Stop").size(11.0).color(egui::Color32::WHITE))
+                            .fill(danger),
+                    );
+                    if abort_btn.clicked() {
+                        worker.send(WorkerCommand::AbortAutoCalibrate {
+                            node_id: state.active_node_id,
+                        });
+                    }
+                    let start_btn = ui.add_enabled(
+                        !state.auto_calib_running,
+                        egui::Button::new(RichText::new("Auto-Calibrate").size(11.0).color(egui::Color32::WHITE))
+                            .fill(accent),
+                    );
+                    if start_btn.clicked() {
+                        state.auto_calib_running = true;
+                        state.auto_calib_progress = 0.0;
+                        state.auto_calib_stage_label = "1. Pre-Flight".to_string();
+                        state.auto_calib_status = "Starting 6-stage wizard...".to_string();
+                        worker.send(WorkerCommand::StartAutoCalibrate {
+                            options: bareconfig_core::engine::auto_calib::AutoCalibOptions {
+                                node_id: state.active_node_id,
+                                motor_slot: state.selected_motor_slot,
+                                board_name: state.assign_board_name.clone(),
+                                profile_name: state.assign_profile_name.clone(),
+                                ini_path: None,
+                                scan_sensors: state.auto_calib_scan_sensors,
+                                tmag_ellipse_calib: state.auto_calib_tmag_ellipse,
+                                is_2dof: state.auto_calib_is_2dof,
+                                use_adrc: state.auto_calib_use_adrc,
+                                commit_flash: state.auto_calib_commit_flash,
+                            },
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut state.auto_calib_scan_sensors, "Scan Sensors");
+                ui.checkbox(&mut state.auto_calib_tmag_ellipse, "TMAG5273 Ellipse");
+                ui.checkbox(&mut state.auto_calib_is_2dof, "2-DOF Workspace");
+                ui.checkbox(&mut state.auto_calib_use_adrc, "ADRC Outer-Loop");
+                ui.checkbox(&mut state.auto_calib_commit_flash, "Commit Flash + .cfg");
+            });
+
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(state.auto_calib_progress.clamp(0.0, 1.0))
+                    .show_percentage()
+                    .text(format!("{}", state.auto_calib_stage_label)),
+            );
+            ui.add_space(4.0);
+            let status_color = if let Some(r) = &state.auto_calib_last_report {
+                if r.succeeded {
+                    success
+                } else if r.aborted {
+                    warning
+                } else {
+                    danger
+                }
+            } else {
+                text_muted
+            };
+            ui.label(RichText::new(&state.auto_calib_status).size(11.0).color(status_color));
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_kinematics_fit_section(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    surface: egui::Color32,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    success: egui::Color32,
+    warning: egui::Color32,
+) {
+    use bareconfig_core::engine::kinematics_fit::{eval_four_bar, fit_kinematics_1d};
+
+    Frame::new()
+        .fill(surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("DETECT KINEMATICS (HOST-SIDE F64 FIT)")
+                        .size(12.0)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Detect Kinematics").size(11.0).color(egui::Color32::WHITE))
+                                .fill(accent),
+                        )
+                        .clicked()
+                    {
+                        if state.kin_samples.len() < 8 {
+                            // Generate a preview 4-bar sweep when no live sweep trace is loaded.
+                            state.kin_samples = (0..64)
+                                .filter_map(|i| {
+                                    let x = -0.5 + i as f64 * 0.035;
+                                    let y = eval_four_bar(1.0, 0.35, 1.0, 0.6, x + 0.2, 1)? + 0.1;
+                                    Some((x, y))
+                                })
+                                .collect();
+                        }
+                        match fit_kinematics_1d(&state.kin_samples) {
+                            Ok(report) => {
+                                let best_name = report
+                                    .best()
+                                    .map(|b| format!("{} (RMSE {:.3}°)", b.name, b.rmse_deg))
+                                    .unwrap_or_default();
+                                state.kin_selected_candidate = report.best_index;
+                                state.kin_fit_status = if report.used_lut_fallback {
+                                    format!("LUT fallback active · Best: {best_name}")
+                                } else {
+                                    format!("Best fit: {best_name}")
+                                };
+                                state.kin_fit_report = Some(report);
+                            }
+                            Err(e) => {
+                                state.kin_fit_status = format!("Fit failed: {e}");
+                            }
+                        }
+                    }
+                    ui.checkbox(&mut state.kin_temp_sensor_enabled, "Temp Output Sensor");
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.label(RichText::new(&state.kin_fit_status).size(11.0).color(text_muted));
+
+            if let Some(report) = &state.kin_fit_report {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, cand) in report.candidates.iter().enumerate() {
+                        let selected = idx == state.kin_selected_candidate;
+                        let badge_color = if selected {
+                            success
+                        } else if cand.name == "LutTransmission" && report.used_lut_fallback {
+                            warning
+                        } else {
+                            text_muted
+                        };
+                        let label = format!("{}  {:.3}°  R²={:.4}", cand.name, cand.rmse_deg, cand.r_squared);
+                        if ui
+                            .selectable_label(selected, RichText::new(label).size(11.0).color(badge_color))
+                            .clicked()
+                        {
+                            state.kin_selected_candidate = idx;
+                        }
+                    }
+                });
+
+                if let Some(sel) = report.candidates.get(state.kin_selected_candidate) {
+                    ui.add_space(6.0);
+                    let raw_pts: Vec<[f64; 2]> = state.kin_samples.iter().map(|&(x, y)| [x, y]).collect();
+                    let fit_pts: Vec<[f64; 2]> = state
+                        .kin_samples
+                        .iter()
+                        .zip(sel.predicted_rad.iter())
+                        .filter(|(_, p)| p.is_finite())
+                        .map(|(&(x, _), &p)| [x, p])
+                        .collect();
+
+                    egui_plot::Plot::new("kinematics_fit_overlay")
+                        .height(140.0)
+                        .show_axes(true)
+                        .show(ui, |plot_ui| {
+                            plot_ui.points(egui_plot::Points::new("Measured", raw_pts).radius(2.5));
+                            plot_ui.line(egui_plot::Line::new("Fitted", fit_pts));
+                        });
+
+                    ui.add_space(6.0);
+                    if ui.button("Apply & Save Fitted Model").clicked() {
+                        let (coupling_mask, gear_ratio, diff_matrix, linkage_lengths) =
+                            sel.model.to_control_table_params();
+                        worker.send(WorkerCommand::ApplyJointKinematics {
+                            node_id: state.active_node_id,
+                            coupling_mask,
+                            sensor_map: [0, 1, 2, 3],
+                            gear_ratio,
+                            diff_matrix,
+                            linkage_lengths,
+                            soft_min_rad: -3.14,
+                            soft_max_rad: 3.14,
+                            homing_offset: 0.0,
+                        });
+                        if state.kin_temp_sensor_enabled {
+                            state.kin_temp_sensor_enabled = false;
+                            state.kin_fit_status = format!(
+                                "Applied {} to ControlTable and unbound temporary output sensor",
+                                sel.name
+                            );
+                        } else {
+                            state.kin_fit_status = format!("Applied {} to ControlTable", sel.name);
+                        }
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]

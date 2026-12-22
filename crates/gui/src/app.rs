@@ -1081,6 +1081,25 @@ impl App for BareconfigApp {
                         message,
                     );
                 }
+                UiEvent::AutoCalibProgress(p) => {
+                    self.studio.calibration.auto_calib_running = !p.stage.is_terminal();
+                    self.studio.calibration.auto_calib_progress = p.progress_frac;
+                    self.studio.calibration.auto_calib_stage_label = p.stage.label().to_string();
+                    self.studio.calibration.auto_calib_status = p.message;
+                }
+                UiEvent::AutoCalibFinished(report) => {
+                    self.studio.calibration.auto_calib_running = false;
+                    self.studio.calibration.auto_calib_progress = if report.succeeded { 1.0 } else { self.studio.calibration.auto_calib_progress };
+                    self.studio.calibration.auto_calib_stage_label = report.final_stage.label().to_string();
+                    self.studio.calibration.auto_calib_status = if report.succeeded {
+                        format!("Complete · backup target {}", report.ini_path)
+                    } else if report.aborted {
+                        "Aborted by operator".to_string()
+                    } else {
+                        "Auto-calibration failed".to_string()
+                    };
+                    self.studio.calibration.auto_calib_last_report = Some(report);
+                }
                 _ => {}
             }
         }

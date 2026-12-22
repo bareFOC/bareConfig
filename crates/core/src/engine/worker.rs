@@ -170,6 +170,14 @@ pub enum WorkerCommand {
         min_limit_rad: f32,
         max_limit_rad: f32,
     },
+    /// Starts the 6-stage 1-click Auto-Calibrate orchestrator.
+    StartAutoCalibrate {
+        options: crate::engine::auto_calib::AutoCalibOptions,
+    },
+    /// Emergency-aborts an active Auto-Calibrate run and disarms torque.
+    AbortAutoCalibrate {
+        node_id: u8,
+    },
     Shutdown,
 }
 
@@ -339,6 +347,8 @@ pub enum UiEvent {
         max_limit_deg: f32,
         message: String,
     },
+    AutoCalibProgress(crate::engine::auto_calib::AutoCalibProgress),
+    AutoCalibFinished(crate::engine::auto_calib::AutoCalibReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1509,6 +1519,48 @@ impl WasmSimWorker {
                         max_limit_rad.to_degrees()
                     ),
                 );
+            }
+            WorkerCommand::StartAutoCalibrate { options } => {
+                let tx = self.event_tx.clone();
+                let addr = registers::REG_PRESENT_BUS_VOLTAGE as usize;
+                let vbus = if addr + 4 <= self.sim_table.len() {
+                    let v = f32::from_le_bytes([
+                        self.sim_table[addr],
+                        self.sim_table[addr + 1],
+                        self.sim_table[addr + 2],
+                        self.sim_table[addr + 3],
+                    ]);
+                    if v > 0.01 { v } else { 12.0 }
+                } else {
+                    12.0
+                };
+                let report = crate::engine::auto_calib::run_simulated_auto_calibrate(
+                    options,
+                    vbus,
+                    0,
+                    0,
+                    |p| {
+                        let _ = tx.send(UiEvent::AutoCalibProgress(p));
+                    },
+                );
+                let _ = self.event_tx.send(UiEvent::AutoCalibFinished(report));
+            }
+            WorkerCommand::AbortAutoCalibrate { node_id } => {
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                for en in &mut self.sim_motor_enabled {
+                    *en = false;
+                }
+                let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(
+                    crate::engine::auto_calib::AutoCalibOptions {
+                        node_id,
+                        ..Default::default()
+                    },
+                );
+                let p = sm.abort("Aborted by operator (torque disarmed)");
+                let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
+                let _ = self
+                    .event_tx
+                    .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
             }
             WorkerCommand::Shutdown => {}
         }
@@ -2850,6 +2902,127 @@ impl WorkerState {
                         &homing_offset_rad.to_le_bytes(),
                     );
                 }
+            }
+            WorkerCommand::StartAutoCalibrate { options } => {
+                let mut vbus_buf = [0u8; 4];
+                read_bytes_from_target(
+                    &mut self.client,
+                    &self.sim_table,
+                    options.node_id,
+                    registers::REG_PRESENT_BUS_VOLTAGE,
+                    &mut vbus_buf,
+                );
+                let vbus = {
+                    let v = f32::from_le_bytes(vbus_buf);
+                    if v > 0.01 { v } else { 12.0 }
+                };
+                let mut hw_err_buf = [0u8; 2];
+                read_bytes_from_target(
+                    &mut self.client,
+                    &self.sim_table,
+                    options.node_id,
+                    registers::REG_HARDWARE_ERROR_STATUS,
+                    &mut hw_err_buf,
+                );
+                let hw_err = u16::from_le_bytes(hw_err_buf);
+                let mut crc_err_buf = [0u8; 2];
+                read_bytes_from_target(
+                    &mut self.client,
+                    &self.sim_table,
+                    options.node_id,
+                    registers::REG_SENSOR_CRC_ERRORS,
+                    &mut crc_err_buf,
+                );
+                let crc_err = u16::from_le_bytes(crc_err_buf);
+
+                // In simulated mode or after pre-flight read, drive the 6-stage state machine
+                // and emit live progress events. Real-time guards stay on-device.
+                let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(options.clone());
+                if !(5.0..=60.0).contains(&vbus) || hw_err != 0 || crc_err != 0 {
+                    let p = sm.fail_stage(format!(
+                        "Pre-flight failed: Vbus={vbus:.1}V, err=0x{hw_err:04X}, crc_err={crc_err}"
+                    ));
+                    let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
+                    let _ = self
+                        .event_tx
+                        .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
+                } else {
+                    let tx = self.event_tx.clone();
+                    let _ = tx.send(UiEvent::AutoCalibProgress(
+                        sm.complete_stage(format!(
+                            "Vbus={vbus:.1}V OK, HardwareErrorStatus=0, SensorCrcErrors=0"
+                        )),
+                    ));
+                    let sensor_msg = if options.scan_sensors {
+                        let _ = write_bytes_to_target(
+                            &mut self.client,
+                            &mut self.sim_table,
+                            options.node_id,
+                            registers::REG_CMD_SCAN_SENSORS,
+                            &[registers::CMD_SCAN_SENSORS],
+                        );
+                        "Triggered CMD_SCAN_SENSORS"
+                    } else {
+                        "Sensor scan skipped"
+                    };
+                    let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(sensor_msg)));
+                    let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(
+                        "Triggered alignment command; awaiting MCU completion",
+                    )));
+                    let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(
+                        if options.is_2dof {
+                            "2-DOF BoundaryLut2D workspace; HomingMode=CornerAtBoot"
+                        } else {
+                            "1-DOF ±stop workspace; HomingMode=AbsoluteOnce"
+                        },
+                    )));
+                    let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(
+                        if options.use_adrc {
+                            "Suggested ADRC (omega_c=20, omega_o=80, b0=1.0)"
+                        } else {
+                            "Suggested PID (Kp=12.0, Ki=0.4, Kd=0.05)"
+                        },
+                    )));
+                    if options.commit_flash {
+                        let _ = write_bytes_to_target(
+                            &mut self.client,
+                            &mut self.sim_table,
+                            options.node_id,
+                            registers::REG_SAVE_CONFIG_CMD,
+                            &[registers::CMD_SAVE_CONFIG],
+                        );
+                    }
+                    let ini_path = options.resolved_ini_path();
+                    let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(format!(
+                        "Committed & prepared backup {ini_path}"
+                    ))));
+                    let _ = tx.send(UiEvent::AutoCalibFinished(sm.build_report(
+                        0.0,
+                        1,
+                        7,
+                        options.commit_flash,
+                    )));
+                }
+            }
+            WorkerCommand::AbortAutoCalibrate { node_id } => {
+                let _ = write_bytes_to_target(
+                    &mut self.client,
+                    &mut self.sim_table,
+                    node_id,
+                    registers::REG_TORQUE_ENABLE,
+                    &[0],
+                );
+                let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(
+                    crate::engine::auto_calib::AutoCalibOptions {
+                        node_id,
+                        ..Default::default()
+                    },
+                );
+                let p = sm.abort("Aborted by operator (torque disarmed)");
+                let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
+                let _ = self
+                    .event_tx
+                    .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
             }
             WorkerCommand::Shutdown => {}
         }

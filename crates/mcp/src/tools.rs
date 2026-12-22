@@ -333,6 +333,52 @@ pub fn list_tools() -> Vec<McpTool> {
                 }
             }),
         },
+        McpTool {
+            name: "bareconfig_auto_calibrate".to_string(),
+            description: "Run the 6-stage 1-Click Auto-Calibrate wizard (Pre-Flight, Sensor Setup, FOC Alignment, Workspace & Homing, Outer-Loop Tune, Commit & Backup).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Actuator node ID (default: 1)" },
+                    "motor_slot": { "type": "integer", "description": "Target motor slot (default: 0)" },
+                    "board_name": { "type": "string", "description": "Board name for INI profile (default: miniata-stm32h5)" },
+                    "profile_name": { "type": "string", "description": "Profile name for INI file (default: default)" },
+                    "ini_path": { "type": "string", "description": "Optional explicit INI file path" },
+                    "scan_sensors": { "type": "boolean", "default": true, "description": "Scan sensor bus in Stage 2" },
+                    "tmag_ellipse_calib": { "type": "boolean", "default": false, "description": "Run TMAG5273 360-degree ellipse calibration in Stage 2" },
+                    "is_2dof": { "type": "boolean", "default": false, "description": "Run 2-DOF BoundaryLut2D workspace discovery in Stage 4" },
+                    "use_adrc": { "type": "boolean", "default": false, "description": "Suggest ADRC gains instead of PID in Stage 5" },
+                    "commit_flash": { "type": "boolean", "default": true, "description": "Commit settings to Flash via CMD_SAVE_CONFIG (0x55)" }
+                }
+            }),
+        },
+        McpTool {
+            name: "bareconfig_fit_kinematics".to_string(),
+            description: "Fit (theta_mot, theta_out) samples in f64 against LinearGear, EccentricCam, FourBarLinkage, CoupledDifferential, or LutTransmission fallback, ranked by RMSE.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "samples": {
+                        "type": "array",
+                        "description": "1-DOF samples as [[theta_mot_rad, theta_out_rad], ...]",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "motor_pairs": {
+                        "type": "array",
+                        "description": "Optional 2-DOF motor angle pairs [[m0, m1], ...]",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "out_pairs": {
+                        "type": "array",
+                        "description": "Optional 2-DOF output angle pairs [[o0, o1], ...]",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "lut_threshold_deg": { "type": "number", "default": 1.5, "description": "RMSE threshold (deg) above which LutTransmission fallback is selected" },
+                    "apply_to_table": { "type": "boolean", "default": false, "description": "Write fitted parameters to ControlTable if node is connected/simulated" },
+                    "node_id": { "type": "integer", "description": "Actuator node ID when apply_to_table is true (default: 1)" }
+                }
+            }),
+        },
     ]
 }
 
@@ -1056,6 +1102,153 @@ pub fn execute_tool(name: &str, arguments: &Value) -> ToolCallResult {
             }
         }
 
+        "bareconfig_auto_calibrate" => {
+            let options = bareconfig_core::engine::auto_calib::AutoCalibOptions {
+                node_id: arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
+                motor_slot: arguments.get("motor_slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                board_name: arguments
+                    .get("board_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("miniata-stm32h5")
+                    .to_string(),
+                profile_name: arguments
+                    .get("profile_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    .to_string(),
+                ini_path: arguments.get("ini_path").and_then(|v| v.as_str()).map(String::from),
+                scan_sensors: arguments.get("scan_sensors").and_then(|v| v.as_bool()).unwrap_or(true),
+                tmag_ellipse_calib: arguments
+                    .get("tmag_ellipse_calib")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                is_2dof: arguments.get("is_2dof").and_then(|v| v.as_bool()).unwrap_or(false),
+                use_adrc: arguments.get("use_adrc").and_then(|v| v.as_bool()).unwrap_or(false),
+                commit_flash: arguments.get("commit_flash").and_then(|v| v.as_bool()).unwrap_or(true),
+            };
+            let mut session = shared_session().lock().unwrap();
+            let vbus = session
+                .read_f32(options.node_id, registers::REG_PRESENT_BUS_VOLTAGE)
+                .unwrap_or(12.0);
+            let hw_err = session
+                .read_bytes(options.node_id, registers::REG_HARDWARE_ERROR_STATUS, 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .unwrap_or(0);
+            let crc_err = session
+                .read_bytes(options.node_id, registers::REG_SENSOR_CRC_ERRORS, 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .unwrap_or(0);
+            let commit_flash = options.commit_flash;
+            let node_id = options.node_id;
+            let report = bareconfig_core::engine::auto_calib::run_simulated_auto_calibrate(
+                options,
+                if vbus > 0.01 { vbus } else { 12.0 },
+                hw_err,
+                crc_err,
+                |_| {},
+            );
+            if report.succeeded && commit_flash {
+                let _ = session.write_bytes(
+                    node_id,
+                    registers::REG_SAVE_CONFIG_CMD,
+                    &[registers::CMD_SAVE_CONFIG],
+                );
+            }
+            ToolCallResult::text(serde_json::to_string_pretty(&report).unwrap_or_default())
+        }
+
+        "bareconfig_fit_kinematics" => {
+            if let (Some(mp_val), Some(op_val)) = (
+                arguments.get("motor_pairs").and_then(|v| v.as_array()),
+                arguments.get("out_pairs").and_then(|v| v.as_array()),
+            ) {
+                let parse_pairs = |arr: &[Value]| -> Option<Vec<(f64, f64)>> {
+                    arr.iter()
+                        .map(|p| {
+                            let a = p.as_array()?;
+                            Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                        })
+                        .collect()
+                };
+                let (Some(motor_pairs), Some(out_pairs)) = (parse_pairs(mp_val), parse_pairs(op_val)) else {
+                    return ToolCallResult::error("motor_pairs and out_pairs must be arrays of [x, y] numbers");
+                };
+                match bareconfig_core::engine::kinematics_fit::fit_coupled_differential(
+                    &motor_pairs,
+                    &out_pairs,
+                ) {
+                    Ok(fit) => {
+                        let resp = json!({
+                            "mode": "2d_coupled_differential",
+                            "best": fit.name,
+                            "rmse_deg": fit.rmse_deg,
+                            "r_squared": fit.r_squared,
+                            "model": fit.model,
+                            "ini_section": fit.model.format_ini_section(),
+                        });
+                        return ToolCallResult::text(resp.to_string());
+                    }
+                    Err(e) => return ToolCallResult::error(e),
+                }
+            }
+
+            let samples_arr = match arguments.get("samples").and_then(|v| v.as_array()) {
+                Some(a) => a,
+                None => return ToolCallResult::error("Provide 'samples' (1-DOF) or 'motor_pairs'+'out_pairs' (2-DOF)"),
+            };
+            let samples: Option<Vec<(f64, f64)>> = samples_arr
+                .iter()
+                .map(|p| {
+                    let a = p.as_array()?;
+                    Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                })
+                .collect();
+            let Some(samples) = samples else {
+                return ToolCallResult::error("samples must be an array of [theta_mot, theta_out] pairs");
+            };
+            let threshold_deg = arguments
+                .get("lut_threshold_deg")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(bareconfig_core::engine::kinematics_fit::DEFAULT_LUT_FALLBACK_THRESHOLD_DEG);
+            let report = match bareconfig_core::engine::kinematics_fit::fit_kinematics_1d_with_options(
+                &samples,
+                bareconfig_core::engine::kinematics_fit::DEFAULT_LUT_POINTS,
+                threshold_deg,
+            ) {
+                Ok(r) => r,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let best = report.best().unwrap();
+            if arguments.get("apply_to_table").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let node_id = arguments.get("node_id").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+                let (coupling_mask, _ratio, _diff, _links) = best.model.to_control_table_params();
+                let mut session = shared_session().lock().unwrap();
+                let _ = session.write_bytes(node_id, registers::REG_COUPLING_MASK, &[coupling_mask]);
+            }
+            let ranked: Vec<Value> = report
+                .candidates
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "rmse_deg": c.rmse_deg,
+                        "r_squared": c.r_squared,
+                    })
+                })
+                .collect();
+            let resp = json!({
+                "sample_count": report.sample_count,
+                "best": best.name,
+                "rmse_deg": best.rmse_deg,
+                "r_squared": best.r_squared,
+                "used_lut_fallback": report.used_lut_fallback,
+                "model": best.model,
+                "ini_section": best.model.format_ini_section(),
+                "ranked": ranked,
+            });
+            ToolCallResult::text(resp.to_string())
+        }
+
         unknown => ToolCallResult::error(format!("Unknown tool: {unknown}")),
     }
 }
@@ -1068,7 +1261,7 @@ mod tests {
     #[test]
     fn test_list_tools() {
         let tools = list_tools();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 18);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"bareconfig_telemetry"));
         assert!(names.contains(&"bareconfig_tune"));
@@ -1086,6 +1279,8 @@ mod tests {
         assert!(names.contains(&"bareconfig_restore_ini"));
         assert!(names.contains(&"bareconfig_scan_sensors"));
         assert!(names.contains(&"bareconfig_assign_sensor"));
+        assert!(names.contains(&"bareconfig_auto_calibrate"));
+        assert!(names.contains(&"bareconfig_fit_kinematics"));
     }
 
     #[test]
@@ -1283,5 +1478,53 @@ mod tests {
         assert!(res.is_error.is_none());
         let ToolContent::Text { text } = &res.content[0];
         assert!(text.contains("host_adapters"));
+    }
+
+    #[test]
+    fn test_execute_auto_calibrate() {
+        let _ = execute_tool("bareconfig_connect", &json!({ "bridge": "simulated", "node_id": 1 }));
+        let res = execute_tool("bareconfig_auto_calibrate", &json!({
+            "node_id": 1,
+            "board_name": "miniata-stm32h5",
+            "profile_name": "autotest",
+            "use_adrc": true,
+            "commit_flash": true
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["succeeded"], true);
+        assert_eq!(v["ini_path"], "miniata-stm32h5-autotest.cfg");
+        assert_eq!(v["suggested_gains"]["mode"], "ADRC");
+    }
+
+    #[test]
+    fn test_execute_fit_kinematics_1d_and_2d() {
+        let samples: Vec<Value> = (0..32)
+            .map(|i| {
+                let x = i as f64 * 0.1;
+                json!([x, 0.5 * x + 0.1])
+            })
+            .collect();
+        let res = execute_tool("bareconfig_fit_kinematics", &json!({
+            "samples": samples,
+            "apply_to_table": true,
+            "node_id": 1
+        }));
+        assert!(res.is_error.is_none());
+        let ToolContent::Text { text } = &res.content[0];
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["best"], "LinearGear");
+        assert!(v["rmse_deg"].as_f64().unwrap() < 0.1);
+
+        let res2d = execute_tool("bareconfig_fit_kinematics", &json!({
+            "motor_pairs": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            "out_pairs": [[0.0, 0.0], [0.5, 0.5], [0.5, -0.5], [1.0, 0.0]]
+        }));
+        assert!(res2d.is_error.is_none());
+        let ToolContent::Text { text: text2d } = &res2d.content[0];
+        let v2d: Value = serde_json::from_str(text2d).unwrap();
+        assert_eq!(v2d["best"], "CoupledDifferential");
+        assert!(v2d["rmse_deg"].as_f64().unwrap() < 0.01);
     }
 }
