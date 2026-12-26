@@ -1,6 +1,7 @@
 //! Board Support Package (BSP) schema, discovery, code generation, and bootloader synthesis.
 
 pub mod discovery;
+pub mod driver_pool;
 
 pub use bare_bsp::{
     codegen, schema, synthesis, timer_solver,
@@ -9,6 +10,10 @@ pub use bare_bsp::{
     BarebootCfgConfig, BarefocBoardConfig, ResolvedSafePin, SafePinSource,
 };
 pub use discovery::BspDiscovery;
+pub use driver_pool::{
+    motor_type_short_name, DriverResourcePool, DriverStageResource, MotorHardwareAllocation,
+    MAX_LOGICAL_MOTORS,
+};
 
 /// Extension trait bridging `bare_bsp::BarefocBoardConfig` to `bareboot_client::BarebootConfig`.
 pub trait BarefocBoardConfigExt {

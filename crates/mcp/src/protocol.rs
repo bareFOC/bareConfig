@@ -1,15 +1,27 @@
-//! JSON-RPC 2.0 Protocol types and schemas for Model Context Protocol (MCP).
+//! Model Context Protocol (MCP `2025-03-26`) JSON-RPC 2.0 wire types.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const JSONRPC_VERSION: &str = "2.0";
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
-    pub jsonrpc: String,
+    #[allow(dead_code)]
+    pub jsonrpc: Option<String>,
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
-    pub params: Option<Value>,
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,18 +35,18 @@ pub struct JsonRpcResponse {
 }
 
 impl JsonRpcResponse {
-    pub fn success(id: Value, result: Value) -> Self {
+    pub fn ok(id: Value, result: Value) -> Self {
         Self {
-            jsonrpc: "2.0".to_string(),
+            jsonrpc: JSONRPC_VERSION.to_string(),
             id,
             result: Some(result),
             error: None,
         }
     }
 
-    pub fn error(id: Value, code: i32, message: impl Into<String>) -> Self {
+    pub fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
         Self {
-            jsonrpc: "2.0".to_string(),
+            jsonrpc: JSONRPC_VERSION.to_string(),
             id,
             result: None,
             error: Some(JsonRpcError {
@@ -47,14 +59,6 @@ impl JsonRpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JsonRpcError {
-    pub code: i32,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
     pub description: String,
@@ -63,62 +67,92 @@ pub struct McpTool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallResult {
-    pub content: Vec<ToolContent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_error: Option<bool>,
+pub struct McpContent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+impl McpContent {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            kind: "text".to_string(),
+            text: text.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ToolContent {
-    #[serde(rename = "text")]
-    Text { text: String },
+pub struct ToolCallResult {
+    pub content: Vec<McpContent>,
+    #[serde(rename = "isError", default)]
+    pub is_error: bool,
 }
 
 impl ToolCallResult {
-    pub fn text(text: impl Into<String>) -> Self {
+    pub fn ok_json(payload: &Value) -> Self {
+        let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
         Self {
-            content: vec![ToolContent::Text { text: text.into() }],
-            is_error: None,
+            content: vec![McpContent::text(text)],
+            is_error: false,
         }
     }
 
-    pub fn error(text: impl Into<String>) -> Self {
+    pub fn err_json(code: &str, message: impl Into<String>, details: Option<Value>) -> Self {
+        let payload = serde_json::json!({
+            "ok": false,
+            "error_code": code,
+            "error": message.into(),
+            "details": details,
+        });
         Self {
-            content: vec![ToolContent::Text { text: text.into() }],
-            is_error: Some(true),
+            content: vec![McpContent::text(
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
+            )],
+            is_error: true,
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+}
 
-    #[test]
-    fn test_jsonrpc_request_deserialization() {
-        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
-        let req: JsonRpcRequest = serde_json::from_str(raw).unwrap();
-        assert_eq!(req.jsonrpc, "2.0");
-        assert_eq!(req.method, "tools/list");
-        assert_eq!(req.id, Some(json!(1)));
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceContents {
+    pub uri: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub text: String,
+}
 
-    #[test]
-    fn test_jsonrpc_success_response() {
-        let resp = JsonRpcResponse::success(json!(1), json!({"status": "ok"}));
-        let serialized = serde_json::to_string(&resp).unwrap();
-        assert!(serialized.contains(r#""status":"ok""#));
-        assert!(serialized.contains(r#""jsonrpc":"2.0""#));
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptArgument {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
 
-    #[test]
-    fn test_jsonrpc_error_response() {
-        let resp = JsonRpcResponse::error(json!(2), -32601, "Method not found");
-        let serialized = serde_json::to_string(&resp).unwrap();
-        assert!(serialized.contains("Method not found"));
-        assert!(serialized.contains("-32601"));
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPrompt {
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<PromptArgument>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptMessage {
+    pub role: String,
+    pub content: McpContent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptResult {
+    pub description: String,
+    pub messages: Vec<PromptMessage>,
 }

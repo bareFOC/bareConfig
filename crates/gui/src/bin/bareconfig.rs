@@ -6,7 +6,10 @@
 fn main() -> eframe::Result<()> {
     // Headless MCP stdio mode: `bareconfig --mcp`.
     if std::env::args().any(|arg| arg == "--mcp") {
-        if let Err(e) = bareconfig_mcp::run_stdio_server() {
+        let session = bareconfig_core::services::WorkbenchSession::new(
+            bareconfig_core::services::SessionConfig::default(),
+        );
+        if let Err(e) = bareconfig_mcp::stdio::run_stdio(session) {
             eprintln!("Error in bareconfig MCP stdio server: {e}");
             std::process::exit(1);
         }

@@ -2,9 +2,11 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
+const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP_DIST_DIR = '/tmp/bareconfig-dist';
-const LOCAL_DIST_DIR = path.resolve(process.cwd(), 'dist');
+const LOCAL_DIST_DIR = path.resolve(WEB_DIR, 'dist');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 
@@ -46,6 +48,11 @@ function ensureBuiltInBackground(forceRetry = false) {
     ...process.env,
     CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || '/tmp/cargo-target',
     CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
+    CARGO_INCREMENTAL: process.env.CARGO_INCREMENTAL || '0',
+    CARGO_PROFILE_RELEASE_OPT_LEVEL: process.env.CARGO_PROFILE_RELEASE_OPT_LEVEL || '1',
+    CARGO_PROFILE_RELEASE_LTO: process.env.CARGO_PROFILE_RELEASE_LTO || 'false',
+    CARGO_PROFILE_RELEASE_DEBUG: process.env.CARGO_PROFILE_RELEASE_DEBUG || '0',
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS: process.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS || '16',
     PATH: `${cargoBin}:/usr/local/bin:/tmp:${process.env.PATH || ''}`,
   };
   const cmd = [
@@ -60,22 +67,21 @@ function ensureBuiltInBackground(forceRetry = false) {
     '  chmod +x /tmp/trunk',
     '  ln -sf /tmp/trunk /usr/local/bin/trunk 2>/dev/null || true',
     'fi',
-    'for repo in bareBoot bareFOC barefoc-master bare-bsp barefoc-registers; do',
+    'for repo in bareBoot bareFOC barefoc-comms barefoc-master bare-bsp barefoc-registers; do',
     '  if [ ! -d "../../$repo" ]; then git clone --depth 1 "https://github.com/bareFOC/${repo}.git" "../../$repo" & fi',
     'done',
     'wait',
     'if [ ! -d "../../bare-commons" ]; then',
     '  GIT_TERMINAL_PROMPT=0 git clone --depth 1 "https://github.com/bareFOC/bare-commons.git" "../../bare-commons" 2>/dev/null || true',
     'fi',
-    'if [ ! -d "../../bare-commons" ] && grep -q "bare-commons" ../../bareBoot/crates/bareboot-protocol/Cargo.toml 2>/dev/null; then',
-    '  git -C ../../bareBoot fetch --depth=20 origin 2>/dev/null || true',
-    '  git -C ../../bareBoot checkout -f f6ea8b8',
+    'if [ ! -d "../../bare-commons" ] && [ -f "../../bareBoot/crates/bareboot-protocol/src/multibus.rs" ]; then',
+    '  node scripts/synth_bare_commons.mjs "../../bare-commons" "../../bareBoot/crates/bareboot-protocol/src/multibus.rs"',
     'fi',
-    'trunk build --release --dist /tmp/bareconfig-dist',
+    'trunk build --release --dist /tmp/bareconfig-dist --skip-version-check',
   ].join('\n');
 
   const logPath = '/tmp/bareconfig-build.log';
-  const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  const child = spawn('bash', ['-c', cmd], { cwd: WEB_DIR, stdio: ['ignore', 'pipe', 'pipe'], env });
   const tailLines = [];
   const logStream = fs.createWriteStream(logPath, { flags: 'w' });
   const capture = (chunk) => {

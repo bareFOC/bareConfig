@@ -1,132 +1,84 @@
-//! CLI Stdio Transport for bareConfig MCP server (`bareconfig --mcp`).
+//! Line-delimited JSON-RPC 2.0 MCP transport over stdin/stdout with auto-disarm on EOF.
 
-use std::io::{self, BufRead, Write};
-use serde_json::{json, Value};
-use super::protocol::{JsonRpcRequest, JsonRpcResponse};
-use super::tools::{execute_tool, list_tools};
+use std::io::{self, BufRead, BufReader};
+use std::sync::Arc;
 
-/// Handles a single JSON-RPC 2.0 request and produces an optional response.
-pub fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-    let id = req.id.unwrap_or(Value::Null);
+use bareconfig_core::services::WorkbenchSession;
 
-    match req.method.as_str() {
-        "initialize" => {
-            let res = json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "bareconfig-mcp-server",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            });
-            Some(JsonRpcResponse::success(id, res))
-        }
+use crate::router::McpRouter;
 
-        "notifications/initialized" => {
-            // Notification: no response required
-            None
-        }
+struct StdioDisconnectGuard {
+    session: Arc<WorkbenchSession>,
+}
 
-        "ping" => {
-            Some(JsonRpcResponse::success(id, json!({})))
-        }
-
-        "tools/list" => {
-            let tools = list_tools();
-            let res = json!({
-                "tools": tools
-            });
-            Some(JsonRpcResponse::success(id, res))
-        }
-
-        "tools/call" => {
-            let params = req.params.unwrap_or(json!({}));
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-
-            let tool_result = execute_tool(tool_name, &arguments);
-            let res = json!({
-                "content": tool_result.content,
-                "isError": tool_result.is_error.unwrap_or(false)
-            });
-            Some(JsonRpcResponse::success(id, res))
-        }
-
-        unknown => {
-            Some(JsonRpcResponse::error(id, -32601, format!("Method not found: {unknown}")))
-        }
+impl StdioDisconnectGuard {
+    fn new(session: Arc<WorkbenchSession>) -> Self {
+        session.notify_remote_client_connected();
+        Self { session }
     }
 }
 
-/// Runs the blocking CLI stdio loop reading stdin and writing stdout lines.
-pub fn run_stdio_server() -> io::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
+impl Drop for StdioDisconnectGuard {
+    fn drop(&mut self) {
+        self.session
+            .notify_remote_client_disconnected("stdio EOF/closed");
+    }
+}
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+/// Runs the MCP stdio server over arbitrary reader/writer streams (useful for unit tests and CLI).
+pub fn run_stdio_io<R: io::Read, W: io::Write>(
+    session: Arc<WorkbenchSession>,
+    reader: R,
+    mut writer: W,
+) -> io::Result<()> {
+    let _guard = StdioDisconnectGuard::new(Arc::clone(&session));
+    let router = McpRouter::new(session, "mcp-stdio");
+    let buf = BufReader::new(reader);
+
+    for line_res in buf.lines() {
+        let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-
-        if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            if let Some(resp) = handle_request(req) {
-                if let Ok(serialized) = serde_json::to_string(&resp) {
-                    writeln!(handle, "{serialized}")?;
-                    handle.flush()?;
-                }
-            }
-        } else {
-            let err = JsonRpcResponse::error(Value::Null, -32700, "Parse error");
-            if let Ok(serialized) = serde_json::to_string(&err) {
-                writeln!(handle, "{serialized}")?;
-                handle.flush()?;
-            }
+        if let Some(resp_json) = router.handle_raw_json(trimmed) {
+            writeln!(writer, "{resp_json}")?;
+            writer.flush()?;
         }
     }
-
     Ok(())
+}
+
+/// Runs the MCP stdio server bound to process `stdin` and `stdout`.
+pub fn run_stdio(session: Arc<WorkbenchSession>) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_stdio_io(session, stdin.lock(), stdout.lock())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bareconfig_core::services::SessionConfig;
 
     #[test]
-    fn test_initialize_round_trip() {
-        let req = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: None,
-        };
-        let resp = handle_request(req).unwrap();
-        assert_eq!(resp.id, json!(1));
-        let result = resp.result.unwrap();
-        assert_eq!(result["serverInfo"]["name"], "bareconfig-mcp-server");
-    }
-
-    #[test]
-    fn test_tools_call_round_trip() {
-        let req = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(2)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "bareconfig_emergency",
-                "arguments": { "node_id": 1 }
-            })),
-        };
-        let resp = handle_request(req).unwrap();
-        assert_eq!(resp.id, json!(2));
-        let result = resp.result.unwrap();
-        assert_eq!(result["isError"], false);
+    fn stdio_handles_initialize_tools_and_disarms_on_eof() {
+        let session = WorkbenchSession::new(SessionConfig::default());
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n"
+        );
+        let mut out = Vec::new();
+        run_stdio_io(Arc::clone(&session), input.as_bytes(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("2025-03-26"));
+        assert!(lines[1].contains("bareconfig_connect"));
+        assert_eq!(session.safety_status().active_remote_clients, 0);
     }
 }
