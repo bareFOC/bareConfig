@@ -61,6 +61,7 @@ bareconfig-gui = { path = "crates/gui" }
 
 # Sibling BareFOC / BareBoot crates (same relative layout as the umbrella root).
 bareboot-client = { path = "../bareBoot/host/bareboot-client" }
+bareboot-passthrough = { path = "../bareBoot/crates/bareboot-passthrough", features = ["std", "serial", "udp"] }
 bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
 bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
 bare-bsp = { path = "../bare-bsp", features = ["foc"] }

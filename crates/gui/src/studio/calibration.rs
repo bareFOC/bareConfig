@@ -262,11 +262,34 @@ pub struct LiveSensorChannel {
     pub prev_angle_rad: f32,
     pub activity_delta_rad: f32,
     pub mag_field_mt: f32,
+    /// Optional 3-axis magnetic flux vector (`[Bx, By, Bz]` in mT) for 3D Hall sensors.
+    pub mag_xyz_mt: Option<[f32; 3]>,
+    pub mag_miss_count: u8,
+    pub bus_detected: bool,
     pub crc_errors: u16,
     pub present: bool,
 }
 
 impl LiveSensorChannel {
+    /// Returns `true` when this channel is a 3-axis Hall sensor (e.g. TMAG5273 / TLV493D).
+    pub fn is_3d_hall(&self) -> bool {
+        let lower = self.short_chip.to_ascii_lowercase();
+        lower.contains("tmag") || lower.contains("tlv493") || lower.contains("3d")
+    }
+    /// Return chip name including TI TMAG5273 A/B/C/D variant inferred from its 7-bit I2C address.
+    pub fn display_chip(&self) -> String {
+        if self.short_chip.to_ascii_lowercase().contains("tmag") {
+            match self.bus_addr_or_cs {
+                0x35 => "TMAG5273A".to_string(),
+                0x22 => "TMAG5273B".to_string(),
+                0x78 => "TMAG5273C".to_string(),
+                0x44 => "TMAG5273D".to_string(),
+                _ => self.short_chip.clone(),
+            }
+        } else {
+            self.short_chip.clone()
+        }
+    }
     pub fn default_for(slot: usize) -> Self {
         let (name, ty, bus, addr, mag, locked, role) = match slot {
             0 => (
@@ -322,6 +345,9 @@ impl LiveSensorChannel {
             prev_angle_rad: 0.0,
             activity_delta_rad: 0.0,
             mag_field_mt: mag,
+            mag_xyz_mt: None,
+            mag_miss_count: 0,
+            bus_detected: true,
             crc_errors: 0,
             present: true,
         }
@@ -348,6 +374,9 @@ impl LiveSensorChannel {
             prev_angle_rad: 0.0,
             activity_delta_rad: 0.0,
             mag_field_mt: 0.0,
+            mag_xyz_mt: None,
+            mag_miss_count: 0,
+            bus_detected: true,
             crc_errors: 0,
             present: false,
         }
@@ -372,6 +401,9 @@ impl LiveSensorChannel {
             prev_angle_rad: 0.0,
             activity_delta_rad: 0.0,
             mag_field_mt: 40.0,
+            mag_xyz_mt: None,
+            mag_miss_count: 0,
+            bus_detected: true,
             crc_errors: 0,
             present: true,
         }
@@ -410,6 +442,8 @@ pub struct CalibrationState {
     pub right_tab: BoardSetupRightTab,
     pub motors: Vec<MotorSlotConfig>,
     pub sensors: Vec<LiveSensorChannel>,
+    /// Live I2C sensor addresses reported by the board's last `CMD_SCAN_SENSORS`.
+    pub scanned_bus_addrs: Vec<u8>,
     pub show_advanced_driver: bool,
     pub show_sensor_bus_tuning: bool,
 
@@ -491,6 +525,7 @@ impl Default for CalibrationState {
             right_tab: BoardSetupRightTab::RotorSensor,
             motors: vec![MotorSlotConfig::default_for(0)],
             sensors: vec![LiveSensorChannel::default_for(0)],
+            scanned_bus_addrs: Vec::new(),
             show_advanced_driver: false,
             show_sensor_bus_tuning: false,
             sensor_bus_freq_hz: 1_000_000,
@@ -743,6 +778,9 @@ impl CalibrationState {
                     } else {
                         0.0
                     },
+                    mag_xyz_mt: None,
+                    mag_miss_count: 0,
+                    bus_detected: true,
                     crc_errors: 0,
                     present: phys,
                 });
@@ -922,6 +960,9 @@ impl CalibrationState {
         }
 
         // Update dynamic sensor channels (MotorBound mirrors its bound motor's live rotor angle)
+        if let Some(ref scanned) = data.scanned_sensor_addrs {
+            self.scanned_bus_addrs = scanned.clone();
+        }
         for (i, s) in self.sensors.iter_mut().enumerate() {
             let new_angle = match s.role {
                 SensorRole::MotorBound { motor_slot } => {
@@ -955,12 +996,50 @@ impl CalibrationState {
                 0.0
             };
             if s.has_physical_encoder() {
+                if let Some(&addr) = data.dyn_sensor_bus_addrs.get(i) {
+                    if addr != 0 {
+                        s.bus_addr_or_cs = addr;
+                        s.present = true;
+                        if let Some(ref scanned) = data.scanned_sensor_addrs {
+                            if !scanned.is_empty() {
+                                s.bus_detected = scanned.contains(&addr);
+                            } else {
+                                s.bus_detected = true;
+                            }
+                        } else {
+                            s.bus_detected = true;
+                        }
+                    } else if !s.user_added && !data.dyn_sensor_bus_addrs.is_empty() {
+                        s.bus_addr_or_cs = 0;
+                        s.present = false;
+                        s.bus_detected = false;
+                    }
+                }
+                if s.is_3d_hall() {
+                    if let Some(Some(xyz)) = data.dyn_sensor_mag_xyz.get(i) {
+                        s.mag_xyz_mt = Some(*xyz);
+                        s.mag_miss_count = 0;
+                        let bn = (xyz[0] * xyz[0] + xyz[1] * xyz[1] + xyz[2] * xyz[2]).sqrt();
+                        if bn > 0.1 {
+                            s.angle_rad = xyz[1].atan2(xyz[0]);
+                        }
+                    } else if !data.dyn_sensor_mag_xyz.is_empty() {
+                        s.mag_miss_count = s.mag_miss_count.saturating_add(1);
+                        if s.mag_miss_count >= 5 {
+                            s.mag_xyz_mt = None;
+                            s.mag_field_mt = 0.0;
+                            if s.bus_addr_or_cs == 0 && !s.user_added {
+                                s.present = false;
+                            }
+                        }
+                    }
+                }
                 if let Some(&mag) = data
                     .dyn_sensor_mag_fields
                     .get(i)
                     .or_else(|| data.sensor_mag_fields.get(i))
                 {
-                    if mag > 0.0 {
+                    if mag >= 0.0 {
                         s.mag_field_mt = mag;
                     }
                 }
@@ -979,6 +1058,7 @@ impl CalibrationState {
         );
         for (idx, info) in discovered.iter().enumerate() {
             if let Some(s) = self.sensors.get_mut(idx) {
+                s.present = true;
                 if !s.cfg_locked {
                     s.sensor_type_id = info.sensor_type_id;
                     s.bus_addr_or_cs = info.bus_addr_or_cs;
@@ -987,10 +1067,18 @@ impl CalibrationState {
             } else {
                 let new_slot = self.sensors.len();
                 let mut ch = LiveSensorChannel::new_external(new_slot);
+                ch.present = true;
                 ch.sensor_type_id = info.sensor_type_id;
                 ch.bus_addr_or_cs = info.bus_addr_or_cs;
                 ch.refresh_labels();
                 self.sensors.push(ch);
+            }
+        }
+        // Dynamically hide unlocked sensors that were not detected in the scan.
+        for (idx, s) in self.sensors.iter_mut().enumerate() {
+            if idx >= discovered.len() && !s.cfg_locked {
+                s.present = false;
+                s.mag_xyz_mt = None;
             }
         }
         self.discovered_sensors = discovered;
@@ -1099,22 +1187,22 @@ impl CalibrationState {
         // Persist sensor bus tuning registers
         worker.send(WorkerCommand::WriteRegister {
             node_id,
-            address: registers::REG_SENSOR_BUS_FREQ_HZ,
+            address: registers::MB_SENSOR_BUS_FREQ_HZ,
             data: self.sensor_bus_freq_hz.to_le_bytes().to_vec(),
         });
         worker.send(WorkerCommand::WriteRegister {
             node_id,
-            address: registers::REG_SENSOR_RANGE,
+            address: registers::MB_SENSOR_RANGE,
             data: vec![self.sensor_range],
         });
         worker.send(WorkerCommand::WriteRegister {
             node_id,
-            address: registers::REG_SENSOR_AVERAGING,
+            address: registers::MB_SENSOR_AVERAGING,
             data: vec![self.sensor_averaging],
         });
         worker.send(WorkerCommand::WriteRegister {
             node_id,
-            address: registers::REG_SENSOR_CRC_ENABLE,
+            address: registers::MB_SENSOR_CRC_ENABLE,
             data: vec![u8::from(self.sensor_crc_enable)],
         });
         worker.send(WorkerCommand::CommitSector15Nvm { node_id });
@@ -1137,9 +1225,1149 @@ impl CalibrationState {
     }
 }
 
-/// Renders Stage 3: Board Setup with two clean stacked structural sections:
-/// 1. `Motors & Hardware` (each motor owns its own rotor sensor + live FOC diagnostics)
-/// 2. `External & Joint Sensors` (stacked directly below for all non-motor / joint output sensors)
+/// Renders `HARDWARE SETUP -> Drivers` (driver slots, enables, motor-type/bridge budget).
+pub fn render_drivers_setup(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+) -> CalibrationAction {
+    let mut action = CalibrationAction::None;
+    let surface = theme.base_200();
+    let border = theme.base_300();
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let success = theme.success();
+    let warning = theme.warning();
+
+    if state.motors.is_empty() {
+        state.motors.push(MotorSlotConfig::default_for(0));
+    }
+    if state.selected_motor_slot >= state.motors.len() {
+        state.selected_motor_slot = 0;
+    }
+
+    let outer_w = (ui.available_width() - 4.0).max(260.0);
+    let enabled_count = state.motors.iter().filter(|m| m.enabled).count();
+    let subtitle = format!(
+        "{enabled_count}/{} driver slots enabled · Configure onboard power stages, half-bridge budget & driver type.",
+        state.motors.len()
+    );
+    let save_label = if state.dirty {
+        "Save to Board & Profile *"
+    } else {
+        "Save to Board & Profile"
+    };
+    let status_text = state.save_status.clone();
+    let mut do_save = false;
+    let mut do_continue = false;
+
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        outer_w,
+        "cpu",
+        "Drivers",
+        &subtitle,
+        if status_text.is_empty() {
+            None
+        } else {
+            Some((status_text.as_str(), success))
+        },
+        |_ui| {},
+    );
+    let _ = (save_label, &mut do_save, &mut do_continue, &mut action);
+    if do_save {
+        state.save_board_and_profile(worker);
+    }
+    if do_continue {
+        state.stop_open_loop(worker);
+        action = CalibrationAction::ContinueToDrive;
+    }
+
+    ui.add_space(10.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("drivers_setup_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - 12.0).max(260.0);
+            ui.set_max_width(content_w);
+
+            let motor_types: Vec<MotorType> = state.motors.iter().map(|m| m.motor_type).collect();
+            let hb_counts: Vec<u8> = state.motors.iter().map(|m| m.half_bridge_count).collect();
+            let budget_lbl = bareconfig_core::engine::registers::half_bridge_budget_label(
+                &motor_types,
+                &hb_counts,
+            );
+
+            ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("POWER STAGE BUDGET")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(budget_lbl)
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(theme.primary()),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Driver IC and pinout are compiled from barefoc.cfg. Each driver slot exposes its half-bridge count and supported motor types (capable_motor_mask).",
+                    )
+                    .size(11.0)
+                    .color(text_muted),
+                );
+            });
+
+            ui.add_space(ui_kit::COL_GAP);
+
+            let cols = if content_w >= 860.0 {
+                2usize
+            } else {
+                1usize
+            };
+            let card_w = ((content_w - ui_kit::COL_GAP * (cols.saturating_sub(1) as f32))
+                / cols as f32)
+                .max(240.0);
+
+            for chunk_start in (0..state.motors.len()).step_by(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
+                    for idx in chunk_start..(chunk_start + cols).min(state.motors.len()) {
+                        let m = &mut state.motors[idx];
+                        let border_col = if m.enabled {
+                            theme.primary().linear_multiply(0.55)
+                        } else {
+                            border
+                        };
+                        Frame::new()
+                            .fill(surface)
+                            .stroke(Stroke::new(1.0, border_col))
+                            .corner_radius(CornerRadius::same(ui_kit::CARD_RADIUS))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                let inner_card_w = (card_w - 26.0).max(160.0);
+                                ui.set_min_width(inner_card_w);
+                                ui.set_max_width(inner_card_w);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(inner_card_w);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_card_w, 0.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("D{}", m.slot))
+                                                    .monospace()
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(if m.enabled {
+                                                        theme.primary()
+                                                    } else {
+                                                        text_muted
+                                                    }),
+                                            );
+                                            ui.label(
+                                                RichText::new(&m.driver_ic)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(text_main),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .checkbox(&mut m.enabled, "Enabled")
+                                                        .changed()
+                                                    {
+                                                        state.dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                    ui.add_space(6.0);
+                                    let opts =
+                                        bareconfig_core::engine::registers::motor_type_options(
+                                            m.capable_motor_mask,
+                                            m.runtime_configurable,
+                                        );
+                                    let fmt_mt = |t: MotorType| match t {
+                                        MotorType::None => "None",
+                                        MotorType::Bldc => "BLDC",
+                                        MotorType::Dc => "DC",
+                                        MotorType::Stepper => "Stepper",
+                                    };
+                                    let capable_str = opts
+                                        .iter()
+                                        .filter(|t| **t != MotorType::None)
+                                        .map(|t| fmt_mt(*t))
+                                        .collect::<Vec<_>>()
+                                        .join(" / ");
+                                    let mode_badge = if m.runtime_configurable {
+                                        "Runtime-switchable"
+                                    } else {
+                                        "Compiled fixed"
+                                    };
+                                    let mode_col = if m.runtime_configurable {
+                                        success
+                                    } else {
+                                        warning
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} half-bridges",
+                                                m.half_bridge_count
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(text_muted),
+                                        );
+                                        ui.label(RichText::new("·").color(text_muted));
+                                        ui.label(
+                                            RichText::new(if capable_str.is_empty() {
+                                                fmt_mt(m.motor_type).to_string()
+                                            } else {
+                                                capable_str
+                                            })
+                                            .size(11.0)
+                                            .strong()
+                                            .color(text_main),
+                                        );
+                                        ui.label(RichText::new("·").color(text_muted));
+                                        ui.label(
+                                            RichText::new(mode_badge)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(mode_col),
+                                        );
+                                    });
+                                    if !m.has_per_phase_shunts {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new("No per-phase inline shunts")
+                                                .size(10.5)
+                                                .color(text_muted),
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                });
+                ui.add_space(ui_kit::COL_GAP);
+            }
+
+            ui.add_space(8.0);
+        });
+
+    action
+}
+
+/// Renders `HARDWARE SETUP -> Sensors` (rotor sensors, external sensors & bus discovery).
+pub fn render_sensors_setup(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+) -> CalibrationAction {
+    let mut action = CalibrationAction::None;
+    let surface = theme.base_200();
+    let border = theme.base_300();
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let accent = theme.accent_barefoc();
+    let success = theme.success();
+    let warning = theme.warning();
+
+    if state.motors.is_empty() {
+        state.motors.push(MotorSlotConfig::default_for(0));
+    }
+    if state.sensors.is_empty() {
+        state.sensors.push(LiveSensorChannel::default_for(0));
+    }
+    if state.selected_motor_slot >= state.motors.len() {
+        state.selected_motor_slot = 0;
+    }
+
+    let outer_w = (ui.available_width() - 4.0).max(260.0);
+    let connected_count = state
+        .sensors
+        .iter()
+        .filter(|s| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+        .count();
+    let subtitle = format!(
+        "{connected_count} connected sensor{} · Rotor encoders, external joint sensors & bus discovery.",
+        if connected_count == 1 { "" } else { "s" }
+    );
+    let save_label = if state.dirty {
+        "Save to Board & Profile *"
+    } else {
+        "Save to Board & Profile"
+    };
+    let status_text = state.save_status.clone();
+    let mut do_save = false;
+    let mut do_continue = false;
+
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        outer_w,
+        "compass",
+        "Sensors",
+        &subtitle,
+        if status_text.is_empty() {
+            None
+        } else {
+            Some((status_text.as_str(), success))
+        },
+        |_ui| {},
+    );
+    let _ = (save_label, &mut do_save, &mut do_continue, &mut action);
+    if do_save {
+        state.save_board_and_profile(worker);
+    }
+    if do_continue {
+        state.stop_open_loop(worker);
+        action = CalibrationAction::ContinueToDrive;
+    }
+
+    ui.add_space(10.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("sensors_setup_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - 12.0).max(260.0);
+            ui.set_max_width(content_w);
+
+            ui_kit::section_card(ui, theme, content_w, |ui, inner_w| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 0.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("CONNECTED SENSORS")
+                                .size(10.5)
+                                .strong()
+                                .color(text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::secondary_button(ui, theme, "Scan Bus", true).clicked() {
+                                worker.send(WorkerCommand::ScanSensors {
+                                    node_id: state.active_node_id,
+                                });
+                            }
+                        });
+                    },
+                );
+                ui.add_space(8.0);
+
+                let cols = if inner_w >= 720.0 {
+                    2usize
+                } else {
+                    1usize
+                };
+                let card_w = ((inner_w - ui_kit::COL_GAP * (cols.saturating_sub(1) as f32))
+                    / cols as f32)
+                    .max(180.0);
+
+                let connected_indices: Vec<usize> = state
+                    .sensors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if connected_indices.is_empty() {
+                    ui.label(
+                        RichText::new("No connected sensors detected yet — click Scan Bus.")
+                            .size(12.0)
+                            .color(text_muted),
+                    );
+                }
+
+                for chunk in connected_indices.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
+                        for &idx in chunk {
+                            let s = &state.sensors[idx];
+                            let role_text = match s.role {
+                                SensorRole::MotorBound { motor_slot } => {
+                                    format!("Rotor · M{motor_slot}")
+                                }
+                                SensorRole::ExternalJoint => "Joint Output".to_string(),
+                            };
+                            let status_col = if s.present && s.crc_errors == 0 {
+                                success
+                            } else if s.present {
+                                warning
+                            } else {
+                                text_muted
+                            };
+                            Frame::new()
+                                .fill(theme.base_100())
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    let inner_card_w = (card_w - 22.0).max(150.0);
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(inner_card_w);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(inner_card_w, 0.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("S{}", s.slot))
+                                                        .monospace()
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(status_col),
+                                                );
+                                                ui.label(
+                                                    RichText::new(s.display_chip())
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(text_main),
+                                                );
+                                                let addr_label = if s.bus_addr_or_cs != 0 {
+                                                    format!("0x{:02X}", s.bus_addr_or_cs)
+                                                } else {
+                                                    s.bus_tag.clone()
+                                                };
+                                                ui.label(
+                                                    RichText::new(addr_label)
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(role_text)
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(accent),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if s.is_3d_hall() {
+                                                let (x, y, z) = match s.mag_xyz_mt {
+                                                    Some([x, y, z]) => (
+                                                        format!("{x:+.1}"),
+                                                        format!("{y:+.1}"),
+                                                        format!("{z:+.1}"),
+                                                    ),
+                                                    None => (
+                                                        "--".to_string(),
+                                                        "--".to_string(),
+                                                        "--".to_string(),
+                                                    ),
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "X {x}  Y {y}  Z {z} mT"
+                                                    ))
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(text_main),
+                                                );
+                                                let mag_suffix = if !s.bus_detected {
+                                                    "·  Not detected (unplugged)".to_string()
+                                                } else if s.mag_field_mt > 0.1 {
+                                                    let deg = s.angle_rad.to_degrees();
+                                                    format!("·  |B| {:.1} mT  ·  {deg:+.1}°", s.mag_field_mt)
+                                                } else {
+                                                    "·  No magnet (0.0 mT)".to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(mag_suffix)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if !s.bus_detected {
+                                                        egui::Color32::from_rgb(235, 110, 110)
+                                                    } else if s.mag_field_mt > 0.1 {
+                                                        text_muted
+                                                    } else {
+                                                        egui::Color32::from_rgb(230, 175, 85)
+                                                    }),
+                                                );
+                                            } else {
+                                                let deg = s.angle_rad.to_degrees();
+                                                ui.label(
+                                                    RichText::new(format!("{deg:+.1}°"))
+                                                        .monospace()
+                                                        .size(14.0)
+                                                        .strong()
+                                                        .color(text_main),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.1} mT",
+                                                        s.mag_field_mt
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(text_muted),
+                                                );
+                                            }
+                                            if s.crc_errors > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("CRC {}", s.crc_errors))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(warning),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(ui_kit::COL_GAP);
+                }
+
+                // Show sensors physically detected by the board's live I2C scan
+                // that are not yet assigned to any configured slot.
+                let assigned_addrs: Vec<u8> = state
+                    .sensors
+                    .iter()
+                    .filter(|s| s.bus_addr_or_cs != 0)
+                    .map(|s| s.bus_addr_or_cs)
+                    .collect();
+                let unassigned: Vec<u8> = state
+                    .scanned_bus_addrs
+                    .iter()
+                    .copied()
+                    .filter(|a| *a != 0 && !assigned_addrs.contains(a))
+                    .collect();
+                if !unassigned.is_empty() {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("DETECTED ON BUS (UNASSIGNED)")
+                            .size(10.0)
+                            .strong()
+                            .color(warning),
+                    );
+                    ui.add_space(4.0);
+                    let mut assign_req: Option<(usize, u8)> = None;
+                    for addr in unassigned {
+                        let variant_name = match addr {
+                            0x35 => "TMAG5273A",
+                            0x22 => "TMAG5273B",
+                            0x78 => "TMAG5273C",
+                            0x44 => "TMAG5273D",
+                            _ => "TMAG5273",
+                        };
+                        let first_empty = state
+                            .sensors
+                            .iter()
+                            .position(|s| s.bus_addr_or_cs == 0);
+                        Frame::new()
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, warning.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("{variant_name}  0x{addr:02X}"))
+                                            .monospace()
+                                            .size(12.0)
+                                            .strong()
+                                            .color(text_main),
+                                    );
+                                    ui.add_space(8.0);
+                                    for slot in 0..state.sensors.len().min(4) {
+                                        let active = first_empty == Some(slot);
+                                        if ui_kit::compact_button(
+                                            ui,
+                                            theme,
+                                            &format!("Assign S{slot}"),
+                                            active,
+                                        )
+                                        .clicked()
+                                        {
+                                            assign_req = Some((slot, addr));
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    if let Some((slot, addr)) = assign_req {
+                        let node_id = state.active_node_id;
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR0_TYPE + (slot as u16) * 4,
+                            data: 2u32.to_le_bytes().to_vec(),
+                        });
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR0_BUS_ADDR + (slot as u16) * 4,
+                            data: (addr as u32).to_le_bytes().to_vec(),
+                        });
+                        if let Some(s) = state.sensors.get_mut(slot) {
+                            s.sensor_type_id = 2;
+                            s.bus_addr_or_cs = addr;
+                            s.short_chip = "TMAG5273".to_string();
+                            s.present = true;
+                            s.bus_detected = true;
+                        }
+                        state.dirty = true;
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+
+            render_external_sensors_section(
+                state, ui, worker, theme, surface, border, text_main, text_muted, accent, success,
+                warning, content_w,
+            );
+
+            ui.add_space(8.0);
+        });
+
+    action
+}
+
+/// Renders Stage 3: combined Hardware Setup (kept for compatibility).
+#[allow(dead_code)]
+pub fn render_hardware_setup(
+    state: &mut CalibrationState,
+    _vector_scope: &mut VectorScopeState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+) -> CalibrationAction {
+    let mut action = CalibrationAction::None;
+    let surface = theme.base_200();
+    let border = theme.base_300();
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let accent = theme.accent_barefoc();
+    let success = theme.success();
+    let warning = theme.warning();
+
+    if state.motors.is_empty() {
+        state.motors.push(MotorSlotConfig::default_for(0));
+    }
+    if state.sensors.is_empty() {
+        state.sensors.push(LiveSensorChannel::default_for(0));
+    }
+    if state.selected_motor_slot >= state.motors.len() {
+        state.selected_motor_slot = 0;
+    }
+
+    let outer_w = (ui.available_width() - 4.0).max(260.0);
+    let enabled_count = state.motors.iter().filter(|m| m.enabled).count();
+    let subtitle = format!(
+        "{enabled_count}/{} driver slots active · {} sensors configured · Drivers, rotor sensors & external bus sensors.",
+        state.motors.len(),
+        state.sensors.len()
+    );
+    let save_label = if state.dirty {
+        "Save to Board & Profile *"
+    } else {
+        "Save to Board & Profile"
+    };
+    let status_text = state.save_status.clone();
+    let mut do_save = false;
+    let mut do_continue = false;
+
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        outer_w,
+        "settings",
+        "Hardware Setup",
+        &subtitle,
+        if status_text.is_empty() {
+            None
+        } else {
+            Some((status_text.as_str(), success))
+        },
+        |_ui| {},
+    );
+    let _ = (save_label, &mut do_save, &mut do_continue, &mut action);
+    if do_save {
+        state.save_board_and_profile(worker);
+    }
+    if do_continue {
+        state.stop_open_loop(worker);
+        action = CalibrationAction::ContinueToDrive;
+    }
+
+    ui.add_space(10.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("hardware_setup_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - 4.0).max(260.0);
+            ui.set_max_width(content_w);
+
+            ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.label(
+                        RichText::new("CONNECTED SENSORS")
+                            .size(10.5)
+                            .strong()
+                            .color(text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Clock:").size(10.5).color(text_muted));
+                    for (lbl, hz) in [("100k", 100_000u32), ("400k", 400_000), ("1M", 1_000_000)] {
+                        if ui_kit::compact_button(ui, theme, lbl, state.sensor_bus_freq_hz == hz).clicked() {
+                            state.sensor_bus_freq_hz = hz;
+                            state.dirty = true;
+                            worker.send(WorkerCommand::WriteRegister {
+                                node_id: state.active_node_id,
+                                address: registers::MB_SENSOR_BUS_FREQ_HZ,
+                                data: hz.to_le_bytes().to_vec(),
+                            });
+                        }
+                    }
+                    if ui_kit::secondary_button(ui, theme, "Scan Bus", true).clicked() {
+                        worker.send(WorkerCommand::ScanSensors {
+                            node_id: state.active_node_id,
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+
+                let cols = if content_w >= 860.0 {
+                    2usize
+                } else {
+                    1usize
+                };
+                let card_w = ((content_w - 32.0 - ui_kit::COL_GAP * (cols.saturating_sub(1) as f32))
+                    / cols as f32)
+                    .max(220.0);
+
+                let connected_indices: Vec<usize> = state
+                    .sensors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if connected_indices.is_empty() {
+                    ui.label(
+                        RichText::new("No connected sensors detected yet — click Scan Bus.")
+                            .size(12.0)
+                            .color(text_muted),
+                    );
+                }
+
+                for chunk in connected_indices.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
+                        for &idx in chunk {
+                            let s = &state.sensors[idx];
+                            let role_text = match s.role {
+                                SensorRole::MotorBound { motor_slot } => {
+                                    format!("Rotor · M{motor_slot}")
+                                }
+                                SensorRole::ExternalJoint => "Joint Output".to_string(),
+                            };
+                            let status_col = if s.present && s.crc_errors == 0 {
+                                success
+                            } else if s.present {
+                                warning
+                            } else {
+                                text_muted
+                            };
+                            Frame::new()
+                                .fill(theme.base_100())
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    let inner_card_w = (card_w - 22.0).max(150.0);
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(inner_card_w);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(inner_card_w, 0.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("S{}", s.slot))
+                                                        .monospace()
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(status_col),
+                                                );
+                                                ui.label(
+                                                    RichText::new(s.display_chip())
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(text_main),
+                                                );
+                                                let addr_label = if s.bus_addr_or_cs != 0 {
+                                                    format!("0x{:02X}", s.bus_addr_or_cs)
+                                                } else {
+                                                    s.bus_tag.clone()
+                                                };
+                                                ui.label(
+                                                    RichText::new(addr_label)
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(role_text)
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(accent),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if s.is_3d_hall() {
+                                                let (x, y, z) = match s.mag_xyz_mt {
+                                                    Some([x, y, z]) => (
+                                                        format!("{x:+.1}"),
+                                                        format!("{y:+.1}"),
+                                                        format!("{z:+.1}"),
+                                                    ),
+                                                    None => (
+                                                        "--".to_string(),
+                                                        "--".to_string(),
+                                                        "--".to_string(),
+                                                    ),
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "X {x}  Y {y}  Z {z} mT"
+                                                    ))
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(text_main),
+                                                );
+                                                let mag_suffix = if !s.bus_detected {
+                                                    "·  Not detected (unplugged)".to_string()
+                                                } else if s.mag_field_mt > 0.1 {
+                                                    let deg = s.angle_rad.to_degrees();
+                                                    format!("·  |B| {:.1} mT  ·  {deg:+.1}°", s.mag_field_mt)
+                                                } else {
+                                                    "·  No magnet (0.0 mT)".to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(mag_suffix)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if !s.bus_detected {
+                                                        egui::Color32::from_rgb(235, 110, 110)
+                                                    } else if s.mag_field_mt > 0.1 {
+                                                        text_muted
+                                                    } else {
+                                                        egui::Color32::from_rgb(230, 175, 85)
+                                                    }),
+                                                );
+                                            } else {
+                                                let deg = s.angle_rad.to_degrees();
+                                                ui.label(
+                                                    RichText::new(format!("{deg:+.1}°"))
+                                                        .monospace()
+                                                        .size(14.0)
+                                                        .strong()
+                                                        .color(text_main),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.1} mT",
+                                                        s.mag_field_mt
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(text_muted),
+                                                );
+                                            }
+                                            if s.crc_errors > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("CRC {}", s.crc_errors))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(warning),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(ui_kit::COL_GAP);
+                }
+
+                // Show sensors physically detected by the board's live I2C scan
+                // that are not yet assigned to any configured slot.
+                let assigned_addrs: Vec<u8> = state
+                    .sensors
+                    .iter()
+                    .filter(|s| s.bus_addr_or_cs != 0)
+                    .map(|s| s.bus_addr_or_cs)
+                    .collect();
+                let unassigned: Vec<u8> = state
+                    .scanned_bus_addrs
+                    .iter()
+                    .copied()
+                    .filter(|a| *a != 0 && !assigned_addrs.contains(a))
+                    .collect();
+                if !unassigned.is_empty() {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("DETECTED ON BUS (UNASSIGNED)")
+                            .size(10.0)
+                            .strong()
+                            .color(warning),
+                    );
+                    ui.add_space(4.0);
+                    let mut assign_req: Option<(usize, u8)> = None;
+                    for addr in unassigned {
+                        let variant_name = match addr {
+                            0x35 => "TMAG5273A",
+                            0x22 => "TMAG5273B",
+                            0x78 => "TMAG5273C",
+                            0x44 => "TMAG5273D",
+                            _ => "TMAG5273",
+                        };
+                        let first_empty = state
+                            .sensors
+                            .iter()
+                            .position(|s| s.bus_addr_or_cs == 0);
+                        Frame::new()
+                            .fill(theme.base_100())
+                            .stroke(Stroke::new(1.0, warning.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("{variant_name}  0x{addr:02X}"))
+                                            .monospace()
+                                            .size(12.0)
+                                            .strong()
+                                            .color(text_main),
+                                    );
+                                    ui.add_space(8.0);
+                                    for slot in 0..state.sensors.len().min(4) {
+                                        let active = first_empty == Some(slot);
+                                        if ui_kit::compact_button(
+                                            ui,
+                                            theme,
+                                            &format!("Assign S{slot}"),
+                                            active,
+                                        )
+                                        .clicked()
+                                        {
+                                            assign_req = Some((slot, addr));
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    if let Some((slot, addr)) = assign_req {
+                        let node_id = state.active_node_id;
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR0_TYPE + (slot as u16) * 4,
+                            data: 2u32.to_le_bytes().to_vec(),
+                        });
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR0_BUS_ADDR + (slot as u16) * 4,
+                            data: (addr as u32).to_le_bytes().to_vec(),
+                        });
+                        if let Some(s) = state.sensors.get_mut(slot) {
+                            s.sensor_type_id = 2;
+                            s.bus_addr_or_cs = addr;
+                            s.short_chip = "TMAG5273".to_string();
+                            s.present = true;
+                            s.bus_detected = true;
+                        }
+                        state.dirty = true;
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+
+            render_external_sensors_section(
+                state, ui, worker, theme, surface, border, text_main, text_muted, accent, success,
+                warning, content_w,
+            );
+
+            ui.add_space(8.0);
+        });
+
+    action
+}
+
+/// Renders `JOINTS & DRIVE -> Motors` (motor specs, open-loop spin, alignment & diagnostics).
+pub fn render_motors_setup(
+    state: &mut CalibrationState,
+    vector_scope: &mut VectorScopeState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+) -> CalibrationAction {
+    let mut action = CalibrationAction::None;
+    let surface = theme.base_200();
+    let border = theme.base_300();
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let accent = theme.accent_barefoc();
+    let success = theme.success();
+    let warning = theme.warning();
+
+    if state.motors.is_empty() {
+        state.motors.push(MotorSlotConfig::default_for(0));
+    }
+    if state.sensors.is_empty() {
+        state.sensors.push(LiveSensorChannel::default_for(0));
+    }
+    if state.selected_motor_slot >= state.motors.len() {
+        state.selected_motor_slot = 0;
+    }
+
+    let outer_w = (ui.available_width() - 4.0).max(260.0);
+    let (cal_count, enabled_count) = state.aligned_enabled_counts();
+    let subtitle = format!(
+        "{enabled_count}/{} motors enabled · {cal_count} aligned · Motor type, pole pairs, alignment, spin test & diagnostics.",
+        state.motors.len()
+    );
+    let save_label = if state.dirty {
+        "Save to Board & Profile *"
+    } else {
+        "Save to Board & Profile"
+    };
+    let status_text = state.save_status.clone();
+    let mut do_save = false;
+    let mut do_continue = false;
+
+    ui_kit::workspace_header(
+        ui,
+        theme,
+        outer_w,
+        "bolt",
+        "Motors",
+        &subtitle,
+        if status_text.is_empty() {
+            None
+        } else {
+            Some((status_text.as_str(), success))
+        },
+        |_ui| {},
+    );
+    let _ = (save_label, &mut do_save, &mut do_continue, &mut action);
+    if do_save {
+        state.save_board_and_profile(worker);
+    }
+    if do_continue {
+        state.stop_open_loop(worker);
+        action = CalibrationAction::ContinueToDrive;
+    }
+
+    ui.add_space(10.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("motors_setup_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - 4.0).max(260.0);
+            ui.set_max_width(content_w);
+
+            render_motor_channel_rail(
+                state, ui, worker, theme, surface, border, text_main, text_muted, success, warning,
+                content_w,
+            );
+
+            ui.add_space(ui_kit::COL_GAP);
+
+            let inner_surface = theme.base_100();
+            ui_kit::two_column_split_with(
+                ui,
+                content_w,
+                0.55,
+                state,
+                |state, ui, left_w| {
+                    ui_kit::section_card(ui, theme, left_w, |ui, _inner_w| {
+                        render_motor_bringup_pane(
+                            state, ui, worker, theme, border, text_main, text_muted, accent,
+                            success, warning,
+                        );
+                    });
+                },
+                |state, ui, right_w| {
+                    ui_kit::section_card(ui, theme, right_w, |ui, _inner_w| {
+                        render_motor_diagnostics_pane(
+                            state, vector_scope, ui, theme, inner_surface, border, text_main,
+                            text_muted, accent, success, warning,
+                        );
+                    });
+                },
+            );
+
+            ui.add_space(14.0);
+
+            render_auto_calibrate_section(
+                state, ui, worker, surface, border, text_main, text_muted, accent, success, warning,
+                theme.error(),
+            );
+
+            ui.add_space(8.0);
+        });
+
+    action
+}
+
+/// Legacy combined view kept for callers that invoke `render_calibration` directly.
+#[allow(dead_code)]
 pub fn render_calibration(
     state: &mut CalibrationState,
     vector_scope: &mut VectorScopeState,
@@ -2711,7 +3939,7 @@ fn render_motor_rotor_sensor_pane(
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Motor rotor sensors are configured here in Board Setup and shown read-only in Joints.")
+        RichText::new("Motor rotor sensors are configured here in Hardware Setup and shown read-only in Joints.")
             .size(11.0)
             .color(text_muted),
     );
@@ -3126,7 +4354,7 @@ fn render_external_sensors_section(
                             {
                                 freq_changed = true;
                             }
-                            for (lbl, hz) in [("400k", 400_000u32), ("1M", 1_000_000), ("4M", 4_000_000)] {
+                            for (lbl, hz) in [("100k", 100_000u32), ("400k", 400_000), ("1M", 1_000_000), ("4M", 4_000_000)] {
                                 if ui_kit::compact_button(ui, theme, lbl, state.sensor_bus_freq_hz == hz).clicked() {
                                     state.sensor_bus_freq_hz = hz;
                                     freq_changed = true;
@@ -3136,7 +4364,7 @@ fn render_external_sensors_section(
                                 state.dirty = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_SENSOR_BUS_FREQ_HZ,
+                                    address: registers::MB_SENSOR_BUS_FREQ_HZ,
                                     data: state.sensor_bus_freq_hz.to_le_bytes().to_vec(),
                                 });
                             }
@@ -3169,7 +4397,7 @@ fn render_external_sensors_section(
                                 state.dirty = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_SENSOR_RANGE,
+                                    address: registers::MB_SENSOR_RANGE,
                                     data: vec![state.sensor_range],
                                 });
                             }
@@ -3198,7 +4426,7 @@ fn render_external_sensors_section(
                                 state.dirty = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_SENSOR_AVERAGING,
+                                    address: registers::MB_SENSOR_AVERAGING,
                                     data: vec![state.sensor_averaging],
                                 });
                             }
@@ -3214,7 +4442,7 @@ fn render_external_sensors_section(
                                 state.dirty = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_SENSOR_CRC_ENABLE,
+                                    address: registers::MB_SENSOR_CRC_ENABLE,
                                     data: vec![u8::from(state.sensor_crc_enable)],
                                 });
                             }
@@ -3854,7 +5082,7 @@ fn render_auto_calibrate_section(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_kinematics_fit_section(
+pub(crate) fn render_kinematics_fit_section(
     state: &mut CalibrationState,
     ui: &mut Ui,
     worker: &WorkerHandles,
@@ -3866,7 +5094,7 @@ fn render_kinematics_fit_section(
     success: egui::Color32,
     warning: egui::Color32,
 ) {
-    use bareconfig_core::engine::kinematics_fit::{eval_four_bar, fit_kinematics_1d};
+    use bareconfig_core::engine::kinematics_fit::fit_kinematics_1d;
 
     Frame::new()
         .fill(surface)
@@ -3890,31 +5118,27 @@ fn render_kinematics_fit_section(
                         .clicked()
                     {
                         if state.kin_samples.len() < 8 {
-                            // Generate a preview 4-bar sweep when no live sweep trace is loaded.
-                            state.kin_samples = (0..64)
-                                .filter_map(|i| {
-                                    let x = -0.5 + i as f64 * 0.035;
-                                    let y = eval_four_bar(1.0, 0.35, 1.0, 0.6, x + 0.2, 1)? + 0.1;
-                                    Some((x, y))
-                                })
-                                .collect();
-                        }
-                        match fit_kinematics_1d(&state.kin_samples) {
-                            Ok(report) => {
-                                let best_name = report
-                                    .best()
-                                    .map(|b| format!("{} (RMSE {:.3}°)", b.name, b.rmse_deg))
-                                    .unwrap_or_default();
-                                state.kin_selected_candidate = report.best_index;
-                                state.kin_fit_status = if report.used_lut_fallback {
-                                    format!("LUT fallback active · Best: {best_name}")
-                                } else {
-                                    format!("Best fit: {best_name}")
-                                };
-                                state.kin_fit_report = Some(report);
-                            }
-                            Err(e) => {
-                                state.kin_fit_status = format!("Fit failed: {e}");
+                            state.kin_fit_status =
+                                "Record at least 8 sweep samples first.".to_string();
+                            state.kin_fit_report = None;
+                        } else {
+                            match fit_kinematics_1d(&state.kin_samples) {
+                                Ok(report) => {
+                                    let best_name = report
+                                        .best()
+                                        .map(|b| format!("{} (RMSE {:.3}°)", b.name, b.rmse_deg))
+                                        .unwrap_or_default();
+                                    state.kin_selected_candidate = report.best_index;
+                                    state.kin_fit_status = if report.used_lut_fallback {
+                                        format!("LUT fallback active · Best: {best_name}")
+                                    } else {
+                                        format!("Best fit: {best_name}")
+                                    };
+                                    state.kin_fit_report = Some(report);
+                                }
+                                Err(e) => {
+                                    state.kin_fit_status = format!("Fit failed: {e}");
+                                }
                             }
                         }
                     }

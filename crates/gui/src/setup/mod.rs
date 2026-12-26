@@ -82,6 +82,7 @@ pub struct SetupState {
     pub unified_preserve_nvm: bool,
     pub show_bootloader_tools: bool,
     pub show_flash_logs: bool,
+    pub active_node_id: u8,
 }
 
 impl SetupState {
@@ -117,6 +118,56 @@ impl SetupState {
                     self.app_flasher.chip_name = cfg.board.mcu.clone();
                     self.bootloader_flasher.target_chip = cfg.board.mcu.clone();
 
+                    let mut buses = Vec::with_capacity(cfg.communication.len());
+                    let mut default_idx = 0usize;
+                    for (idx, (name, comm)) in cfg.communication.iter().enumerate() {
+                        let proto = comm.protocol.to_ascii_lowercase();
+                        if comm.bootloader {
+                            default_idx = idx;
+                        }
+                        let (tx_scl_pin, rx_sda_pin) = match proto.as_str() {
+                            "i2c" | "i3c" => (
+                                comm.scl_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.sda_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            ),
+                            "uart-multibus" => (
+                                comm.down_pin.as_ref().or(comm.tx_pin.as_ref()).map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.up_pin.as_ref().or(comm.rx_pin.as_ref()).map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            ),
+                            _ => (
+                                comm.tx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.rx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            ),
+                        };
+                        let default_bitrate = match proto.as_str() {
+                            "can" => 1_000_000,
+                            "i2c" | "i3c" => 400_000,
+                            _ => 250_000,
+                        };
+                        let bitrate = comm.bitrate.unwrap_or(default_bitrate);
+                        let speed_khz = if matches!(proto.as_str(), "i2c" | "i3c") && bitrate >= 1000 {
+                            bitrate / 1000
+                        } else {
+                            400
+                        };
+                        buses.push(host_comm::ConfiguredHostBus {
+                            name: name.clone(),
+                            protocol: proto,
+                            peripheral: comm.peripheral.clone().unwrap_or_default(),
+                            bootloader: comm.bootloader,
+                            bitrate,
+                            address: comm.address.unwrap_or(0x30),
+                            node_id: cfg.defaults.node_id,
+                            tx_scl_pin,
+                            rx_sda_pin,
+                            speed_khz,
+                            enabled: true,
+                        });
+                    }
+                    self.host_comm.configured_buses = buses;
+                    self.host_comm.selected_bus_idx = default_idx;
+                    self.host_comm.sync_active_from_selected();
+
                     if let Some((_, comm)) = cfg
                         .communication
                         .iter()
@@ -126,52 +177,18 @@ impl SetupState {
                         let proto = comm.protocol.to_ascii_lowercase();
                         match proto.as_str() {
                             "i2c" | "i3c" => {
-                                self.host_comm.active_bus = 1;
-                                self.host_comm.host_protocol = proto.clone();
-                                if let Some(peripheral) = &comm.peripheral {
-                                    self.host_comm.host_peripheral = peripheral.clone();
-                                }
                                 if let Some(addr) = comm.address {
-                                    self.host_comm.i2c_address = addr;
                                     self.bootloader_flasher.static_addr = addr;
-                                }
-                                if let Some(pin) = &comm.scl_pin {
-                                    self.host_comm.i2c_scl_pin = pin.to_klipper_string();
-                                }
-                                if let Some(pin) = &comm.sda_pin {
-                                    self.host_comm.i2c_sda_pin = pin.to_klipper_string();
                                 }
                                 self.unified_flash_transport = 2;
                             }
                             "can" => {
-                                self.host_comm.active_bus = 2;
-                                if let Some(br) = comm.bitrate {
-                                    self.host_comm.can_bitrate = br;
-                                }
-                                self.host_comm.can_node_id = cfg.defaults.node_id;
-                                if let Some(pin) = &comm.tx_pin {
-                                    self.host_comm.can_tx_pin = pin.to_klipper_string();
-                                }
-                                if let Some(pin) = &comm.rx_pin {
-                                    self.host_comm.can_rx_pin = pin.to_klipper_string();
-                                }
                                 self.unified_flash_transport = 3;
                             }
                             "usb" => {
-                                self.host_comm.active_bus = 3;
                                 self.unified_flash_transport = 0;
                             }
                             _ => {
-                                self.host_comm.active_bus = 0;
-                                if let Some(br) = comm.bitrate {
-                                    self.host_comm.uart_baud = br;
-                                }
-                                if let Some(pin) = &comm.tx_pin {
-                                    self.host_comm.uart_tx_pin = pin.to_klipper_string();
-                                }
-                                if let Some(pin) = &comm.rx_pin {
-                                    self.host_comm.uart_rx_pin = pin.to_klipper_string();
-                                }
                                 self.unified_flash_transport = 1;
                             }
                         }
@@ -190,6 +207,52 @@ impl SetupState {
                     self.selected_bsp_name = cfg.board.mcu.clone();
                     self.bootloader_flasher.target_chip = cfg.board.mcu.clone();
                     self.app_flasher.chip_name = cfg.board.mcu.clone();
+                    let mut buses = Vec::with_capacity(cfg.communication.len());
+                    let mut default_idx = 0usize;
+                    for (idx, (name, comm)) in cfg.communication.iter().enumerate() {
+                        let proto = comm.protocol.to_ascii_lowercase();
+                        if comm.bootloader {
+                            default_idx = idx;
+                        }
+                        let (tx_scl_pin, rx_sda_pin) = match proto.as_str() {
+                            "i2c" | "i3c" => (
+                                comm.scl_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.sda_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            ),
+                            _ => (
+                                comm.tx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.rx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            ),
+                        };
+                        let default_bitrate = match proto.as_str() {
+                            "can" => 1_000_000,
+                            "i2c" | "i3c" => 400_000,
+                            _ => 250_000,
+                        };
+                        let bitrate = comm.bitrate.unwrap_or(default_bitrate);
+                        let speed_khz = if matches!(proto.as_str(), "i2c" | "i3c") && bitrate >= 1000 {
+                            bitrate / 1000
+                        } else {
+                            400
+                        };
+                        buses.push(host_comm::ConfiguredHostBus {
+                            name: name.clone(),
+                            protocol: proto,
+                            peripheral: comm.peripheral.clone().unwrap_or_default(),
+                            bootloader: comm.bootloader,
+                            bitrate,
+                            address: comm.address.unwrap_or(0x30),
+                            node_id: 1,
+                            tx_scl_pin,
+                            rx_sda_pin,
+                            speed_khz,
+                            enabled: true,
+                        });
+                    }
+                    self.host_comm.configured_buses = buses;
+                    self.host_comm.selected_bus_idx = default_idx;
+                    self.host_comm.sync_active_from_selected();
+
                     if let Some(comm) = cfg
                         .communication
                         .values()
@@ -198,33 +261,18 @@ impl SetupState {
                     {
                         match comm.protocol.to_ascii_lowercase().as_str() {
                             "i2c" | "i3c" => {
-                                self.host_comm.active_bus = 1;
-                                self.host_comm.host_protocol = comm.protocol.to_ascii_lowercase();
-                                if let Some(peripheral) = &comm.peripheral {
-                                    self.host_comm.host_peripheral = peripheral.clone();
-                                }
                                 if let Some(addr) = comm.address {
-                                    self.host_comm.i2c_address = addr;
                                     self.bootloader_flasher.static_addr = addr;
-                                }
-                                if let Some(pin) = &comm.scl_pin {
-                                    self.host_comm.i2c_scl_pin = pin.to_klipper_string();
-                                }
-                                if let Some(pin) = &comm.sda_pin {
-                                    self.host_comm.i2c_sda_pin = pin.to_klipper_string();
                                 }
                                 self.unified_flash_transport = 2;
                             }
                             "can" => {
-                                self.host_comm.active_bus = 2;
                                 self.unified_flash_transport = 3;
                             }
                             "usb" => {
-                                self.host_comm.active_bus = 3;
                                 self.unified_flash_transport = 0;
                             }
                             _ => {
-                                self.host_comm.active_bus = 0;
                                 self.unified_flash_transport = 1;
                             }
                         }
@@ -266,20 +314,31 @@ impl SetupState {
         }
     }
 
-    fn trigger_apply_bus(&self, worker: &WorkerHandles) {
+    pub fn trigger_apply_bus(&mut self, worker: &WorkerHandles) {
         let cfg = match self.host_comm.active_bus {
-            1 => TransportConfig::I2c {
-                bus: "/dev/i2c-1".to_string(),
-                address: self.host_comm.i2c_address,
-            },
+            1 => {
+                if self.host_comm.host_protocol.eq_ignore_ascii_case("i3c") {
+                    TransportConfig::I3c {
+                        bus: "/dev/i3c-0".to_string(),
+                        address: self.host_comm.i2c_address,
+                    }
+                } else {
+                    TransportConfig::I2c {
+                        bus: "/dev/i2c-1".to_string(),
+                        address: self.host_comm.i2c_address,
+                    }
+                }
+            }
             2 => TransportConfig::Can {
                 interface: "can0".to_string(),
                 bitrate: self.host_comm.can_bitrate,
             },
-            3 => TransportConfig::ProbeRs {
-                chip: self.app_flasher.chip_name.clone(),
-                probe_selector: None,
-            },
+            3 => {
+                self.app_flasher.logs.push(
+                    "[bus] Native USB transport is not yet implemented; select UART, I2C/I3C, or CAN.".to_string(),
+                );
+                return;
+            }
             _ => TransportConfig::Serial {
                 port: "/dev/ttyACM0".to_string(),
                 baud: self.host_comm.uart_baud,
@@ -417,7 +476,9 @@ impl SetupState {
         worker: &WorkerHandles,
         theme: &ThemeMode,
         node_verified: bool,
+        active_node_id: u8,
     ) -> SetupAction {
+        self.active_node_id = active_node_id;
         let mut action = SetupAction::None;
         let content_w = (ui.available_width() - 4.0).max(260.0);
         let is_bareboot = self.project_kind == ProjectKind::Bareboot;
@@ -457,8 +518,8 @@ impl SetupState {
                             trigger_flash = true;
                         }
                         if node_verified
-                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true)
-                                .on_hover_text("Firmware is verified — jump to Board Setup (Motors & Sensors)")
+                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true)
+                                .on_hover_text("Firmware is verified — jump to Hardware Setup (Drivers & Sensors)")
                                 .clicked()
                         {
                             go_calibrate = true;
@@ -479,7 +540,6 @@ impl SetupState {
                 }
             }
             SetupPage::OverviewBus => {
-                let mut apply_bus = false;
                 let mut go_calibrate = false;
 
                 ui_kit::workspace_header(
@@ -487,23 +547,17 @@ impl SetupState {
                     theme,
                     content_w,
                     "cpu",
-                    "Pins & Host Bus",
-                    "Verify MCU alternate-function pin routing, safe boot states, and host communication parameters.",
+                    "Board Pins",
+                    "Verify MCU alternate-function pin routing and safe boot states.",
                     None,
                     |ui| {
-                        if ui_kit::primary_button(ui, theme, "Apply Bus & Connect", true).clicked() {
-                            apply_bus = true;
-                        }
                         if node_verified
-                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true).clicked()
+                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true).clicked()
                         {
                             go_calibrate = true;
                         }
                     },
                 );
-                if apply_bus {
-                    self.trigger_apply_bus(worker);
-                }
                 if go_calibrate {
                     action = SetupAction::ContinueToCalibrate;
                 }
@@ -544,7 +598,7 @@ impl SetupState {
                             do_validate = true;
                         }
                         if node_verified
-                            && ui_kit::accent_button(ui, theme, "Board Setup ->", true).clicked()
+                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true).clicked()
                         {
                             go_calibrate = true;
                         }
@@ -622,7 +676,7 @@ impl SetupState {
                         .logs
                         .push(format!("[ini-sync] Applying edited runtime INI {path} to board"));
                     worker.send(WorkerCommand::RestoreRuntimeProfileIni {
-                        node_id: 1,
+                        node_id: self.active_node_id,
                         ini_path: path,
                         save_to_flash: true,
                     });
@@ -653,59 +707,49 @@ impl SetupState {
                 let selected_bsp_name = self.selected_bsp_name.clone();
                 let validation_status = self.cfg_editor.validation_status.clone();
 
-                ui_kit::two_column_split(
-                    ui,
-                    content_w,
-                    0.54,
-                    |ui, left_w| {
-                        if project_kind == ProjectKind::Bareboot {
-                            ui_kit::section_card_titled(
-                                ui,
-                                theme,
-                                left_w,
-                                "BareBOOT Target Overview",
-                                "Bootloader target MCU clock and schema summary.",
-                                |_| {},
-                                |ui, _inner_w| {
-                                    if let Some(cfg) = &parsed_bareboot {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "MCU: {} ({})  ·  Clock: {} MHz",
-                                                cfg.board.mcu,
-                                                cfg.board.family,
-                                                cfg.board.system_clock_hz / 1_000_000
-                                            ))
-                                            .monospace()
-                                            .size(12.0),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(format!("Validation: {validation_status}"))
-                                                .size(12.0)
-                                                .color(theme.text_muted()),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(&validation_status).color(theme.warning()),
-                                        );
-                                    }
-                                },
-                            );
-                        } else {
-                            let selected_board = parsed_barefoc.as_ref().or_else(|| {
-                                available_boards.iter().find(|b| {
-                                    !selected_bsp_name.is_empty()
-                                        && (b.board.name == selected_bsp_name
-                                            || b.board.name.contains(&selected_bsp_name))
-                                })
-                            });
-                            board_pins::render_board_pins(ui, selected_board, theme, left_w);
-                        }
-                    },
-                    |ui, right_w| {
-                        host_comm::render_host_comm(ui, &mut self.host_comm, theme, right_w);
-                    },
-                );
+                if project_kind == ProjectKind::Bareboot {
+                    ui_kit::section_card_titled(
+                        ui,
+                        theme,
+                        content_w,
+                        "BareBOOT Target Overview",
+                        "Bootloader target MCU clock and schema summary.",
+                        |_| {},
+                        |ui, _inner_w| {
+                            if let Some(cfg) = &parsed_bareboot {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "MCU: {} ({})  ·  Clock: {} MHz",
+                                        cfg.board.mcu,
+                                        cfg.board.family,
+                                        cfg.board.system_clock_hz / 1_000_000
+                                    ))
+                                    .monospace()
+                                    .size(12.0),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("Validation: {validation_status}"))
+                                        .size(12.0)
+                                        .color(theme.text_muted()),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(&validation_status).color(theme.warning()),
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    let selected_board = parsed_barefoc.as_ref().or_else(|| {
+                        available_boards.iter().find(|b| {
+                            !selected_bsp_name.is_empty()
+                                && (b.board.name == selected_bsp_name
+                                    || b.board.name.contains(&selected_bsp_name))
+                        })
+                    });
+                    board_pins::render_board_pins(ui, selected_board, theme, content_w);
+                }
             });
     }
 
@@ -894,7 +938,7 @@ impl SetupState {
                                                 .logs
                                                 .push(format!("[export] Exporting live settings to {cfg_path}"));
                                             worker.send(WorkerCommand::ExportLiveSettingsToCfg {
-                                                node_id: 1,
+                                                node_id: self.active_node_id,
                                                 bsp_name: self.selected_bsp_name.clone(),
                                                 cfg_path,
                                             });
@@ -913,7 +957,7 @@ impl SetupState {
                                             .logs
                                             .push(format!("[ini-backup] Backing up runtime INI to {ini_path}"));
                                         worker.send(WorkerCommand::BackupRuntimeProfileIni {
-                                            node_id: 1,
+                                            node_id: self.active_node_id,
                                             board_name: self.selected_bsp_name.clone(),
                                             profile_name: "default".to_string(),
                                             ini_path: Some(ini_path),
@@ -936,7 +980,7 @@ impl SetupState {
                                             .logs
                                             .push(format!("[ini-restore] Restoring runtime INI from {ini_path}"));
                                         worker.send(WorkerCommand::RestoreRuntimeProfileIni {
-                                            node_id: 1,
+                                            node_id: self.active_node_id,
                                             ini_path,
                                             save_to_flash: true,
                                         });

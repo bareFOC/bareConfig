@@ -12,7 +12,7 @@ pub mod tools;
 pub use protocol::{JsonRpcRequest, JsonRpcResponse, McpTool, ToolCallResult};
 pub use server::McpServer;
 pub use stdio::{handle_request, run_stdio_server};
-pub use tools::{execute_tool, list_tools};
+pub use tools::{attach_host_bridge, execute_tool, list_tools, McpEvent};
 
 /// Returns standard configuration JSON snippet for MCP clients.
 pub fn client_config_snippet(port: u16) -> String {

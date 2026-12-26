@@ -33,8 +33,8 @@ impl Default for BootloaderFlasherState {
             preserve_nvm: true,
             flash_in_progress: false,
             logs: vec![
-                "[bootloader] Katapult Sector 0 flasher ready".to_string(),
-                "[bootloader] Target Sector 0: 0x08000000 - 0x08001FFF (8 KB)".to_string(),
+                "[bootloader] BareBoot bootloader flasher ready".to_string(),
+                "[bootloader] Partition: 0x08000000 - 0x08003FFF (16 KB) + 8 KB journal".to_string(),
             ],
         }
     }

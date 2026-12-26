@@ -25,6 +25,83 @@ pub use barefoc_registers::{
     SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT,
 };
 
+// ---------------------------------------------------------------------------
+// MultiBus `RegisterId::aligned_offset()` wire addresses served over I2C / I3C
+// by `barefoc-multibus::RegMap` (source: `barefoc-drivers/src/comms/registers.rs`).
+// ---------------------------------------------------------------------------
+pub const MB_STATUS: u16 = 0x0000;
+pub const MB_TARGET: u16 = 0x0004;
+pub const MB_ENABLE_ALL: u16 = 0x0008;
+pub const MB_ENABLE: u16 = 0x000C;
+pub const MB_CONTROL_MODE: u16 = 0x0010;
+pub const MB_TORQUE_MODE: u16 = 0x0014;
+pub const MB_MODULATION_MODE: u16 = 0x0018;
+pub const MB_ANGLE: u16 = 0x001C;
+pub const MB_VELOCITY: u16 = 0x0028;
+pub const MB_SENSOR_ANGLE: u16 = 0x002C;
+pub const MB_CURRENT_Q: u16 = 0x0068;
+pub const MB_CURRENT_D: u16 = 0x006C;
+pub const MB_VEL_PID_P: u16 = 0x008C;
+pub const MB_VEL_PID_I: u16 = 0x0090;
+pub const MB_VEL_PID_D: u16 = 0x0094;
+pub const MB_ANG_PID_P: u16 = 0x00A4;
+pub const MB_ANG_PID_I: u16 = 0x00A8;
+pub const MB_ANG_PID_D: u16 = 0x00AC;
+pub const MB_CUR_Q_PID_P: u16 = 0x00BC;
+pub const MB_CUR_Q_PID_I: u16 = 0x00C0;
+pub const MB_VOLTAGE_LIMIT: u16 = 0x00EC;
+pub const MB_CURRENT_LIMIT: u16 = 0x00F0;
+pub const MB_VELOCITY_LIMIT: u16 = 0x00F4;
+pub const MB_PWM_FREQUENCY: u16 = 0x00FC;
+pub const MB_VOLTAGE_SENSOR_ALIGN: u16 = 0x0104;
+pub const MB_MIN_POSITION_LIMIT: u16 = 0x0108;
+pub const MB_MAX_POSITION_LIMIT: u16 = 0x010C;
+pub const MB_HARDWARE_ERROR_STATUS: u16 = 0x0114;
+pub const MB_PRESENT_BUS_VOLTAGE: u16 = 0x0118;
+pub const MB_PRESENT_TEMPERATURE: u16 = 0x011C;
+pub const MB_ZERO_ELECTRIC_ANGLE: u16 = 0x0124;
+pub const MB_SENSOR_DIRECTION: u16 = 0x0128;
+pub const MB_ZERO_OFFSET: u16 = 0x012C;
+pub const MB_POLE_PAIRS: u16 = 0x0130;
+pub const MB_PHASE_RESISTANCE: u16 = 0x0134;
+pub const MB_KV: u16 = 0x0138;
+pub const MB_INDUCTANCE: u16 = 0x013C;
+pub const MB_MOTOR_SELECT: u16 = 0x0158;
+pub const MB_NUM_MOTORS: u16 = 0x015C;
+pub const MB_SYS_TIME: u16 = 0x0160;
+pub const MB_MOTOR_ADDRESS: u16 = 0x0164;
+pub const MB_GEAR_RATIO: u16 = 0x016C;
+pub const MB_JOINT_TARGET_ALPHA: u16 = 0x0184;
+pub const MB_JOINT_TARGET_BETA: u16 = 0x0188;
+pub const MB_CALIB_STATE: u16 = 0x01A0;
+pub const MB_CALIB_PROGRESS: u16 = 0x01A4;
+pub const MB_CALIB_COMMAND: u16 = 0x0208;
+pub const MB_SENSOR_BUS_FREQ_HZ: u16 = 0x021C;
+pub const MB_SENSOR_RANGE: u16 = 0x0220;
+pub const MB_SENSOR_AVERAGING: u16 = 0x0224;
+pub const MB_SENSOR_CRC_ENABLE: u16 = 0x0228;
+pub const MB_SENSOR0_TYPE: u16 = 0x0248;
+pub const MB_SENSOR0_BUS_ADDR: u16 = 0x0258;
+pub const MB_CMD_SCAN_SENSORS: u16 = 0x0268;
+pub const MB_SCAN_SENSOR_COUNT: u16 = 0x026C;
+pub const MB_SCAN_SENSOR0: u16 = 0x0270;
+pub const MB_BOARD_NAME: u16 = 0x0328;
+pub const MB_JOINT0_NAME: u16 = 0x0338;
+pub const MB_JOINT1_NAME: u16 = 0x0344;
+pub const MB_JOINT2_NAME: u16 = 0x0350;
+pub const MB_JOINT3_NAME: u16 = 0x035C;
+pub const MB_SAVE_CONFIG: u16 = 0x0370;
+pub const MB_COUPLING_MASK: u16 = 0x0374;
+pub const MB_SENSOR_MAP: u16 = 0x0378;
+pub const MB_MAG_X: u16 = 0x0380;
+pub const MB_MAG_Y: u16 = 0x0384;
+pub const MB_MAG_Z: u16 = 0x0388;
+pub const MB_MAG_NORM: u16 = 0x038C;
+pub const MB_MAG_SLOT0: u16 = 0x0380;
+pub const MB_MAG_SLOT1: u16 = 0x0390;
+pub const MB_MAG_SLOT2: u16 = 0x03A0;
+pub const MB_MAG_SLOT3: u16 = 0x03B0;
+
 /// Motor-type options offered for a driver slot: the capable types in
 /// `capable_motor_mask`, restricted to `None` only when the slot is locked
 /// (a locked slot's type is fixed by its preset — no dropdown).

@@ -57,7 +57,7 @@ impl Default for AppFlasherState {
             flash_in_progress: false,
             logs: vec![
                 "[build] BareFOC application compiler pipeline ready".to_string(),
-                "[build] Target memory partition: Sector 1+ (0x08002000+)".to_string(),
+                "[build] Target app partition: 0x08006000+ (after 16 KB BareBoot + 8 KB journal)".to_string(),
             ],
             serial_device: "/dev/ttyUSB0".to_string(),
             firmware_path: "firmware.bin".to_string(),

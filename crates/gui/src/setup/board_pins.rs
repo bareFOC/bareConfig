@@ -123,18 +123,18 @@ pub fn render_board_pins(
                 ]
             } else {
                 vec![
-                    PinMappingEntry { function: "Phase A High (INH_A)", pin: "PB5".to_string(), peripheral: "TIM1_CH3", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: true },
-                    PinMappingEntry { function: "Phase B High (INH_B)", pin: "PA9".to_string(), peripheral: "TIM1_CH2", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: true },
-                    PinMappingEntry { function: "Phase C High (INH_C)", pin: "PA8".to_string(), peripheral: "TIM1_CH1", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: true },
-                    PinMappingEntry { function: "Phase A Low/En (INL_A)", pin: "PB1".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: true },
-                    PinMappingEntry { function: "Phase B Low/En (INL_B)", pin: "PB0".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: true },
-                    PinMappingEntry { function: "Phase C Low/En (INL_C)", pin: "PA7".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: true },
-                    PinMappingEntry { function: "Driver Sleep (nSLEEP)", pin: "PB15".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Sleep)", arbiter_safe: true },
-                    PinMappingEntry { function: "Driver Fault (nFAULT)", pin: "PB12".to_string(), peripheral: "GPIO Input", state_on_boot: "Pull-Up", arbiter_safe: true },
-                    PinMappingEntry { function: "Encoder SPI SCK", pin: "PB13".to_string(), peripheral: "SPI2_SCK", state_on_boot: "SPI Mode 0", arbiter_safe: true },
-                    PinMappingEntry { function: "Encoder SPI MISO", pin: "PB14".to_string(), peripheral: "SPI2_MISO", state_on_boot: "Input Pull-Up", arbiter_safe: true },
-                    PinMappingEntry { function: "Host Comm TX / SCL", pin: "PB6".to_string(), peripheral: "USART1_TX / I2C1_SCL", state_on_boot: "AF Pull-Up", arbiter_safe: true },
-                    PinMappingEntry { function: "Host Comm RX / SDA", pin: "PB7".to_string(), peripheral: "USART1_RX / I2C1_SDA", state_on_boot: "AF Pull-Up", arbiter_safe: true },
+                    PinMappingEntry { function: "Phase A High (INH_A)", pin: "PB5".to_string(), peripheral: "TIM1_CH3", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: false },
+                    PinMappingEntry { function: "Phase B High (INH_B)", pin: "PA9".to_string(), peripheral: "TIM1_CH2", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: false },
+                    PinMappingEntry { function: "Phase C High (INH_C)", pin: "PA8".to_string(), peripheral: "TIM1_CH1", state_on_boot: "Hi-Z / Pull-Down", arbiter_safe: false },
+                    PinMappingEntry { function: "Phase A Low/En (INL_A)", pin: "PB1".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: false },
+                    PinMappingEntry { function: "Phase B Low/En (INL_B)", pin: "PB0".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: false },
+                    PinMappingEntry { function: "Phase C Low/En (INL_C)", pin: "PA7".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Disabled)", arbiter_safe: false },
+                    PinMappingEntry { function: "Driver Sleep (nSLEEP)", pin: "PB15".to_string(), peripheral: "GPIO Output", state_on_boot: "Low (Sleep)", arbiter_safe: false },
+                    PinMappingEntry { function: "Driver Fault (nFAULT)", pin: "PB12".to_string(), peripheral: "GPIO Input", state_on_boot: "Pull-Up", arbiter_safe: false },
+                    PinMappingEntry { function: "Encoder SPI SCK", pin: "PB13".to_string(), peripheral: "SPI2_SCK", state_on_boot: "SPI Mode 0", arbiter_safe: false },
+                    PinMappingEntry { function: "Encoder SPI MISO", pin: "PB14".to_string(), peripheral: "SPI2_MISO", state_on_boot: "Input Pull-Up", arbiter_safe: false },
+                    PinMappingEntry { function: "Host Comm TX / SCL", pin: "PB6".to_string(), peripheral: "USART1_TX / I2C1_SCL", state_on_boot: "AF Pull-Up", arbiter_safe: false },
+                    PinMappingEntry { function: "Host Comm RX / SDA", pin: "PB7".to_string(), peripheral: "USART1_RX / I2C1_SDA", state_on_boot: "AF Pull-Up", arbiter_safe: false },
                 ]
             };
 
@@ -159,8 +159,16 @@ pub fn render_board_pins(
                                 ui.label(RichText::new(entry.peripheral).size(11.5).color(text_muted));
                                 ui.label(RichText::new(entry.state_on_boot).size(11.0).color(text_muted));
                                 ui.horizontal(|ui| {
-                                    icons::render_icon(ui, "shield-check", 13.0, success_color);
-                                    ui.label(RichText::new("Verified").size(11.0).color(success_color));
+                                    if entry.arbiter_safe {
+                                        icons::render_icon(ui, "shield-check", 13.0, success_color);
+                                        ui.label(RichText::new("Verified").size(11.0).color(success_color));
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Default (Unverified)")
+                                                .size(11.0)
+                                                .color(theme.warning()),
+                                        );
+                                    }
                                 });
                                 ui.end_row();
                             }

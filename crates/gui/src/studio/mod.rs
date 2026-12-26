@@ -33,6 +33,16 @@ pub use col3_vector_scope::VectorScopeState;
 pub use joints::{JointConfig, JointDof, JointSetupAction, JointSetupState};
 pub use traffic_sniffer::SnifferState;
 
+/// Sections inside Stage 3 (`HARDWARE SETUP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardwareSection {
+    #[default]
+    Drivers,
+    Sensors,
+    Motors,
+    Communication,
+}
+
 /// Workspaces inside Stage 4 (`Joints & Drive`) and `Board Tools`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotorWorkspace {
@@ -63,6 +73,7 @@ pub enum TwoDofDriveTab {
 
 pub struct StudioState {
     pub active_node_id: u8,
+    pub hardware_section: HardwareSection,
     pub active_workspace: MotorWorkspace,
     pub diagram: CascadedDiagramState,
     pub oscilloscope: OscilloscopeState,
@@ -122,6 +133,7 @@ impl Default for StudioState {
     fn default() -> Self {
         Self {
             active_node_id: 1,
+            hardware_section: HardwareSection::Drivers,
             active_workspace: MotorWorkspace::JointSetup,
             diagram: CascadedDiagramState::default(),
             oscilloscope: OscilloscopeState::default(),
@@ -374,20 +386,35 @@ impl StudioState {
         }
     }
 
-    /// Renders Stage 3: Board Setup full-height (telemetry & E-STOP live in Global Top Bar).
+    /// Renders Stage 3: Hardware Setup (Drivers, Sensors, or Motors).
     pub fn render_calibrate_stage(
         &mut self,
         ui: &mut Ui,
         worker: &WorkerHandles,
         theme: &ThemeMode,
     ) -> CalibrationAction {
-        let action = calibration::render_calibration(
-            &mut self.calibration,
-            &mut self.vector_scope,
-            ui,
-            worker,
-            theme,
-        );
+        let action = match self.hardware_section {
+            HardwareSection::Drivers => calibration::render_drivers_setup(
+                &mut self.calibration,
+                ui,
+                worker,
+                theme,
+            ),
+            HardwareSection::Sensors => calibration::render_sensors_setup(
+                &mut self.calibration,
+                ui,
+                worker,
+                theme,
+            ),
+            HardwareSection::Motors => calibration::render_motors_setup(
+                &mut self.calibration,
+                &mut self.vector_scope,
+                ui,
+                worker,
+                theme,
+            ),
+            HardwareSection::Communication => CalibrationAction::None,
+        };
         self.joints.reconcile_with_calibration(&self.calibration);
         action
     }

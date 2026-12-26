@@ -8,6 +8,7 @@ pub struct FlasherState {
     pub selected_board_name: String,
     pub preserve_nvm: bool,
     pub chip_name: String,
+    pub active_node_id: u8,
     pub flash_in_progress: bool,
     pub status_message: String,
     pub build_logs: Vec<String>,
@@ -19,6 +20,7 @@ impl Default for FlasherState {
             selected_board_name: "miniata-stm32h5".to_string(),
             preserve_nvm: true, // Checked by default per OTA preservation requirement
             chip_name: "STM32H503KBUx".to_string(),
+            active_node_id: 1,
             flash_in_progress: false,
             status_message: "Ready to compile and flash.".to_string(),
             build_logs: vec![
@@ -108,7 +110,7 @@ pub fn render_flasher(
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 worker.send(WorkerCommand::ExportLiveSettingsToCfg {
-                    node_id: 1,
+                    node_id: state.active_node_id,
                     bsp_name: state.selected_board_name.clone(),
                     cfg_path,
                 });

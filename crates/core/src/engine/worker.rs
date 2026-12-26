@@ -15,6 +15,8 @@ use crate::engine::registers;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::transports::HardwareTransport;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::engine::transports::PassthroughTransport;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::transports::SharedHostTransport;
 #[cfg(target_os = "linux")]
 use crate::engine::transports::{
@@ -28,11 +30,70 @@ pub enum TransportConfig {
     /// UART Multibus split segment: same serial device, enveloped
     /// channel-2 register protocol (boot tier 115200, then 1 Mbps).
     UartMultibus { port: String, baud: u32 },
+    /// Cross-platform `bareboot-passthrough` bridge (e.g. RockyControl USB-to-I2C
+    /// on `/dev/ttyACM1` or `udp://10.42.0.2:7779`).
+    Passthrough { endpoint: String, bus_id: u8, address: u8 },
     I2c { bus: String, address: u8 },
     I3c { bus: String, address: u8 },
     Can { interface: String, bitrate: u32 },
     ProbeRs { chip: String, probe_selector: Option<String> },
     Simulated { node_id: u8 },
+}
+
+impl TransportConfig {
+    /// Formats a node ID using the convention of this transport/protocol:
+    /// - I2C / I3C / Passthrough / CAN → hex (`0x20`, `0x21`)
+    /// - Serial / UART Multibus / RS-485 → decimal (`Node 1`, `Node 2`)
+    /// - ProbeRs → `SWD`
+    pub fn format_node_id(&self, node_id: u8) -> String {
+        match self {
+            Self::Passthrough { .. } | Self::I2c { .. } | Self::I3c { .. } | Self::Can { .. } => {
+                format!("0x{node_id:02X}")
+            }
+            Self::Serial { .. } | Self::UartMultibus { .. } | Self::Simulated { .. } => {
+                format!("Node {node_id}")
+            }
+            Self::ProbeRs { .. } => "SWD".to_string(),
+        }
+    }
+}
+
+/// Protocol-agnostic node ID formatter keyed by `BareconfigApp::transport_choice`
+/// (`0` = Sim, `1` = Serial/RS-485, `2` = I2C/Passthrough, `3` = I3C, `4` = CAN, `5` = SWD).
+pub fn format_node_label(transport_choice: usize, node_id: u8) -> String {
+    match transport_choice {
+        2 | 3 | 4 => format!("0x{node_id:02X}"),
+        5 => "SWD".to_string(),
+        _ => format!("Node {node_id}"),
+    }
+}
+
+/// Opaque, cloneable, debuggable wrapper around a synchronous callback run on
+/// the worker thread against the live `ControlTableClient`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct LiveSessionOp(
+    pub std::sync::Arc<
+        std::sync::Mutex<
+            Option<
+                Box<
+                    dyn FnOnce(
+                            &mut Option<ControlTableClient<HardwareTransport>>,
+                            &mut [u8; registers::CONTROL_TABLE_SIZE],
+                            &mut [u16; 4],
+                            Option<&TransportConfig>,
+                        ) + Send,
+                >,
+            >,
+        >,
+    >,
+);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for LiveSessionOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveSessionOp(..)")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +239,25 @@ pub enum WorkerCommand {
     AbortAutoCalibrate {
         node_id: u8,
     },
+    /// Switches the active node address targeted by the live `ControlTableClient`
+    /// so `tick_telemetry()` immediately polls the selected node (e.g. `0x20` vs `0x21`).
+    SetActiveNode {
+        node_id: u8,
+    },
+    /// Updates the human-readable board/node name (up to 15 ASCII chars) and
+    /// optionally commits it to NVM Flash via `CMD_SAVE_CONFIG`.
+    SetBoardName {
+        node_id: u8,
+        name: String,
+        save_to_flash: bool,
+    },
+    /// Runs a synchronous callback against the worker's live `ControlTableClient`
+    /// and simulated control table so callers (such as the embedded MCP server)
+    /// share the single open hardware transport without port conflicts.
+    #[cfg(not(target_arch = "wasm32"))]
+    WithLiveSession {
+        op: LiveSessionOp,
+    },
     Shutdown,
 }
 
@@ -218,6 +298,8 @@ pub struct TelemetryData {
     pub temp_mosfet: f32,
     pub temp_mcu: f32,
     pub mag_field_magnitude: f32,
+    /// Optional 3-axis magnetic flux `[Bx, By, Bz]` (mT) read from 3D Hall registers.
+    pub mag_xyz: Option<[f32; 3]>,
     pub mag_status_flags: u8,
     pub sensor_crc_errors: u16,
     pub sensor_angles: [f32; 4],
@@ -227,6 +309,9 @@ pub struct TelemetryData {
     /// Dynamic 1..N channel telemetry matching the active board.
     pub dyn_sensor_angles: Vec<f32>,
     pub dyn_sensor_mag_fields: Vec<f32>,
+    pub dyn_sensor_mag_xyz: Vec<Option<[f32; 3]>>,
+    pub dyn_sensor_bus_addrs: Vec<u8>,
+    pub scanned_sensor_addrs: Option<Vec<u8>>,
     pub dyn_sensor_crc_errors: Vec<u16>,
     pub dyn_motor_positions: Vec<f32>,
     pub dyn_motor_velocities: Vec<f32>,
@@ -266,6 +351,23 @@ pub struct DiscoveredNode {
     pub model_number: u16,
     pub fw_version: u8,
     pub uid: [u8; 12],
+    /// Human-readable ASCII name read from `REG_BOARD_NAME` / `MB_BOARD_NAME` (empty if unnamed).
+    pub board_name: String,
+}
+
+impl DiscoveredNode {
+    /// Returns the human-readable name if set, or a clean address-based fallback
+    /// (e.g. `"Servo 0x20"` on I2C/CAN or `"Servo 1"` on Serial/RS-485).
+    pub fn display_name(&self, is_hex_bus: bool) -> String {
+        let trimmed = self.board_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if is_hex_bus {
+            format!("Servo 0x{:02X}", self.node_id)
+        } else {
+            format!("Servo {}", self.node_id)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -307,9 +409,9 @@ pub enum UiEvent {
         message: String,
     },
     StepBenchmarkFinished {
-        rise_time_ms: f32,
-        settling_time_ms: f32,
-        overshoot_pct: f32,
+        rise_time_ms: Option<f32>,
+        settling_time_ms: Option<f32>,
+        overshoot_pct: Option<f32>,
     },
     SnifferFrame(SnifferPacket),
     FlashComplete { success: bool, message: String },
@@ -585,6 +687,51 @@ pub struct WorkerHandles {
     wasm_worker: WasmSimWorker,
 }
 
+/// Cloneable command/session handle into a running [`WorkerHandles`] thread,
+/// allowing the embedded MCP server and GUI to share the single open transport.
+#[derive(Clone)]
+pub struct WorkerCommandHandle {
+    pub command_tx: Sender<WorkerCommand>,
+}
+
+impl WorkerCommandHandle {
+    pub fn send(&self, cmd: WorkerCommand) {
+        let _ = self.command_tx.send(cmd);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_live_session<R, F>(&self, timeout: std::time::Duration, f: F) -> Result<R, String>
+    where
+        R: Send + 'static,
+        F: FnOnce(
+                &mut Option<ControlTableClient<HardwareTransport>>,
+                &mut [u8; registers::CONTROL_TABLE_SIZE],
+                &mut [u16; 4],
+                Option<&TransportConfig>,
+            ) -> R
+            + Send
+            + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let cb: Box<
+            dyn FnOnce(
+                    &mut Option<ControlTableClient<HardwareTransport>>,
+                    &mut [u8; registers::CONTROL_TABLE_SIZE],
+                    &mut [u16; 4],
+                    Option<&TransportConfig>,
+                ) + Send,
+        > = Box::new(move |client, sim_table, sim_masks, transport| {
+            let _ = tx.send(f(client, sim_table, sim_masks, transport));
+        });
+        let op = LiveSessionOp(std::sync::Arc::new(std::sync::Mutex::new(Some(cb))));
+        self.command_tx
+            .send(WorkerCommand::WithLiveSession { op })
+            .map_err(|_| "Worker command channel closed".to_string())?;
+        rx.recv_timeout(timeout)
+            .map_err(|e| format!("Timed out waiting for worker session: {e}"))
+    }
+}
+
 impl WorkerHandles {
     pub fn spawn() -> Self {
         let (command_tx, command_rx) = mpsc::channel();
@@ -616,6 +763,50 @@ impl WorkerHandles {
 
     pub fn send(&self, cmd: WorkerCommand) {
         let _ = self.command_tx.send(cmd);
+    }
+
+    /// Executes a synchronous closure against the worker thread's live
+    /// `ControlTableClient<HardwareTransport>`, simulated control table,
+    /// sensor masks, and active `TransportConfig`.
+    ///
+    /// Returns `Err` if the worker thread has stopped or timed out.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_live_session<R, F>(&self, timeout: std::time::Duration, f: F) -> Result<R, String>
+    where
+        R: Send + 'static,
+        F: FnOnce(
+                &mut Option<ControlTableClient<HardwareTransport>>,
+                &mut [u8; registers::CONTROL_TABLE_SIZE],
+                &mut [u16; 4],
+                Option<&TransportConfig>,
+            ) -> R
+            + Send
+            + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let cb: Box<
+            dyn FnOnce(
+                    &mut Option<ControlTableClient<HardwareTransport>>,
+                    &mut [u8; registers::CONTROL_TABLE_SIZE],
+                    &mut [u16; 4],
+                    Option<&TransportConfig>,
+                ) + Send,
+        > = Box::new(move |client, sim_table, sim_masks, transport| {
+            let _ = tx.send(f(client, sim_table, sim_masks, transport));
+        });
+        let op = LiveSessionOp(std::sync::Arc::new(std::sync::Mutex::new(Some(cb))));
+        self.command_tx
+            .send(WorkerCommand::WithLiveSession { op })
+            .map_err(|_| "Worker command channel closed".to_string())?;
+        rx.recv_timeout(timeout)
+            .map_err(|e| format!("Timed out waiting for worker session: {e}"))
+    }
+
+    /// Returns a cloneable handle sharing this worker's command channel (e.g. for `bareconfig-mcp`).
+    pub fn shared_handle(&self) -> WorkerCommandHandle {
+        WorkerCommandHandle {
+            command_tx: self.command_tx.clone(),
+        }
     }
 
     pub fn try_recv(&self) -> Option<UiEvent> {
@@ -833,6 +1024,7 @@ impl WasmSimWorker {
             model_number: 0x0100,
             fw_version: 0x01,
             uid: [0x32, 0x58, 0x30, 0x36, 0x35, 0x30, 0x18, 0x00, 0x24, 0x00, 0x48, 0x00],
+            board_name: String::new(),
         };
         let _ = self.event_tx.send(UiEvent::NodeDiscovered(node));
         let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 1 });
@@ -856,6 +1048,7 @@ impl WasmSimWorker {
                     TransportConfig::Simulated { node_id } => format!("Simulation #{node_id}"),
                     TransportConfig::Serial { port, baud } => format!("Web Serial ({port} @ {baud})"),
                     TransportConfig::UartMultibus { port, baud } => format!("Sim UART Multibus ({port} @ {baud})"),
+                    TransportConfig::Passthrough { endpoint, bus_id, address } => format!("Sim Passthrough ({endpoint} bus {bus_id} 0x{address:02X})"),
                     TransportConfig::I2c { bus, address } => format!("Sim I2C ({bus} 0x{address:02X})"),
                     TransportConfig::I3c { bus, address } => format!("Sim I3C ({bus} 0x{address:02X})"),
                     TransportConfig::Can { interface, bitrate } => format!("Sim CAN ({interface} @ {bitrate})"),
@@ -876,6 +1069,19 @@ impl WasmSimWorker {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
                 let _ = self.event_tx.send(UiEvent::Disconnected);
                 let _ = self.event_tx.send(UiEvent::Status("Disconnected".to_string()));
+            }
+            WorkerCommand::SetActiveNode { .. } | WorkerCommand::SetBoardName { .. } => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            WorkerCommand::WithLiveSession { op } => {
+                if let Some(cb) = op.0.lock().ok().and_then(|mut g| g.take()) {
+                    let mut dummy: Option<ControlTableClient<HardwareTransport>> = None;
+                    cb(
+                        &mut dummy,
+                        &mut self.sim_table,
+                        &mut self.sim_sensor_masks,
+                        self.active_transport.as_ref(),
+                    );
+                }
             }
             WorkerCommand::ScanNodes => {
                 self.emit_discovery();
@@ -1081,10 +1287,13 @@ impl WasmSimWorker {
                 let idx = registers::REG_GOAL_POSITION as usize;
                 self.sim_table[idx..idx + 4].copy_from_slice(&self.sim_target_pos.to_le_bytes());
                 let _ = self.event_tx.send(UiEvent::StepBenchmarkFinished {
-                    rise_time_ms: 18.5,
-                    settling_time_ms: 42.0,
-                    overshoot_pct: 4.2,
+                    rise_time_ms: None,
+                    settling_time_ms: None,
+                    overshoot_pct: None,
                 });
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Injected step +{step_rad:.2} rad (metrics not measured — requires live capture)"
+                )));
                 self.record_sniffer(
                     PacketDirection::HostToNode,
                     SnifferProtocol::MultiBus,
@@ -1788,6 +1997,7 @@ impl WasmSimWorker {
             temp_mosfet,
             temp_mcu,
             mag_field_magnitude: 42.5,
+            mag_xyz: None,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
             sensor_angles,
@@ -1796,6 +2006,9 @@ impl WasmSimWorker {
             motor_velocities,
             dyn_sensor_angles,
             dyn_sensor_mag_fields,
+            dyn_sensor_mag_xyz: Vec::new(),
+            dyn_sensor_bus_addrs: Vec::new(),
+            scanned_sensor_addrs: None,
             dyn_sensor_crc_errors,
             dyn_motor_positions,
             dyn_motor_velocities,
@@ -1817,6 +2030,12 @@ struct WorkerState {
     sim_table: [u8; registers::CONTROL_TABLE_SIZE],
     sim_sensor_masks: [u16; 4],
     sim_pos: f32,
+    consecutive_read_errors: u8,
+    last_mag_poll_s: f64,
+    cached_slot_mags: [(Option<[f32; 3]>, f32); 4],
+    cached_slot_addrs: [u8; 4],
+    cached_scan_addrs: Option<Vec<u8>>,
+    cached_mag_node: u8,
     sim_vel: f32,
     sim_target_pos: f32,
     sim_target_vel: f32,
@@ -1911,6 +2130,12 @@ impl WorkerState {
             sim_table,
             sim_sensor_masks: [0x7FFF; 4],
             sim_pos: 0.0,
+            consecutive_read_errors: 0,
+            last_mag_poll_s: -1.0,
+            cached_slot_mags: [(None, 0.0); 4],
+            cached_slot_addrs: [0; 4],
+            cached_scan_addrs: None,
+            cached_mag_node: 0,
             sim_vel: 0.0,
             sim_target_pos: 0.0,
             sim_target_vel: 0.0,
@@ -1953,7 +2178,7 @@ impl WorkerState {
 
     fn run(&mut self, command_rx: Receiver<WorkerCommand>) {
         let mut last_telemetry_poll = Instant::now();
-        let telemetry_interval = std::time::Duration::from_millis(16);
+        let telemetry_interval = std::time::Duration::from_millis(50);
 
         loop {
             if self.active_transport.is_some() {
@@ -1988,6 +2213,11 @@ impl WorkerState {
     fn open_hardware_transport(cfg: &TransportConfig) -> Result<Option<ControlTableClient<HardwareTransport>>, String> {
         match cfg {
             TransportConfig::Simulated { .. } | TransportConfig::ProbeRs { .. } => Ok(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            TransportConfig::Passthrough { endpoint, bus_id, address } => {
+                let t = PassthroughTransport::open(endpoint, *bus_id, *address)?;
+                Ok(Some(ControlTableClient::new(*address, HardwareTransport::Passthrough(t))))
+            }
             #[cfg(target_os = "linux")]
             TransportConfig::Serial { port, baud } => {
                 let t = LinuxSerialTransport::open(port, *baud)?;
@@ -2024,6 +2254,9 @@ impl WorkerState {
                 let info = match &transport {
                     TransportConfig::Serial { port, baud } => format!("Serial: {port} @ {baud} bps"),
                     TransportConfig::UartMultibus { port, baud } => format!("UART Multibus: {port} @ {baud} bps"),
+                    TransportConfig::Passthrough { endpoint, bus_id, address } => {
+                        format!("Passthrough: {endpoint} (bus {bus_id}, addr 0x{address:02X})")
+                    }
                     TransportConfig::I2c { bus, address } => format!("I2C: {bus} addr 0x{address:02X}"),
                     TransportConfig::I3c { bus, address } => format!("I3C: {bus} addr 0x{address:02X}"),
                     TransportConfig::Can { interface, bitrate } => format!("CAN: {interface} @ {bitrate} bps"),
@@ -2079,6 +2312,77 @@ impl WorkerState {
                 self.active_transport = None;
                 let _ = self.event_tx.send(UiEvent::Disconnected);
                 let _ = self.event_tx.send(UiEvent::Status("Disconnected".to_string()));
+            }
+            WorkerCommand::SetActiveNode { node_id } => {
+                if let Some(client) = &mut self.client {
+                    client.set_node(node_id);
+                }
+            }
+            WorkerCommand::SetBoardName {
+                node_id,
+                name,
+                save_to_flash,
+            } => {
+                let mut buf = [0u8; 16];
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(15);
+                buf[..n].copy_from_slice(&bytes[..n]);
+                if let Some(client) = &mut self.client {
+                    let use_mb = matches!(
+                        client.transport_mut(),
+                        HardwareTransport::Passthrough(_)
+                            | HardwareTransport::I2c(_)
+                            | HardwareTransport::I3c(_)
+                    );
+                    let addr = if use_mb {
+                        registers::MB_BOARD_NAME
+                    } else {
+                        registers::REG_BOARD_NAME
+                    };
+                    match client.transport_mut().write(node_id, addr, &buf) {
+                        Ok(()) => {
+                            let save_err = if save_to_flash {
+                                let save_reg = if use_mb {
+                                    registers::MB_SAVE_CONFIG
+                                } else {
+                                    registers::REG_SAVE_CONFIG_CMD
+                                };
+                                client
+                                    .transport_mut()
+                                    .write(node_id, save_reg, &[registers::CMD_SAVE_CONFIG])
+                                    .err()
+                            } else {
+                                None
+                            };
+                            if let Some(e) = save_err {
+                                let _ = self.event_tx.send(UiEvent::Error(format!(
+                                    "Renamed 0x{node_id:02X} in RAM, but SaveConfig failed: {e}"
+                                )));
+                            } else {
+                                let _ = self.event_tx.send(UiEvent::Status(format!(
+                                    "Renamed 0x{node_id:02X} to '{}'",
+                                    name.trim()
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .event_tx
+                                .send(UiEvent::Error(format!("Rename failed: {e}")));
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WorkerCommand::WithLiveSession { op } => {
+                if let Some(cb) = op.0.lock().ok().and_then(|mut g| g.take()) {
+                    cb(
+                        &mut self.client,
+                        &mut self.sim_table,
+                        &mut self.sim_sensor_masks,
+                        self.active_transport.as_ref(),
+                    );
+                }
             }
             WorkerCommand::ScanNodes => {
                 self.scan_nodes();
@@ -2175,7 +2479,13 @@ impl WorkerState {
             }
             WorkerCommand::SetTorqueEnable { node_id, enable } => {
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[u8::from(enable)]) {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let addr = if use_mb {
+                        registers::MB_ENABLE
+                    } else {
+                        registers::REG_TORQUE_ENABLE
+                    };
+                    if let Err(e) = client.transport_mut().write(node_id, addr, &[u8::from(enable)]) {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetTorqueEnable failed: {e}")));
                         return;
                     }
@@ -2205,7 +2515,18 @@ impl WorkerState {
             }
             WorkerCommand::SetGoalVelocity { node_id, velocity } => {
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_GOAL_VELOCITY, &velocity.to_le_bytes()) {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let res = if use_mb {
+                        client
+                            .transport_mut()
+                            .write(node_id, registers::MB_CONTROL_MODE, &[OperatingMode::Velocity as u8])
+                            .and_then(|()| {
+                                client.transport_mut().write(node_id, registers::MB_TARGET, &velocity.to_le_bytes())
+                            })
+                    } else {
+                        client.transport_mut().write(node_id, registers::REG_GOAL_VELOCITY, &velocity.to_le_bytes())
+                    };
+                    if let Err(e) = res {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalVelocity failed: {e}")));
                         return;
                     }
@@ -2224,7 +2545,18 @@ impl WorkerState {
             }
             WorkerCommand::SetGoalPosition { node_id, position } => {
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_GOAL_POSITION, &position.to_le_bytes()) {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let res = if use_mb {
+                        client
+                            .transport_mut()
+                            .write(node_id, registers::MB_CONTROL_MODE, &[OperatingMode::Position as u8])
+                            .and_then(|()| {
+                                client.transport_mut().write(node_id, registers::MB_TARGET, &position.to_le_bytes())
+                            })
+                    } else {
+                        client.transport_mut().write(node_id, registers::REG_GOAL_POSITION, &position.to_le_bytes())
+                    };
+                    if let Err(e) = res {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalPosition failed: {e}")));
                         return;
                     }
@@ -2243,14 +2575,20 @@ impl WorkerState {
             }
             WorkerCommand::SetGoalCurrent { node_id, current } => {
                 if let Some(client) = &mut self.client {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let (mode_reg, target_reg) = if use_mb {
+                        (registers::MB_CONTROL_MODE, registers::MB_TARGET)
+                    } else {
+                        (registers::REG_OPERATING_MODE, registers::REG_GOAL_CURRENT)
+                    };
                     let _ = client.transport_mut().write(
                         node_id,
-                        registers::REG_OPERATING_MODE,
+                        mode_reg,
                         &[OperatingMode::Torque as u8],
                     );
                     if let Err(e) = client.transport_mut().write(
                         node_id,
-                        registers::REG_GOAL_CURRENT,
+                        target_reg,
                         &current.to_le_bytes(),
                     ) {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalCurrent failed: {e}")));
@@ -2273,14 +2611,20 @@ impl WorkerState {
             }
             WorkerCommand::SetGoalVoltage { node_id, voltage } => {
                 if let Some(client) = &mut self.client {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let (mode_reg, target_reg) = if use_mb {
+                        (registers::MB_CONTROL_MODE, registers::MB_TARGET)
+                    } else {
+                        (registers::REG_OPERATING_MODE, registers::REG_GOAL_VOLTAGE)
+                    };
                     let _ = client.transport_mut().write(
                         node_id,
-                        registers::REG_OPERATING_MODE,
+                        mode_reg,
                         &[OperatingMode::OpenLoopVoltage as u8],
                     );
                     if let Err(e) = client.transport_mut().write(
                         node_id,
-                        registers::REG_GOAL_VOLTAGE,
+                        target_reg,
                         &voltage.to_le_bytes(),
                     ) {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalVoltage failed: {e}")));
@@ -2305,28 +2649,61 @@ impl WorkerState {
                 let _ = self.event_tx.send(UiEvent::Status("Executing init_foc() electrical alignment...".to_string()));
                 let _ = self.event_tx.send(UiEvent::Progress(25));
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_CMD_RUN_CALIBRATION, &[1]) {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    // SAFETY: NEVER write REG_CMD_RUN_CALIBRATION (0x000C) on MultiBus —
+                    // 0x000C collides with MB_ENABLE on MultiBus!
+                    let (cmd_reg, zero_reg, dir_reg, pp_reg, pp_len) = if use_mb {
+                        (
+                            registers::MB_CALIB_COMMAND,
+                            registers::MB_ZERO_ELECTRIC_ANGLE,
+                            registers::MB_SENSOR_DIRECTION,
+                            registers::MB_POLE_PAIRS,
+                            1usize,
+                        )
+                    } else {
+                        (
+                            registers::REG_CMD_RUN_CALIBRATION,
+                            registers::REG_MOTOR0_ZERO_ELECTRIC_ANGLE,
+                            registers::REG_MOTOR0_SENSOR_DIRECTION,
+                            registers::REG_MOTOR0_POLE_PAIRS,
+                            2usize,
+                        )
+                    };
+                    if let Err(e) = client.transport_mut().write(node_id, cmd_reg, &[1]) {
                         let _ = self.event_tx.send(UiEvent::Error(format!("Alignment trigger failed: {e}")));
+                        let _ = self.event_tx.send(UiEvent::AlignmentComplete {
+                            node_id,
+                            success: false,
+                            zero_angle: 0.0,
+                            direction: 0,
+                            measured_pp: 0,
+                            message: format!("Alignment trigger failed: {e}"),
+                        });
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     let mut zero_buf = [0u8; 4];
                     let mut dir_buf = [0u8; 1];
                     let mut pp_buf = [0u8; 2];
-                    let _ = client.transport_mut().read(node_id, registers::REG_MOTOR0_ZERO_ELECTRIC_ANGLE, &mut zero_buf);
-                    let _ = client.transport_mut().read(node_id, registers::REG_MOTOR0_SENSOR_DIRECTION, &mut dir_buf);
-                    let _ = client.transport_mut().read(node_id, registers::REG_MOTOR0_POLE_PAIRS, &mut pp_buf);
+                    let z_ok = client.transport_mut().read(node_id, zero_reg, &mut zero_buf).is_ok();
+                    let d_ok = client.transport_mut().read(node_id, dir_reg, &mut dir_buf).is_ok();
+                    let p_ok = client.transport_mut().read(node_id, pp_reg, &mut pp_buf[..pp_len]).is_ok();
                     let zero_angle = f32::from_le_bytes(zero_buf);
                     let direction = dir_buf[0] as i8;
-                    let measured_pp = u16::from_le_bytes(pp_buf) as u8;
+                    let measured_pp = if pp_len == 1 { pp_buf[0] } else { u16::from_le_bytes(pp_buf) as u8 };
                     let _ = self.event_tx.send(UiEvent::Progress(100));
+                    let ok = z_ok && d_ok && p_ok;
                     let _ = self.event_tx.send(UiEvent::AlignmentComplete {
                         node_id,
-                        success: true,
+                        success: ok,
                         zero_angle,
                         direction,
                         measured_pp,
-                        message: format!("Hardware alignment complete: zero={zero_angle:.4} rad, dir={direction}, PP={measured_pp}."),
+                        message: if ok {
+                            format!("Hardware alignment readback: zero={zero_angle:.4} rad, dir={direction}, PP={measured_pp}.")
+                        } else {
+                            "Alignment triggered, but readback failed on one or more registers.".to_string()
+                        },
                     });
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(150));
@@ -2351,12 +2728,17 @@ impl WorkerState {
                         message: "Zero angle discovered and pole pairs verified successfully (PP=7).".to_string(),
                     });
                 }
-                let _ = self.event_tx.send(UiEvent::Status("Alignment completed successfully".to_string()));
+                let _ = self.event_tx.send(UiEvent::Status("Alignment completed".to_string()));
             }
             WorkerCommand::CommitSector15Nvm { node_id } => {
                 let _ = self.event_tx.send(UiEvent::Status("Writing non-volatile parameters to Sector 15 flash...".to_string()));
                 if let Some(client) = &mut self.client {
-                    if let Err(e) = client.transport_mut().write(node_id, registers::REG_SAVE_CONFIG_CMD, &[registers::CMD_SAVE_CONFIG]) {
+                    let save_reg = if is_multibus_transport(client.transport_mut()) {
+                        registers::MB_SAVE_CONFIG
+                    } else {
+                        registers::REG_SAVE_CONFIG_CMD
+                    };
+                    if let Err(e) = client.transport_mut().write(node_id, save_reg, &[registers::CMD_SAVE_CONFIG]) {
                         let _ = self.event_tx.send(UiEvent::Error(format!("NVM commit failed: {e}")));
                         return;
                     }
@@ -2370,13 +2752,26 @@ impl WorkerState {
             WorkerCommand::RunStepBenchmark { node_id, step_rad } => {
                 let _ = self.event_tx.send(UiEvent::Status(format!("Injecting square step command: {step_rad:.2} rad...")));
                 if let Some(client) = &mut self.client {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let (pos_reg, mode_reg, target_reg) = if use_mb {
+                        (registers::MB_ANGLE, registers::MB_CONTROL_MODE, registers::MB_TARGET)
+                    } else {
+                        (registers::REG_PRESENT_POSITION, registers::REG_OPERATING_MODE, registers::REG_GOAL_POSITION)
+                    };
                     let mut buf = [0u8; 4];
-                    let cur_pos = if client.transport_mut().read(node_id, registers::REG_PRESENT_POSITION, &mut buf).is_ok() {
+                    let cur_pos = if client.transport_mut().read(node_id, pos_reg, &mut buf).is_ok() {
                         f32::from_le_bytes(buf)
                     } else {
-                        0.0
+                        let _ = self.event_tx.send(UiEvent::Error("Step benchmark: failed to read current position".to_string()));
+                        return;
                     };
-                    let _ = client.transport_mut().write(node_id, registers::REG_GOAL_POSITION, &(cur_pos + step_rad).to_le_bytes());
+                    if use_mb {
+                        let _ = client.transport_mut().write(node_id, mode_reg, &[OperatingMode::Position as u8]);
+                    }
+                    if let Err(e) = client.transport_mut().write(node_id, target_reg, &(cur_pos + step_rad).to_le_bytes()) {
+                        let _ = self.event_tx.send(UiEvent::Error(format!("Step benchmark write failed: {e}")));
+                        return;
+                    }
                 } else {
                     self.sim_target_pos += step_rad;
                     self.sim_velocity_mode = false;
@@ -2384,17 +2779,13 @@ impl WorkerState {
                     self.sim_table[idx..idx + 4].copy_from_slice(&self.sim_target_pos.to_le_bytes());
                 }
 
-                let rise_time_ms = 18.5;
-                let settling_time_ms = 42.0;
-                let overshoot_pct = 4.2;
-
                 let _ = self.event_tx.send(UiEvent::StepBenchmarkFinished {
-                    rise_time_ms,
-                    settling_time_ms,
-                    overshoot_pct,
+                    rise_time_ms: None,
+                    settling_time_ms: None,
+                    overshoot_pct: None,
                 });
                 let _ = self.event_tx.send(UiEvent::Status(format!(
-                    "Step benchmark complete: Rise={rise_time_ms:.1}ms Settling={settling_time_ms:.1}ms Overshoot={overshoot_pct:.1}%"
+                    "Step +{step_rad:.2} rad sent (metrics not measured — requires live capture)"
                 )));
             }
             WorkerCommand::MakeFlash { manifest_path, target_bin, preserve_nvm, chip_name } => {
@@ -2408,7 +2799,10 @@ impl WorkerState {
             }
             WorkerCommand::SendRawFrame { frame } => {
                 if let Some(client) = &mut self.client {
-                    let _ = client.transport_mut().send_packet(&frame);
+                    if let Err(e) = client.transport_mut().send_packet(&frame) {
+                        let _ = self.event_tx.send(UiEvent::Error(format!("SendRawFrame failed: {e}")));
+                        return;
+                    }
                 }
                 self.record_sniffer(PacketDirection::HostToNode, SnifferProtocol::Katapult, &frame, "RAW_SEND");
             }
@@ -2530,7 +2924,34 @@ impl WorkerState {
                 self.sim_active_slot = slot;
                 let active = velocity_rad_s.abs() > 1e-4 && voltage.abs() > 1e-4;
                 if let Some(client) = &mut self.client {
-                    if active {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    if use_mb {
+                        let _ = client.transport_mut().write(node_id, registers::MB_MOTOR_SELECT, &[slot as u8]);
+                        if active {
+                            let _ = client.transport_mut().write(
+                                node_id,
+                                registers::MB_CONTROL_MODE,
+                                &[registers::OperatingMode::OpenLoopVelocity as u8],
+                            );
+                            let _ = client.transport_mut().write(
+                                node_id,
+                                registers::MB_VOLTAGE_LIMIT,
+                                &voltage.abs().to_le_bytes(),
+                            );
+                            let _ = client.transport_mut().write(
+                                node_id,
+                                registers::MB_TARGET,
+                                &velocity_rad_s.to_le_bytes(),
+                            );
+                            let _ = client.transport_mut().write(node_id, registers::MB_ENABLE, &[1]);
+                        } else {
+                            let _ = client.transport_mut().write(
+                                node_id,
+                                registers::MB_TARGET,
+                                &0.0f32.to_le_bytes(),
+                            );
+                        }
+                    } else if active {
                         let _ = client.transport_mut().write(
                             node_id,
                             registers::REG_OPERATING_MODE,
@@ -2581,16 +3002,26 @@ impl WorkerState {
                 let slot = motor_slot.min(3);
                 let base = registers::REG_MOTOR0_BASE + (slot as u16) * 0x20;
                 if let Some(client) = &mut self.client {
-                    let _ = client.transport_mut().write(node_id, base, &pole_pairs.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, base + 0x02, &phase_resistance.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, base + 0x06, &phase_inductance.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, base + 0x0A, &kv_rating.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, base + 0x14, &voltage_align.to_le_bytes());
-                    let _ = client.transport_mut().write(
-                        node_id,
-                        registers::REG_PWM_FREQUENCY_HZ,
-                        &pwm_frequency_hz.to_le_bytes(),
-                    );
+                    if is_multibus_transport(client.transport_mut()) {
+                        let _ = client.transport_mut().write(node_id, registers::MB_MOTOR_SELECT, &[slot as u8]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_POLE_PAIRS, &[pole_pairs as u8]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_PHASE_RESISTANCE, &phase_resistance.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_INDUCTANCE, &phase_inductance.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_KV, &kv_rating.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_VOLTAGE_SENSOR_ALIGN, &voltage_align.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_PWM_FREQUENCY, &pwm_frequency_hz.to_le_bytes());
+                    } else {
+                        let _ = client.transport_mut().write(node_id, base, &pole_pairs.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, base + 0x02, &phase_resistance.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, base + 0x06, &phase_inductance.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, base + 0x0A, &kv_rating.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, base + 0x14, &voltage_align.to_le_bytes());
+                        let _ = client.transport_mut().write(
+                            node_id,
+                            registers::REG_PWM_FREQUENCY_HZ,
+                            &pwm_frequency_hz.to_le_bytes(),
+                        );
+                    }
                 } else {
                     let b = base as usize;
                     self.sim_table[b..b + 2].copy_from_slice(&pole_pairs.to_le_bytes());
@@ -2613,18 +3044,40 @@ impl WorkerState {
             } => {
                 let slot = motor_slot.min(3);
                 let base = registers::REG_MOTOR0_BASE + (slot as u16) * 0x20;
-                let (zero_angle, direction, measured_pp) = if let Some(client) = &mut self.client {
-                    let _ = client.transport_mut().write(node_id, base, &expected_pole_pairs.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, base + 0x14, &align_voltage.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, registers::REG_CMD_RUN_CALIBRATION, &[1]);
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    let mut z = [0u8; 4];
-                    let mut d = [0u8; 1];
-                    let mut pp = [0u8; 2];
-                    let _ = client.transport_mut().read(node_id, base + 0x0E, &mut z);
-                    let _ = client.transport_mut().read(node_id, base + 0x12, &mut d);
-                    let _ = client.transport_mut().read(node_id, base, &mut pp);
-                    (f32::from_le_bytes(z), d[0] as i8, u16::from_le_bytes(pp) as u8)
+                let (ok, zero_angle, direction, measured_pp) = if let Some(client) = &mut self.client {
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    if use_mb {
+                        // SAFETY: NEVER write REG_CMD_RUN_CALIBRATION (0x000C) on MultiBus —
+                        // 0x000C collides with MB_ENABLE!
+                        let _ = client.transport_mut().write(node_id, registers::MB_MOTOR_SELECT, &[slot as u8]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_POLE_PAIRS, &[expected_pole_pairs as u8]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_VOLTAGE_SENSOR_ALIGN, &align_voltage.to_le_bytes());
+                        if let Err(e) = client.transport_mut().write(node_id, registers::MB_CALIB_COMMAND, &[1]) {
+                            let _ = self.event_tx.send(UiEvent::Error(format!("Slot alignment trigger failed: {e}")));
+                            (false, 0.0, 0, 0)
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            let mut z = [0u8; 4];
+                            let mut d = [0u8; 1];
+                            let mut pp = [0u8; 1];
+                            let z_ok = client.transport_mut().read(node_id, registers::MB_ZERO_ELECTRIC_ANGLE, &mut z).is_ok();
+                            let d_ok = client.transport_mut().read(node_id, registers::MB_SENSOR_DIRECTION, &mut d).is_ok();
+                            let p_ok = client.transport_mut().read(node_id, registers::MB_POLE_PAIRS, &mut pp).is_ok();
+                            (z_ok && d_ok && p_ok, f32::from_le_bytes(z), d[0] as i8, pp[0])
+                        }
+                    } else {
+                        let _ = client.transport_mut().write(node_id, base, &expected_pole_pairs.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, base + 0x14, &align_voltage.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::REG_CMD_RUN_CALIBRATION, &[1]);
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let mut z = [0u8; 4];
+                        let mut d = [0u8; 1];
+                        let mut pp = [0u8; 2];
+                        let z_ok = client.transport_mut().read(node_id, base + 0x0E, &mut z).is_ok();
+                        let d_ok = client.transport_mut().read(node_id, base + 0x12, &mut d).is_ok();
+                        let p_ok = client.transport_mut().read(node_id, base, &mut pp).is_ok();
+                        (z_ok && d_ok && p_ok, f32::from_le_bytes(z), d[0] as i8, u16::from_le_bytes(pp) as u8)
+                    }
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     let z = 0.84 + (slot as f32) * 0.41;
@@ -2633,17 +3086,21 @@ impl WorkerState {
                     let b = base as usize;
                     self.sim_table[b + 0x0E..b + 0x12].copy_from_slice(&z.to_le_bytes());
                     self.sim_table[b + 0x12] = d as u8;
-                    (z, d, pp)
+                    (true, z, d, pp)
                 };
                 let dir_label = if direction >= 0 { "CW (+1)" } else { "CCW (-1)" };
-                let msg = format!(
-                    "Motor {slot} aligned: Zero {:.1} deg, {dir_label}, {measured_pp} PP.",
-                    zero_angle.to_degrees()
-                );
+                let msg = if ok {
+                    format!(
+                        "Motor {slot} aligned: Zero {:.1} deg, {dir_label}, {measured_pp} PP.",
+                        zero_angle.to_degrees()
+                    )
+                } else {
+                    format!("Motor {slot} alignment failed or readback incomplete.")
+                };
                 let _ = self.event_tx.send(UiEvent::SlotAlignmentComplete {
                     node_id,
                     motor_slot: slot,
-                    success: true,
+                    success: ok,
                     zero_angle,
                     direction,
                     measured_pp,
@@ -2651,7 +3108,7 @@ impl WorkerState {
                 });
                 let _ = self.event_tx.send(UiEvent::AlignmentComplete {
                     node_id,
-                    success: true,
+                    success: ok,
                     zero_angle,
                     direction,
                     measured_pp,
@@ -2662,17 +3119,35 @@ impl WorkerState {
                 node_id,
                 coupling_mask,
                 sensor_map,
+                gear_ratio,
+                diff_matrix,
+                linkage_lengths,
                 soft_min_rad,
                 soft_max_rad,
                 homing_offset,
-                ..
             } => {
                 if let Some(client) = &mut self.client {
-                    let _ = client.transport_mut().write(node_id, registers::REG_COUPLING_MASK, &[coupling_mask]);
-                    let _ = client.transport_mut().write(node_id, registers::REG_SENSOR_MAP, &sensor_map);
-                    let _ = client.transport_mut().write(node_id, registers::REG_MIN_POSITION_LIMIT, &soft_min_rad.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, registers::REG_MAX_POSITION_LIMIT, &soft_max_rad.to_le_bytes());
-                    let _ = client.transport_mut().write(node_id, registers::REG_HOMING_OFFSET, &homing_offset.to_le_bytes());
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    if use_mb {
+                        let _ = client.transport_mut().write(node_id, registers::MB_COUPLING_MASK, &[coupling_mask]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_SENSOR_MAP, &sensor_map);
+                        let _ = client.transport_mut().write(node_id, registers::MB_GEAR_RATIO, &gear_ratio.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_MIN_POSITION_LIMIT, &soft_min_rad.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::MB_MAX_POSITION_LIMIT, &soft_max_rad.to_le_bytes());
+                        let has_custom_diff = diff_matrix != [1.0, 0.0, 0.0, 1.0] && diff_matrix != [0.0; 4];
+                        let has_custom_linkage = linkage_lengths.iter().any(|&v| v.abs() > 1e-6);
+                        if has_custom_diff || has_custom_linkage || homing_offset.abs() > 1e-6 {
+                            let _ = self.event_tx.send(UiEvent::Status(
+                                "Note: diff_matrix, linkage_lengths, and homing_offset are not yet persisted over MultiBus.".to_string(),
+                            ));
+                        }
+                    } else {
+                        let _ = client.transport_mut().write(node_id, registers::REG_COUPLING_MASK, &[coupling_mask]);
+                        let _ = client.transport_mut().write(node_id, registers::REG_SENSOR_MAP, &sensor_map);
+                        let _ = client.transport_mut().write(node_id, registers::REG_MIN_POSITION_LIMIT, &soft_min_rad.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::REG_MAX_POSITION_LIMIT, &soft_max_rad.to_le_bytes());
+                        let _ = client.transport_mut().write(node_id, registers::REG_HOMING_OFFSET, &homing_offset.to_le_bytes());
+                    }
                 } else {
                     self.sim_table[registers::REG_COUPLING_MASK as usize] = coupling_mask;
                     self.sim_sensor_map = sensor_map;
@@ -2699,20 +3174,34 @@ impl WorkerState {
                 ..
             } => {
                 if let Some(client) = &mut self.client {
+                    let use_mb = is_multibus_transport(client.transport_mut());
                     let mode = if velocity_mode {
                         registers::OperatingMode::Velocity as u8
                     } else {
                         registers::OperatingMode::Position as u8
                     };
-                    let _ = client.transport_mut().write(node_id, registers::REG_OPERATING_MODE, &[mode]);
-                    let _ = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[1]);
-                    if let Some(&first_target) = targets_rad.first() {
+                    if use_mb {
+                        for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
+                            let _ = client.transport_mut().write(node_id, registers::MB_MOTOR_SELECT, &[*slot as u8]);
+                            let _ = client.transport_mut().write(node_id, registers::MB_CONTROL_MODE, &[mode]);
+                            let _ = client.transport_mut().write(node_id, registers::MB_ENABLE, &[1]);
+                            if let Err(e) = client.transport_mut().write(node_id, registers::MB_TARGET, &target.to_le_bytes()) {
+                                let _ = self.event_tx.send(UiEvent::Error(format!("DriveJointTarget slot {slot} failed: {e}")));
+                            }
+                        }
+                    } else {
+                        let _ = client.transport_mut().write(node_id, registers::REG_OPERATING_MODE, &[mode]);
+                        let _ = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[1]);
                         let reg = if velocity_mode {
                             registers::REG_GOAL_VELOCITY
                         } else {
                             registers::REG_GOAL_POSITION
                         };
-                        let _ = client.transport_mut().write(node_id, reg, &first_target.to_le_bytes());
+                        for (slot, target) in motor_slots.iter().zip(targets_rad.iter()) {
+                            if let Err(e) = client.transport_mut().write(node_id, reg, &target.to_le_bytes()) {
+                                let _ = self.event_tx.send(UiEvent::Error(format!("DriveJointTarget slot {slot} failed: {e}")));
+                            }
+                        }
                     }
                 } else {
                     self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
@@ -2746,6 +3235,12 @@ impl WorkerState {
                 enabled,
                 ..
             } => {
+                if self.client.is_some() {
+                    let _ = self.event_tx.send(UiEvent::Error(format!(
+                        "Per-motor enable (slot {motor_slot} -> {enabled}) is not supported on hardware yet; use global Arm/Disarm."
+                    )));
+                    return;
+                }
                 if motor_slot >= self.sim_motor_enabled.len() {
                     self.ensure_sim_capacity(motor_slot + 1, self.sim_sensor_count);
                 }
@@ -2848,12 +3343,15 @@ impl WorkerState {
                     }
                 }
                 if let Some(client) = &mut self.client {
-                    // Stop drive on abort (barefoc-master removed the old
-                    // set_goal_velocity helper; write REG_GOAL_VELOCITY = 0
-                    // through the transport, mirroring SetGoalVelocity).
+                    let use_mb = is_multibus_transport(client.transport_mut());
+                    let stop_reg = if use_mb {
+                        registers::MB_TARGET
+                    } else {
+                        registers::REG_GOAL_VELOCITY
+                    };
                     let _ = client
                         .transport_mut()
-                        .write(node_id, registers::REG_GOAL_VELOCITY, &0.0f32.to_le_bytes());
+                        .write(node_id, stop_reg, &0.0f32.to_le_bytes());
                 }
                 let _ = self.event_tx.send(UiEvent::HomingComplete {
                     joint_index,
@@ -2904,6 +3402,20 @@ impl WorkerState {
                 }
             }
             WorkerCommand::StartAutoCalibrate { options } => {
+                let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(options.clone());
+                if self.client.is_some() {
+                    let p = sm.fail_stage(
+                        "Hardware 6-stage auto-calibration is not yet wired for live devices; use individual alignment & sensor scan steps.",
+                    );
+                    let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
+                    let _ = self
+                        .event_tx
+                        .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 0, 0, false)));
+                    let _ = self.event_tx.send(UiEvent::Error(
+                        "Auto-calibration wizard is currently supported in simulation only.".to_string(),
+                    ));
+                    return;
+                }
                 let mut vbus_buf = [0u8; 4];
                 read_bytes_from_target(
                     &mut self.client,
@@ -2935,9 +3447,6 @@ impl WorkerState {
                 );
                 let crc_err = u16::from_le_bytes(crc_err_buf);
 
-                // In simulated mode or after pre-flight read, drive the 6-stage state machine
-                // and emit live progress events. Real-time guards stay on-device.
-                let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(options.clone());
                 if !(5.0..=60.0).contains(&vbus) || hw_err != 0 || crc_err != 0 {
                     let p = sm.fail_stage(format!(
                         "Pre-flight failed: Vbus={vbus:.1}V, err=0x{hw_err:04X}, crc_err={crc_err}"
@@ -2945,12 +3454,12 @@ impl WorkerState {
                     let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
                     let _ = self
                         .event_tx
-                        .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
+                        .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 0, 0, false)));
                 } else {
                     let tx = self.event_tx.clone();
                     let _ = tx.send(UiEvent::AutoCalibProgress(
                         sm.complete_stage(format!(
-                            "Vbus={vbus:.1}V OK, HardwareErrorStatus=0, SensorCrcErrors=0"
+                            "Sim pre-flight OK: Vbus={vbus:.1}V, HardwareErrorStatus=0, SensorCrcErrors=0"
                         )),
                     ));
                     let sensor_msg = if options.scan_sensors {
@@ -2961,13 +3470,13 @@ impl WorkerState {
                             registers::REG_CMD_SCAN_SENSORS,
                             &[registers::CMD_SCAN_SENSORS],
                         );
-                        "Triggered CMD_SCAN_SENSORS"
+                        "Simulated sensor scan complete"
                     } else {
                         "Sensor scan skipped"
                     };
                     let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(sensor_msg)));
                     let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(
-                        "Triggered alignment command; awaiting MCU completion",
+                        "Simulated alignment stage",
                     )));
                     let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(
                         if options.is_2dof {
@@ -2994,7 +3503,7 @@ impl WorkerState {
                     }
                     let ini_path = options.resolved_ini_path();
                     let _ = tx.send(UiEvent::AutoCalibProgress(sm.complete_stage(format!(
-                        "Committed & prepared backup {ini_path}"
+                        "Simulated commit & prepared backup target {ini_path}"
                     ))));
                     let _ = tx.send(UiEvent::AutoCalibFinished(sm.build_report(
                         0.0,
@@ -3005,13 +3514,16 @@ impl WorkerState {
                 }
             }
             WorkerCommand::AbortAutoCalibrate { node_id } => {
-                let _ = write_bytes_to_target(
-                    &mut self.client,
-                    &mut self.sim_table,
-                    node_id,
-                    registers::REG_TORQUE_ENABLE,
-                    &[0],
-                );
+                if let Some(client) = &mut self.client {
+                    let en_reg = if is_multibus_transport(client.transport_mut()) {
+                        registers::MB_ENABLE
+                    } else {
+                        registers::REG_TORQUE_ENABLE
+                    };
+                    let _ = client.transport_mut().write(node_id, en_reg, &[0]);
+                } else {
+                    self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                }
                 let mut sm = crate::engine::auto_calib::AutoCalibStateMachine::new(
                     crate::engine::auto_calib::AutoCalibOptions {
                         node_id,
@@ -3022,7 +3534,7 @@ impl WorkerState {
                 let _ = self.event_tx.send(UiEvent::AutoCalibProgress(p));
                 let _ = self
                     .event_tx
-                    .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
+                    .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 0, 0, false)));
             }
             WorkerCommand::Shutdown => {}
         }
@@ -3106,9 +3618,9 @@ impl WorkerState {
         let _ = self.event_tx.send(UiEvent::Status("Starting MakeFlash deployment pipeline...".to_string()));
         let _ = self.event_tx.send(UiEvent::Progress(15));
         let nvm_info = if preserve_nvm {
-            "Preserving Sector 15 NVM calibration & settings"
+            "preserve_nvm requested (not yet passed to probe-rs; sector erase flags unchanged)"
         } else {
-            "Factory Reset: Clearing Sector 15 NVM"
+            "factory reset requested (not yet passed to probe-rs; erase flags unchanged)"
         };
         let _ = self.event_tx.send(UiEvent::Log(nvm_info.to_string()));
 
@@ -3148,7 +3660,7 @@ impl WorkerState {
         }
 
         if std::path::Path::new(manifest_path).is_file() {
-            let _ = self.event_tx.send(UiEvent::Log(format!("Building {manifest_path}...")));
+            let _ = self.event_tx.send(UiEvent::Log(format!("Building {manifest_path} (build-only; no target binary specified for flashing)...")));
             let (tx, rx) = mpsc::channel();
             bareboot_engine::build::stream_cargo_build(
                 bareboot_engine::BuildJob {
@@ -3167,7 +3679,7 @@ impl WorkerState {
                         let _ = self.event_tx.send(UiEvent::Progress(100));
                         let _ = self.event_tx.send(UiEvent::FlashComplete {
                             success: true,
-                            message: format!("{message}. {nvm_info}."),
+                            message: format!("{message} (build-only — no target_bin supplied to flash)."),
                         });
                         return;
                     }
@@ -3181,8 +3693,8 @@ impl WorkerState {
 
         let _ = self.event_tx.send(UiEvent::Progress(100));
         let _ = self.event_tx.send(UiEvent::FlashComplete {
-            success: true,
-            message: format!("Deployment pipeline completed for {chip_name}. {nvm_info}."),
+            success: false,
+            message: format!("Nothing flashed for {chip_name}: no target binary and manifest '{manifest_path}' not found."),
         });
     }
 
@@ -3281,7 +3793,68 @@ impl WorkerState {
         let _ = self.event_tx.send(UiEvent::Status("Scanning bus for actuator nodes...".to_string()));
         if let Some(client) = &mut self.client {
             let mut found = 0usize;
-            for node_id in [1u8, 2, 3, 4, 0x30, 0x40] {
+            let candidate_ids: Vec<u8> = match client.transport_mut() {
+                #[cfg(not(target_arch = "wasm32"))]
+                HardwareTransport::Passthrough(pt) => {
+                    let bus_id = pt.bus_id();
+                    match pt.scan_bus(bus_id) {
+                        Ok(addrs) => addrs,
+                        Err(e) => {
+                            let _ = self.event_tx.send(UiEvent::Error(format!("Passthrough scan failed: {e}")));
+                            vec![pt.default_addr()]
+                        }
+                    }
+                }
+                _ => vec![1u8, 2, 3, 4, 0x20, 0x21, 0x30, 0x40],
+            };
+            let use_mb = matches!(
+                client.transport_mut(),
+                HardwareTransport::Passthrough(_)
+                    | HardwareTransport::I2c(_)
+                    | HardwareTransport::I3c(_)
+            );
+            for node_id in candidate_ids {
+                if use_mb {
+                    let mut nm = [0u8; 1];
+                    let mut addr_b = [0u8; 1];
+                    let nm_ok = client.transport_mut().read(node_id, registers::MB_NUM_MOTORS, &mut nm).is_ok();
+                    let addr_ok = client.transport_mut().read(node_id, registers::MB_MOTOR_ADDRESS, &mut addr_b).is_ok();
+                    if nm_ok || addr_ok {
+                        let model = if nm[0] == 4 { 0x0004 } else { 0x0503 };
+                        let mut board_name = String::new();
+                        for _attempt in 0..3 {
+                            let mut name_buf = [0u8; 16];
+                            if client
+                                .transport_mut()
+                                .read(node_id, registers::MB_BOARD_NAME, &mut name_buf)
+                                .is_ok()
+                            {
+                                let end =
+                                    name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                                let raw =
+                                    String::from_utf8_lossy(&name_buf[..end]).trim().to_string();
+                                if !raw.is_empty()
+                                    && raw.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                                {
+                                    board_name = raw;
+                                    break;
+                                }
+                                if end == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = self.event_tx.send(UiEvent::NodeDiscovered(DiscoveredNode {
+                            node_id,
+                            model_number: model,
+                            fw_version: 1,
+                            uid: [0u8; 12],
+                            board_name,
+                        }));
+                        found += 1;
+                    }
+                    continue;
+                }
                 let mut model_buf = [0u8; 2];
                 if client.transport_mut().read(node_id, registers::REG_MODEL_NUMBER, &mut model_buf).is_ok() {
                     let model = u16::from_le_bytes(model_buf);
@@ -3293,11 +3866,23 @@ impl WorkerState {
                     };
                     let mut uid = [0u8; 12];
                     let _ = client.transport_mut().read(node_id, registers::REG_HARDWARE_UID, &mut uid);
+                    let mut name_buf = [0u8; 15];
+                    let board_name = if client
+                        .transport_mut()
+                        .read(node_id, registers::REG_BOARD_NAME, &mut name_buf)
+                        .is_ok()
+                    {
+                        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                        String::from_utf8_lossy(&name_buf[..end]).trim().to_string()
+                    } else {
+                        String::new()
+                    };
                     let _ = self.event_tx.send(UiEvent::NodeDiscovered(DiscoveredNode {
                         node_id,
                         model_number: model,
                         fw_version,
                         uid,
+                        board_name,
                     }));
                     found += 1;
                 }
@@ -3316,6 +3901,7 @@ impl WorkerState {
                 model_number: 0x0100,
                 fw_version: 0x01,
                 uid: [0x32, 0x58, 0x30, 0x36, 0x35, 0x30, 0x18, 0x00, 0x24, 0x00, 0x48, 0x00],
+                board_name: String::new(),
             };
             let _ = self.event_tx.send(UiEvent::NodeDiscovered(node));
             let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: 1 });
@@ -3333,13 +3919,170 @@ impl WorkerState {
         let elapsed = self.start_time.elapsed().as_secs_f64();
 
         if let Some(client) = &mut self.client {
-            let pos = client.read_f32(registers::REG_PRESENT_POSITION).unwrap_or(self.sim_pos);
-            let vel = client.read_f32(registers::REG_PRESENT_VELOCITY).unwrap_or(0.0);
-            let cur = client.read_f32(registers::REG_PRESENT_CURRENT).unwrap_or(0.0);
-            let bus_v = client.read_f32(registers::REG_PRESENT_BUS_VOLTAGE).unwrap_or(0.0);
-            let temp = client.read_u16(registers::REG_PRESENT_TEMPERATURE).unwrap_or(0) as f32;
+            let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let use_multibus_map = matches!(
+                client.transport_mut(),
+                HardwareTransport::Passthrough(_)
+                    | HardwareTransport::I2c(_)
+                    | HardwareTransport::I3c(_)
+            );
+            let (pos_res, vel, cur, iq, id, bus_v, bus_i, temp_mos, temp_mcu, crc_errs, active_n, mag_xyz, mag_norm, slot_mags) =
+                if use_multibus_map {
+                    let pos_res = client.read_f32(registers::MB_ANGLE);
+                    if pos_res.is_err() {
+                        (pos_res, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u16, self.sim_motor_count.clamp(1, 4), None, 0.0, [(None, 0.0f32); 4])
+                    } else {
+                        let vel = finite(client.read_f32(registers::MB_VELOCITY).unwrap_or(0.0));
+                        let iq = finite(client.read_f32(registers::MB_CURRENT_Q).unwrap_or(0.0));
+                        let id = finite(client.read_f32(registers::MB_CURRENT_D).unwrap_or(0.0));
+                        let bus_v = finite(client.read_f32(registers::MB_PRESENT_BUS_VOLTAGE).unwrap_or(0.0));
+                        let temp = finite(client.read_f32(registers::MB_PRESENT_TEMPERATURE).unwrap_or(0.0));
+                        let n_mot = client.read_u8(registers::MB_NUM_MOTORS).unwrap_or(1) as usize;
+                        let active_node = client.node();
+                        // Throttle 3D Hall MB_MAG_SLOT0..3 reads to 5 Hz (200 ms) so
+                        // passthrough I2C isn't hammered and Sensors UI stays rock-steady.
+                        if self.cached_mag_node != active_node {
+                            self.cached_mag_node = active_node;
+                            self.cached_slot_mags = [(None, 0.0); 4];
+                            self.cached_slot_addrs = [0; 4];
+                            self.cached_scan_addrs = None;
+                            self.last_mag_poll_s = -1.0;
+                        }
+                        if self.last_mag_poll_s < 0.0 || (elapsed - self.last_mag_poll_s) >= 0.20 {
+                            self.last_mag_poll_s = elapsed;
+                            let mut cnt_raw = [0u8; 4];
+                            if client.transport_mut().read(active_node, registers::MB_SCAN_SENSOR_COUNT, &mut cnt_raw).is_ok() {
+                                let cnt = cnt_raw[0] as usize;
+                                if cnt <= 4 {
+                                    let mut found = Vec::with_capacity(cnt);
+                                    for i in 0..cnt {
+                                        let mut rec = [0u8; 4];
+                                        if client.transport_mut().read(active_node, registers::MB_SCAN_SENSOR0 + (i as u16) * 4, &mut rec).is_ok() {
+                                            if rec[1] != 0 && rec[1] <= 0x77 {
+                                                found.push(rec[1]);
+                                            }
+                                        }
+                                    }
+                                    self.cached_scan_addrs = Some(found);
+                                }
+                            }
+                            let slot_offs = [
+                                registers::MB_MAG_SLOT0,
+                                registers::MB_MAG_SLOT1,
+                                registers::MB_MAG_SLOT2,
+                                registers::MB_MAG_SLOT3,
+                            ];
+                            for (idx, &off) in slot_offs.iter().enumerate() {
+                                let mut addr_raw = [0u8; 4];
+                                if client.transport_mut().read(active_node, registers::MB_SENSOR0_BUS_ADDR + (idx as u16) * 4, &mut addr_raw).is_ok() {
+                                    let a = addr_raw[0];
+                                    if a <= 0x77 {
+                                        self.cached_slot_addrs[idx] = a;
+                                    }
+                                }
+                                let mut mag_raw = [0u8; 16];
+                                if client.transport_mut().read(active_node, off, &mut mag_raw).is_ok() {
+                                    let bx = finite(f32::from_le_bytes([mag_raw[0], mag_raw[1], mag_raw[2], mag_raw[3]]));
+                                    let by = finite(f32::from_le_bytes([mag_raw[4], mag_raw[5], mag_raw[6], mag_raw[7]]));
+                                    let bz = finite(f32::from_le_bytes([mag_raw[8], mag_raw[9], mag_raw[10], mag_raw[11]]));
+                                    let bn = finite(f32::from_le_bytes([mag_raw[12], mag_raw[13], mag_raw[14], mag_raw[15]]));
+                                    let in_range = bn >= 0.0
+                                        && bn <= 500.0
+                                        && bx.abs() <= 500.0
+                                        && by.abs() <= 500.0
+                                        && bz.abs() <= 500.0;
+                                    if in_range {
+                                        self.cached_slot_mags[idx] = (Some([bx, by, bz]), bn);
+                                    } else {
+                                        self.cached_slot_mags[idx] = (None, 0.0);
+                                    }
+                                }
+                            }
+                        }
+                        let slot_mags = self.cached_slot_mags;
+                        let first_mag = slot_mags
+                            .iter()
+                            .copied()
+                            .find(|(xyz, _)| xyz.is_some())
+                            .unwrap_or((None, 0.0));
+                        (pos_res, vel, iq, iq, id, bus_v, 0.0, temp, temp, 0u16, n_mot.clamp(1, 4), first_mag.0, first_mag.1, slot_mags)
+                    }
+                } else {
+                    let pos_res = client.read_f32(registers::REG_PRESENT_POSITION);
+                    if pos_res.is_err() {
+                        (pos_res, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u16, self.sim_motor_count.clamp(1, 4), None, 0.0, [(None, 0.0f32); 4])
+                    } else {
+                        let vel = finite(client.read_f32(registers::REG_PRESENT_VELOCITY).unwrap_or(0.0));
+                        let cur = finite(client.read_f32(registers::REG_PRESENT_CURRENT).unwrap_or(0.0));
+                        let iq = finite(client.read_f32(registers::REG_FOC_IQ_MEASURED).unwrap_or(cur));
+                        let id = finite(client.read_f32(registers::REG_FOC_ID_MEASURED).unwrap_or(0.0));
+                        let bus_v = finite(client.read_f32(registers::REG_PRESENT_BUS_VOLTAGE).unwrap_or(0.0));
+                        let bus_i = finite(client.read_f32(registers::REG_PRESENT_BUS_CURRENT).unwrap_or(0.0));
+                        let temp_mos = client.read_u16(registers::REG_PRESENT_TEMPERATURE).unwrap_or(0) as f32;
+                        let temp_mcu = client
+                            .read_u16(registers::REG_PRESENT_TEMP_MCU)
+                            .map(|v| v as f32)
+                            .unwrap_or(temp_mos);
+                        let crc_errs = client.read_u16(registers::REG_SENSOR_CRC_ERRORS).unwrap_or(0);
+                        (pos_res, vel, cur, iq, id, bus_v, bus_i, temp_mos, temp_mcu, crc_errs, self.sim_motor_count.clamp(1, 4), None, 0.0, [(None, 0.0f32); 4])
+                    }
+                };
+
+            let pos = match pos_res {
+                Ok(v) => {
+                    self.consecutive_read_errors = 0;
+                    finite(v)
+                }
+                Err(_) => {
+                    self.consecutive_read_errors = self.consecutive_read_errors.saturating_add(1);
+                    if self.consecutive_read_errors >= 3 {
+                        self.consecutive_read_errors = 0;
+                        self.client = None;
+                        self.active_transport = None;
+                        let _ = self.event_tx.send(UiEvent::Disconnected);
+                        let _ = self.event_tx.send(UiEvent::Status(
+                            "Device disconnected (link lost)".to_string(),
+                        ));
+                    }
+                    return;
+                }
+            };
             self.sim_pos = pos;
             self.sim_vel = vel;
+
+            let m_count = active_n.clamp(1, 4);
+            let s_count = active_n.max(self.sim_sensor_count).clamp(1, 4);
+            let mut sensor_angles = [0.0f32; 4];
+            let mut motor_positions = [0.0f32; 4];
+            let mut motor_velocities = [0.0f32; 4];
+            sensor_angles[0] = pos;
+            motor_positions[0] = pos;
+            motor_velocities[0] = vel;
+
+            let mut dyn_sensor_angles = vec![0.0f32; s_count];
+            dyn_sensor_angles[0] = pos;
+            let mut dyn_sensor_mag_fields = vec![0.0f32; s_count];
+            let mut dyn_sensor_mag_xyz = vec![None; s_count];
+            let mut dyn_sensor_bus_addrs = vec![0u8; s_count];
+            let mut sensor_mag_fields = [0.0f32; 4];
+            for idx in 0..4usize {
+                sensor_mag_fields[idx] = slot_mags[idx].1;
+                if idx < s_count {
+                    dyn_sensor_mag_fields[idx] = slot_mags[idx].1;
+                    dyn_sensor_mag_xyz[idx] = slot_mags[idx].0;
+                    dyn_sensor_bus_addrs[idx] = self.cached_slot_addrs[idx];
+                }
+            }
+            let mut dyn_sensor_crc_errors = vec![0u16; s_count];
+            dyn_sensor_crc_errors[0] = crc_errs;
+            let mut dyn_motor_positions = vec![0.0f32; m_count];
+            let mut dyn_motor_velocities = vec![0.0f32; m_count];
+            let mut dyn_motor_iq = vec![0.0f32; m_count];
+            let mut dyn_motor_id = vec![0.0f32; m_count];
+            dyn_motor_positions[0] = pos;
+            dyn_motor_velocities[0] = vel;
+            dyn_motor_iq[0] = iq;
+            dyn_motor_id[0] = id;
 
             let sample = TelemetryData {
                 timestamp_s: elapsed,
@@ -3350,31 +4093,35 @@ impl WorkerState {
                 goal_velocity: self.sim_target_vel,
                 present_current: cur,
                 goal_current: 0.0,
-                foc_iq: cur,
-                foc_id: 0.0,
+                foc_iq: iq,
+                foc_id: id,
                 phase_u: 0.0,
                 phase_v: 0.0,
                 phase_w: 0.0,
                 bus_voltage: bus_v,
-                bus_current: cur.abs() * 0.85,
-                temp_mosfet: temp,
-                temp_mcu: temp,
-                mag_field_magnitude: 0.0,
+                bus_current: bus_i,
+                temp_mosfet: temp_mos,
+                temp_mcu,
+                mag_field_magnitude: mag_norm,
+                mag_xyz,
                 mag_status_flags: 0x00,
-                sensor_crc_errors: 0,
-                sensor_angles: [pos, 0.0, 0.0, 0.0],
-                sensor_mag_fields: [42.0, 0.0, 0.0, 0.0],
-                motor_positions: [pos, 0.0, 0.0, 0.0],
-                motor_velocities: [vel, 0.0, 0.0, 0.0],
-                dyn_sensor_angles: vec![pos],
-                dyn_sensor_mag_fields: vec![42.0],
-                dyn_sensor_crc_errors: vec![0],
-                dyn_motor_positions: vec![pos],
-                dyn_motor_velocities: vec![vel],
-                dyn_motor_iq: vec![cur],
-                dyn_motor_id: vec![0.0],
-                active_motor_count: 1,
-                active_sensor_count: 1,
+                sensor_crc_errors: crc_errs,
+                sensor_angles,
+                sensor_mag_fields,
+                motor_positions,
+                motor_velocities,
+                dyn_sensor_angles,
+                dyn_sensor_mag_fields,
+                dyn_sensor_mag_xyz,
+                dyn_sensor_bus_addrs,
+                scanned_sensor_addrs: self.cached_scan_addrs.clone(),
+                dyn_sensor_crc_errors,
+                dyn_motor_positions,
+                dyn_motor_velocities,
+                dyn_motor_iq,
+                dyn_motor_id,
+                active_motor_count: m_count,
+                active_sensor_count: s_count,
             };
             let _ = self.event_tx.send(UiEvent::Telemetry(sample));
             return;
@@ -3527,6 +4274,7 @@ impl WorkerState {
             temp_mosfet: 36.5,
             temp_mcu: 34.0,
             mag_field_magnitude: 42.5,
+            mag_xyz: None,
             mag_status_flags: 0x01,
             sensor_crc_errors: 0,
             sensor_angles,
@@ -3535,6 +4283,9 @@ impl WorkerState {
             motor_velocities,
             dyn_sensor_angles,
             dyn_sensor_mag_fields,
+            dyn_sensor_mag_xyz: Vec::new(),
+            dyn_sensor_bus_addrs: Vec::new(),
+            scanned_sensor_addrs: None,
             dyn_sensor_crc_errors,
             dyn_motor_positions,
             dyn_motor_velocities,
@@ -3560,6 +4311,17 @@ impl WorkerState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn is_multibus_transport(transport: &HardwareTransport) -> bool {
+    matches!(
+        transport,
+        HardwareTransport::Passthrough(_)
+            | HardwareTransport::I2c(_)
+            | HardwareTransport::I3c(_)
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_bytes_from_target(
     client: &mut Option<ControlTableClient<HardwareTransport>>,
     sim_table: &[u8],
@@ -3568,9 +4330,11 @@ fn read_bytes_from_target(
     out: &mut [u8],
 ) {
     if let Some(c) = client {
-        if c.transport_mut().read(node_id, addr, out).is_ok() {
-            return;
+        if c.transport_mut().read(node_id, addr, out).is_err() {
+            // Do not silently fabricate data from sim_table on real hardware errors.
+            out.fill(0);
         }
+        return;
     }
     let idx = addr as usize;
     if idx + out.len() <= sim_table.len() {
@@ -4188,20 +4952,38 @@ pub fn scan_sensors(
     sim_table: &mut [u8],
     node_id: u8,
 ) -> Result<Vec<DiscoveredSensorInfo>, String> {
+    let use_mb = client
+        .as_mut()
+        .map(|c| {
+            matches!(
+                c.transport_mut(),
+                HardwareTransport::Passthrough(_)
+                    | HardwareTransport::I2c(_)
+                    | HardwareTransport::I3c(_)
+            )
+        })
+        .unwrap_or(false);
+    let cmd_reg = if use_mb {
+        registers::MB_CMD_SCAN_SENSORS
+    } else {
+        registers::REG_CMD_SCAN_SENSORS
+    };
+    let count_reg = if use_mb {
+        registers::MB_SCAN_SENSOR_COUNT
+    } else {
+        registers::REG_SCAN_SENSOR_COUNT
+    };
+
     if let Some(c) = client.as_mut() {
         c.transport_mut()
-            .write(
-                node_id,
-                registers::REG_CMD_SCAN_SENSORS,
-                &[registers::CMD_SCAN_SENSORS],
-            )
+            .write(node_id, cmd_reg, &[registers::CMD_SCAN_SENSORS])
             .map_err(|e| format!("Failed to trigger CMD_SCAN_SENSORS: {e}"))?;
 
         for _ in 0..12 {
             std::thread::sleep(std::time::Duration::from_millis(25));
             let mut cmd_buf = [0u8; 1];
             if c.transport_mut()
-                .read(node_id, registers::REG_CMD_SCAN_SENSORS, &mut cmd_buf)
+                .read(node_id, cmd_reg, &mut cmd_buf)
                 .is_ok()
                 && cmd_buf[0] == 0
             {
@@ -4228,12 +5010,16 @@ pub fn scan_sensors(
         sim_table[registers::REG_CMD_SCAN_SENSORS as usize] = 0;
     }
 
-    let count = (read_u8_target(client, sim_table, node_id, registers::REG_SCAN_SENSOR_COUNT)
-        as usize)
+    let count = (read_u8_target(client, sim_table, node_id, count_reg) as usize)
         .min(registers::SCAN_SENSOR_SLOTS);
     let mut out = Vec::with_capacity(count);
     for slot in 0..count {
-        if let Some(off) = registers::reg_scan_sensor(slot) {
+        let off_opt = if use_mb {
+            Some((registers::MB_SCAN_SENSOR0 + (slot as u16) * 4) as usize)
+        } else {
+            registers::reg_scan_sensor(slot).map(|o| o as usize)
+        };
+        if let Some(off) = off_opt {
             let mut buf = [0u8; registers::SCAN_SENSOR_RECORD_SIZE];
             if let Some(c) = client.as_mut() {
                 c.transport_mut()

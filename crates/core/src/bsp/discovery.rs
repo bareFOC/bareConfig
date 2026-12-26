@@ -117,7 +117,13 @@ impl BspDiscovery {
             board_map.insert(entry.config.board.name.clone(), entry);
         }
 
-        let mut result: Vec<DiscoveredBoard> = board_map.into_values().collect();
+        let mut result: Vec<DiscoveredBoard> = board_map
+            .into_values()
+            .filter(|b| {
+                let name = b.config.board.name.to_ascii_lowercase();
+                !name.starts_with("exti_fault_test")
+            })
+            .collect();
         result.sort_by(|a, b| a.config.board.name.cmp(&b.config.board.name));
         result
     }

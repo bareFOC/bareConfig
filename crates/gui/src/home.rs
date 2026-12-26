@@ -45,6 +45,7 @@ pub enum HomeAction {
         baud: u32,
     },
     SyncFromGithub,
+    ToggleMcp,
     StartSimulation,
     Disconnect,
     RescanNodes,
@@ -83,6 +84,10 @@ pub enum HomeAction {
     LaunchCalibrate,
     LaunchJoints,
     LaunchStudio,
+    RenameNode {
+        node_id: u8,
+        name: String,
+    },
     NewProject {
         is_bareboot: bool,
         name: String,
@@ -132,6 +137,10 @@ pub struct HomeState {
     pub import_cfg_modal_open: bool,
     pub import_cfg_text: String,
     pub import_cfg_error: String,
+
+    // Inline human-readable node rename state
+    pub editing_node: Option<u8>,
+    pub editing_node_name: String,
 }
 
 impl Default for HomeState {
@@ -167,6 +176,8 @@ impl Default for HomeState {
             import_cfg_modal_open: false,
             import_cfg_text: String::new(),
             import_cfg_error: String::new(),
+            editing_node: None,
+            editing_node_name: String::new(),
         }
     }
 }
@@ -317,9 +328,6 @@ max_velocity_rad: 200.0
         let mut action = HomeAction::None;
         let text_main = theme.base_content();
         let text_muted = theme.text_muted();
-        let border = theme.base_300();
-        let accent = theme.accent_barefoc();
-        let sim_active = is_connected && connection_info.to_ascii_lowercase().contains("sim");
         let has_board = !summary.board_name.is_empty();
 
         egui::ScrollArea::vertical()
@@ -329,151 +337,55 @@ max_velocity_rad: 200.0
                 let content_w = (ui.available_width() - 4.0).max(260.0);
                 ui.set_max_width(content_w);
                 ui.vertical(|ui| {
-                    // ---------------------------------------------------------
-                    // CLEAN HOME HEADER (No pre-loaded board shown when offline!)
-                    // ---------------------------------------------------------
-                    let (status_text, status_col) = if is_connected {
-                        match probe_state {
-                            BusProbeState::BarefocReady => (
-                                format!("Online · {connection_info}"),
-                                theme.success(),
-                            ),
-                            BusProbeState::NoFirmwareDetected => (
-                                format!("Connected (No Firmware) · {connection_info}"),
-                                theme.warning(),
-                            ),
-                            BusProbeState::Probing | BusProbeState::Idle => (
-                                format!("Probing · {connection_info}"),
-                                theme.warning(),
-                            ),
-                        }
-                    } else {
-                        ("Offline".to_string(), text_muted)
-                    };
-
-                    let render_header_actions =
-                        |ui: &mut Ui, modal_open: &mut bool, action: &mut HomeAction, rtl: bool| {
-                            let render_lib = |ui: &mut Ui, modal_open: &mut bool| {
-                                if ui_kit::secondary_button(
-                                    ui,
-                                    theme,
-                                    &format!("Board Library ({})", discovered_boards.len()),
-                                    true,
-                                )
-                                .on_hover_text("Browse board presets, import a .cfg, or create a custom board")
+                    // Compact top-right utility row: Board Library, MCP, GitHub
+                    let _ = has_board;
+                    let _ = is_connected;
+                    let _ = probe_state;
+                    let _ = summary;
+                    let _ = connection_info;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, 0.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let gh_img = egui::Image::new(icons::icon("github"))
+                                .fit_to_exact_size(Vec2::splat(15.0))
+                                .tint(theme.base_content());
+                            let gh_btn = egui::Button::image(gh_img)
+                                .fill(theme.base_200())
+                                .stroke(Stroke::new(1.0, theme.base_300()))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(gh_btn)
+                                .on_hover_text("Open bareFOC/bareConfig on GitHub")
                                 .clicked()
-                                {
-                                    *modal_open = true;
-                                }
-                            };
-
-                            let render_sim = |ui: &mut Ui, action: &mut HomeAction| {
-                                let sim_label = if sim_active {
-                                    "Restart Simulation"
-                                } else {
-                                    "Offline Simulation"
-                                };
-                                let sim_col = if sim_active { theme.success() } else { accent };
-                                let sim_btn = egui::Button::new(
-                                    RichText::new(sim_label).size(12.0).strong().color(sim_col),
-                                )
-                                .fill(if sim_active {
-                                    theme.base_200()
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if sim_active { theme.success() } else { border },
-                                ))
-                                .corner_radius(CornerRadius::same(ui_kit::BTN_RADIUS))
-                                .min_size(Vec2::new(0.0, ui_kit::BTN_H_STD));
-                                if ui
-                                    .add(sim_btn)
-                                    .on_hover_text("Launch a virtual BareFOC controller without physical hardware")
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                    "https://github.com/bareFOC/bareConfig",
+                                ));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                if ui_kit::secondary_button(ui, theme, "MCP", true)
+                                    .on_hover_text("Open MCP Server Settings")
                                     .clicked()
                                 {
-                                    *action = HomeAction::StartSimulation;
+                                    action = HomeAction::ToggleMcp;
                                 }
-                            };
-
-                            if rtl {
-                                render_lib(ui, modal_open);
-                                ui.add_space(6.0);
-                                render_sim(ui, action);
-                            } else {
-                                render_sim(ui, action);
-                                ui.add_space(6.0);
-                                render_lib(ui, modal_open);
                             }
-                        };
-
-                    if content_w >= 820.0 {
-                        ui.horizontal(|ui| {
-                            icons::render_icon(ui, "cpu", 22.0, theme.primary());
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("bareConfig Workbench")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(text_main),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(status_text.as_str())
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong()
-                                    .color(status_col),
-                            );
-                            if has_board {
-                                ui.label(
-                                    RichText::new(format!("·  {} ({})", summary.board_name, summary.mcu))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(text_muted),
-                                );
+                            if ui_kit::secondary_button(
+                                ui,
+                                theme,
+                                &format!("Board Library ({})", discovered_boards.len()),
+                                true,
+                            )
+                            .on_hover_text("Browse board presets, import a .cfg, or create a custom board")
+                            .clicked()
+                            {
+                                self.board_library_modal_open = true;
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                render_header_actions(ui, &mut self.board_library_modal_open, &mut action, true);
-                            });
-                        });
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            icons::render_icon(ui, "cpu", 20.0, theme.primary());
-                            ui.label(
-                                RichText::new("bareConfig Workbench")
-                                    .size(18.5)
-                                    .strong()
-                                    .color(text_main),
-                            );
-                            ui.label(
-                                RichText::new(status_text.as_str())
-                                    .monospace()
-                                    .size(11.5)
-                                    .strong()
-                                    .color(status_col),
-                            );
-                            if has_board {
-                                ui.label(
-                                    RichText::new(format!("· {}", summary.board_name))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(text_muted),
-                                );
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            render_header_actions(ui, &mut self.board_library_modal_open, &mut action, false);
-                        });
-                    }
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Connect a controller to auto-detect its board and firmware, or choose a config to flash a brand-new board.")
-                            .size(13.0)
-                            .color(text_muted),
+                        },
                     );
                     ui.add_space(16.0);
 
@@ -548,7 +460,6 @@ max_velocity_rad: 200.0
         let border = theme.base_300();
         let accent = theme.accent_barefoc();
         let success = theme.success();
-        let warning = theme.warning();
 
         // Partition into Ready/Connectable transports upfront vs. Unavailable/Empty tucked away
         let ready_entries: Vec<&TransportProbeEntry> = transport_scan
@@ -1210,10 +1121,6 @@ max_velocity_rad: 200.0
             ui.label(RichText::new(state_txt).monospace().size(11.5).color(state_col));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui_kit::danger_button(ui, theme, "Disconnect", true).clicked() {
-                    action = Some(HomeAction::Disconnect);
-                }
-                ui.add_space(6.0);
                 if ui_kit::secondary_button(ui, theme, "Rescan Bus", true).clicked() {
                     action = Some(HomeAction::RescanNodes);
                 }
@@ -1394,6 +1301,7 @@ max_velocity_rad: 200.0
             model_number: 0x0100,
             fw_version: 1,
             uid: [0u8; 12],
+            board_name: String::new(),
         }];
         let nodes: &[DiscoveredNode] = if connected_nodes.is_empty() {
             &fallback_nodes
@@ -1409,42 +1317,100 @@ max_velocity_rad: 200.0
 
         for node in nodes {
             ui_kit::section_card(ui, theme, avail_w, |ui, card_inner_w| {
-                let render_node_info = |ui: &mut Ui| {
+                let mut render_node_info = |ui: &mut Ui, action: &mut Option<HomeAction>| {
+                    let is_hex_bus = {
+                        let lower = connection_info.to_ascii_lowercase();
+                        lower.contains("i2c")
+                            || lower.contains("i3c")
+                            || lower.contains("passthrough")
+                            || lower.contains("can")
+                    };
+                    let addr_label = if is_hex_bus {
+                        format!("0x{:02X}", node.node_id)
+                    } else {
+                        format!("{}", node.node_id)
+                    };
+                    let human_name = node.display_name(is_hex_bus);
+                    let is_editing = self.editing_node == Some(node.node_id);
+
+                    ui.horizontal_wrapped(|ui| {
+                        if is_editing {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.editing_node_name)
+                                    .desired_width(150.0)
+                                    .hint_text("e.g. Left Knee"),
+                            );
+                            if ui_kit::primary_button(ui, theme, "Save", true).clicked() {
+                                let trimmed = self.editing_node_name.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    *action = Some(HomeAction::RenameNode {
+                                        node_id: node.node_id,
+                                        name: trimmed,
+                                    });
+                                }
+                                self.editing_node = None;
+                            }
+                            if ui_kit::secondary_button(ui, theme, "Cancel", true).clicked() {
+                                self.editing_node = None;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(&human_name)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(text_main),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Rename").size(10.5).color(text_muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, theme.base_300()))
+                                    .corner_radius(CornerRadius::same(4)),
+                                )
+                                .on_hover_text("Set a custom name stored on this board")
+                                .clicked()
+                            {
+                                self.editing_node = Some(node.node_id);
+                                self.editing_node_name = node.board_name.clone();
+                            }
+                        }
+                    });
+                    // Secondary technical details kept smaller and muted.
+                    ui.label(
+                        RichText::new(format!("{addr_label}  ·  {board_name}  ·  {}", summary.mcu))
+                            .monospace()
+                            .size(10.5)
+                            .color(text_muted),
+                    );
+                    ui.add_space(3.0);
+                    let status_text = if summary.enabled_motor_count > 0
+                        && summary.aligned_motor_count >= summary.enabled_motor_count
+                    {
+                        "Ready"
+                    } else {
+                        "Needs Calibration"
+                    };
+                    let status_col = if status_text == "Ready" {
+                        theme.success()
+                    } else {
+                        warning
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Node #{} · {board_name}", node.node_id))
-                                .size(14.5)
-                                .strong()
-                                .color(text_main),
-                        );
-                        ui.label(
                             RichText::new(format!(
-                                "{}  ·  FW v{}  ·  Model 0x{:04X}  ·  {connection_info}",
-                                summary.mcu, node.fw_version, node.model_number
+                                "{:.1} V  ·  {} Motor{}",
+                                summary.bus_voltage,
+                                summary.motor_count,
+                                if summary.motor_count == 1 { "" } else { "s" },
                             ))
-                            .monospace()
                             .size(11.5)
                             .color(accent),
                         );
+                        ui.label(RichText::new("·").size(11.5).color(text_muted));
+                        ui.label(RichText::new(status_text).size(11.5).strong().color(status_col));
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} Motor{}  ·  {} Sensor{}  ·  {}/{} Aligned  ·  {} Joint{}  ·  {:.1} V bus",
-                            summary.motor_count,
-                            if summary.motor_count == 1 { "" } else { "s" },
-                            summary.sensor_count,
-                            if summary.sensor_count == 1 { "" } else { "s" },
-                            summary.aligned_motor_count,
-                            summary.enabled_motor_count,
-                            summary.joint_count,
-                            if summary.joint_count == 1 { "" } else { "s" },
-                            summary.bus_voltage
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(text_muted),
-                    );
                 };
 
                 if card_inner_w >= 720.0 {
@@ -1455,7 +1421,7 @@ max_velocity_rad: 200.0
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.set_max_width(info_w);
-                                render_node_info(ui);
+                                render_node_info(ui, &mut action);
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1472,7 +1438,7 @@ max_velocity_rad: 200.0
                         });
                     });
                 } else {
-                    render_node_info(ui);
+                    render_node_info(ui, &mut action);
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui_kit::primary_button(ui, theme, "Configure", true).clicked() {

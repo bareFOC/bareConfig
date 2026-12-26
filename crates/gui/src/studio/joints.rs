@@ -908,6 +908,11 @@ pub fn render_joint_setup(
                                 state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
                                 accent, success, warning,
                             );
+                            ui.add_space(14.0);
+                            super::calibration::render_kinematics_fit_section(
+                                cal, ui, worker, surface, border, text_main, text_muted, accent,
+                                success, warning,
+                            );
                         });
                 });
         });

@@ -241,8 +241,8 @@ pub fn render_cascaded_diagram(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-        render_gain_input(ui, "Kp", "", &mut state.iq_p, 0.1..=20.0, 0.05, worker, node_id, registers::REG_IMPEDANCE_KP, theme);
-        render_gain_input(ui, "Ki", "", &mut state.iq_i, 1.0..=500.0, 1.0, worker, node_id, registers::REG_IMPEDANCE_KD, theme);
+        render_gain_input(ui, "Kp", "", &mut state.iq_p, 0.1..=20.0, 0.05, worker, node_id, registers::MB_CUR_Q_PID_P, theme);
+        render_gain_input(ui, "Ki", "", &mut state.iq_i, 1.0..=500.0, 1.0, worker, node_id, registers::MB_CUR_Q_PID_I, theme);
     });
 }
 

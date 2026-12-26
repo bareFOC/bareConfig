@@ -74,10 +74,15 @@ impl OscilloscopeState {
         self.iq_actual.push_back(data.foc_iq as f64);
     }
 
-    pub fn set_benchmark_results(&mut self, rise_ms: f32, settling_ms: f32, overshoot: f32) {
-        self.benchmark_rise_time = Some(rise_ms);
-        self.benchmark_settling_time = Some(settling_ms);
-        self.benchmark_overshoot = Some(overshoot);
+    pub fn set_benchmark_results(
+        &mut self,
+        rise_ms: Option<f32>,
+        settling_ms: Option<f32>,
+        overshoot: Option<f32>,
+    ) {
+        self.benchmark_rise_time = rise_ms;
+        self.benchmark_settling_time = settling_ms;
+        self.benchmark_overshoot = overshoot;
     }
 
     fn clear_buffers(&mut self) {

@@ -1,6 +1,6 @@
-//! Solar Icons (BoldDuotone) Vector Catalog & Loader.
+//! Solar Icons (Bold) Vector Catalog & Loader.
 //!
-//! Embeds resolution-independent Solar Icons in `BoldDuotone` style matching
+//! Embeds resolution-independent Solar Icons in solid `Bold` style matching
 //! DaisyUI `lofi` (Light) and `black` (Dark) monochromatic palettes with zero emojis.
 
 use std::sync::OnceLock;

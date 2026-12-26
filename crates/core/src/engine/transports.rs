@@ -42,7 +42,7 @@ impl AdapterKind {
     pub const fn subtitle(self) -> &'static str {
         match self {
             AdapterKind::Serial => "USB CDC-ACM, FTDI, CP210x, CH340 & WebSerial",
-            AdapterKind::I2c => "Linux /dev/i2c-* bus controller (BareBoot & BareFOC)",
+            AdapterKind::I2c => "External USB-to-I2C adapters & passthrough bridges (RockyControl)",
             AdapterKind::I3c => "Linux /dev/i3c-* bus controller (1–12.5 MHz)",
             AdapterKind::Can => "Linux SocketCAN (can0 / vcan0) FDCAN & Classic CAN",
             AdapterKind::ProbeRs => "ST-Link, Raspberry Pi Debugprobe, WCH-Link (probe-rs)",
@@ -142,7 +142,67 @@ pub fn detect_serial_ports() -> Vec<String> {
     ports
 }
 
-/// Scans `/dev` for Linux `i2c-dev` buses.
+/// Returns `true` if a Linux `i2c-dev` adapter looks like an external USB-to-I2C
+/// adapter (or user-facing header bus) rather than an internal GPU/display/SMBus/
+/// touchpad chipset controller.
+pub fn is_external_i2c_adapter_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    // Always exclude known internal host/GPU/display/chipset I2C controllers.
+    const INTERNAL_PREFIXES: &[&str] = &[
+        "i915 gmbus",
+        "aux ",
+        "nvidia i2c",
+        "amdgpu dm ",
+        "nouveau",
+        "radeon",
+        "smbus i801",
+        "smbus piix4",
+        "smbus ismt",
+        "synopsys designware",
+        "int34",
+        "hid-over-i2c",
+    ];
+    if INTERNAL_PREFIXES.iter().any(|p| n.contains(p)) {
+        return false;
+    }
+    // Explicitly allow known external USB-to-I2C bridge drivers.
+    const USB_I2C_KEYWORDS: &[&str] = &[
+        "ch341",
+        "ftdi",
+        "ft232",
+        "ft2232",
+        "cp2112",
+        "mcp2221",
+        "i2c-tiny-usb",
+        "tinyusb",
+        "dln2",
+        "diolan",
+        "robot",
+        "usb",
+    ];
+    USB_I2C_KEYWORDS.iter().any(|k| n.contains(k))
+}
+
+#[cfg(target_os = "linux")]
+fn i2c_sysfs_name(bus_name: &str) -> String {
+    let path = format!("/sys/class/i2c-dev/{bus_name}/name");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn i2c_is_usb_backed(bus_name: &str) -> bool {
+    let dev_path = format!("/sys/class/i2c-dev/{bus_name}/device");
+    std::fs::canonicalize(dev_path)
+        .map(|p| p.to_string_lossy().contains("/usb"))
+        .unwrap_or(false)
+}
+
+/// Scans `/dev` for external USB-to-I2C `i2c-dev` buses, filtering out internal
+/// motherboard/GPU/display/AUX/SMBus adapters so beginners only see real
+/// connectable motor-control adapters.
 pub fn detect_i2c_buses() -> Vec<String> {
     let mut buses = Vec::new();
     #[cfg(target_os = "linux")]
@@ -151,12 +211,49 @@ pub fn detect_i2c_buses() -> Vec<String> {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             if s.starts_with("i2c-") {
-                buses.push(format!("/dev/{s}"));
+                let adapter_name = i2c_sysfs_name(&s);
+                if is_external_i2c_adapter_name(&adapter_name) || i2c_is_usb_backed(&s) {
+                    buses.push(format!("/dev/{s}"));
+                }
             }
         }
     }
     buses.sort();
     buses
+}
+
+/// Safely probes detected USB serial ports for `bareboot-passthrough` bridges
+/// (such as RockyControl's USB-to-I2C interface) and returns `(port, discovered_addrs)`.
+///
+/// Uses a short 120 ms timeout so non-passthrough serial devices are skipped
+/// quickly without hanging discovery.
+pub fn detect_passthrough_bridges() -> Vec<(String, Vec<u8>)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut found = Vec::new();
+        for port in detect_serial_ports() {
+            let Ok(mut bus) =
+                bareboot_client::open_passthrough(&port, std::time::Duration::from_millis(120))
+            else {
+                continue;
+            };
+            let mut addrs = Vec::new();
+            if let Ok(mask) = bus.session_mut().scan_bus(0) {
+                for addr in 0x08u8..=0x77 {
+                    if mask.contains(addr) {
+                        addrs.push(addr);
+                    }
+                }
+            }
+            let _ = bus.exit();
+            found.push((port, addrs));
+        }
+        found
+    }
 }
 
 /// Scans `/dev` for Linux `i3c` controller buses.
@@ -338,22 +435,49 @@ pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let passthrough_bridges = detect_passthrough_bridges();
+        let passthrough_ports: Vec<String> =
+            passthrough_bridges.iter().map(|(p, _)| p.clone()).collect();
+
         let serial_adapters: Vec<DetectedAdapter> = detect_serial_ports()
             .into_iter()
+            .filter(|port| !passthrough_ports.contains(port))
             .map(|port| DetectedAdapter {
                 kind: AdapterKind::Serial,
                 label: format!("USB Serial ({port})"),
                 path_or_id: port,
             })
             .collect();
-        let i2c_adapters: Vec<DetectedAdapter> = detect_i2c_buses()
+        let mut i2c_adapters: Vec<DetectedAdapter> = passthrough_bridges
             .into_iter()
-            .map(|bus| DetectedAdapter {
-                kind: AdapterKind::I2c,
-                label: format!("I2C Bus ({bus})"),
-                path_or_id: bus,
+            .map(|(port, addrs)| {
+                let label = if addrs.is_empty() {
+                    format!("USB-to-I2C Bridge ({port}) · no nodes yet")
+                } else {
+                    let list = addrs
+                        .iter()
+                        .map(|a| format!("0x{a:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "USB-to-I2C Bridge ({}) · {} device{}: {list}",
+                        port,
+                        addrs.len(),
+                        if addrs.len() == 1 { "" } else { "s" }
+                    )
+                };
+                DetectedAdapter {
+                    kind: AdapterKind::I2c,
+                    label,
+                    path_or_id: port,
+                }
             })
             .collect();
+        i2c_adapters.extend(detect_i2c_buses().into_iter().map(|bus| DetectedAdapter {
+            kind: AdapterKind::I2c,
+            label: format!("USB-to-I2C Adapter ({bus})"),
+            path_or_id: bus,
+        }));
         let i3c_adapters: Vec<DetectedAdapter> = detect_i3c_buses()
             .into_iter()
             .map(|bus| DetectedAdapter {
@@ -400,7 +524,7 @@ pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
 
         let entries = vec![
             make_entry(AdapterKind::Serial, serial_adapters, "No /dev/ttyACM* or /dev/ttyUSB* ports found"),
-            make_entry(AdapterKind::I2c, i2c_adapters, "No /dev/i2c-* buses detected"),
+            make_entry(AdapterKind::I2c, i2c_adapters, "No USB-to-I2C adapter or passthrough bridge connected"),
             make_entry(AdapterKind::I3c, i3c_adapters, "No /dev/i3c-* controllers detected"),
             make_entry(AdapterKind::Can, can_adapters, "No can* / vcan* SocketCAN interfaces up"),
             make_entry(AdapterKind::ProbeRs, probe_adapters, "No SWD debug probes reported by probe-rs"),
@@ -1327,6 +1451,9 @@ impl bareboot_client::HostBus for BarebootBusRef<'_> {
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, bareboot_client::HostError> {
         match &mut *self.transport {
+            HardwareTransport::Passthrough(pt) => {
+                bareboot_client::HostBus::exchange(&mut pt.bus, frame, timeout)
+            }
             HardwareTransport::Serial(t) => exchange_stream(&mut t.file, frame, timeout, true),
             HardwareTransport::UartMultibus(t) => t.bus.exchange(frame, timeout),
             HardwareTransport::I2c(t) => {
@@ -1427,8 +1554,213 @@ impl SharedHostTransport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-platform BareBoot Passthrough Bridge (USB-to-I2C / UDP-to-I2C)
+// ---------------------------------------------------------------------------
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PassthroughTransport {
+    bus: bareboot_client::PassthroughBus,
+    bus_id: u8,
+    default_addr: u8,
+    endpoint: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+// SAFETY: `PassthroughTransport` has exclusive ownership of its underlying
+// `PassthroughBus` / `DynStream` byte stream and uses no thread-local state
+// or interior mutability, so transferring ownership across threads (e.g.
+// behind a `Mutex`) is sound.
+unsafe impl Send for PassthroughTransport {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PassthroughTransport {
+    /// Opens a `bareboot-passthrough` bridge endpoint (e.g. `/dev/ttyACM1`,
+    /// `serial:///dev/ttyACM1`, or `udp://10.42.0.2:7779`) and enters passthrough mode.
+    pub fn open(endpoint: &str, bus_id: u8, default_addr: u8) -> Result<Self, String> {
+        let mut bus = bareboot_client::open_passthrough(endpoint, std::time::Duration::from_millis(500))
+            .map_err(|e| format!("failed to open passthrough {endpoint}: {e}"))?;
+        if !bus.session().is_entered() {
+            bus.enter()
+                .map_err(|e| format!("passthrough enter failed on {endpoint}: {e}"))?;
+        }
+        Ok(Self {
+            bus,
+            bus_id,
+            default_addr,
+            endpoint: endpoint.to_string(),
+        })
+    }
+
+    /// Returns the endpoint string (e.g. `/dev/ttyACM1`).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Returns the downstream I2C bus index (0..=15).
+    pub fn bus_id(&self) -> u8 {
+        self.bus_id
+    }
+
+    /// Returns the default 7-bit I2C node address.
+    pub fn default_addr(&self) -> u8 {
+        self.default_addr
+    }
+
+    /// Scans the selected downstream bus using a single `OP_SCAN_BUS` frame and
+    /// returns all responding 7-bit I2C addresses.
+    pub fn scan_bus(&mut self, bus_id: u8) -> Result<Vec<u8>, String> {
+        let mask = match self.bus.session_mut().scan_bus(bus_id) {
+            Ok(m) => m,
+            Err(bareboot_passthrough::SessionError::Status(
+                bareboot_passthrough::StatusCode::SessionExpired,
+            )) => {
+                self.bus
+                    .enter()
+                    .map_err(|e| format!("passthrough re-enter failed: {e}"))?;
+                self.bus
+                    .session_mut()
+                    .scan_bus(bus_id)
+                    .map_err(|e| format!("passthrough scan_bus({bus_id}) failed: {e}"))?
+            }
+            Err(e) => return Err(format!("passthrough scan_bus({bus_id}) failed: {e}")),
+        };
+        let mut addrs = Vec::new();
+        for addr in 0x08u8..=0x77 {
+            if mask.contains(addr) {
+                addrs.push(addr);
+            }
+        }
+        Ok(addrs)
+    }
+
+    /// Returns bridge capability info via `OP_GET_INFO`.
+    pub fn get_info(&mut self) -> Result<bareboot_passthrough::DeviceInfo, String> {
+        self.bus
+            .session_mut()
+            .get_info()
+            .map_err(|e| format!("passthrough get_info failed: {e}"))
+    }
+
+    /// Cleanly leaves passthrough mode.
+    pub fn exit(&mut self) -> Result<(), String> {
+        self.bus
+            .exit()
+            .map_err(|e| format!("passthrough exit failed: {e}"))
+    }
+
+    /// Keepalive ping to prevent the 500 ms bridge watchdog from expiring.
+    pub fn keepalive(&mut self) -> Result<(), String> {
+        self.bus
+            .session_mut()
+            .keepalive()
+            .map_err(|e| format!("passthrough keepalive failed: {e}"))
+    }
+
+    fn resolve_addr(&self, node: u8) -> u8 {
+        if node == 0 {
+            self.default_addr
+        } else {
+            node
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PassthroughTransport {
+    fn drop(&mut self) {
+        let _ = self.bus.exit();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Transport for PassthroughTransport {
+    type Error = String;
+
+    fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
+        let addr = self.resolve_addr(node);
+        let max_chunk = bareboot_passthrough::PT_MAX_PAYLOAD;
+        let mut offset = 0usize;
+        while offset < bytes.len() || (bytes.is_empty() && offset == 0) {
+            let end = (offset + max_chunk).min(bytes.len());
+            let chunk = &bytes[offset..end];
+            let reg_off = reg.wrapping_add(offset as u16);
+            match self.bus.session_mut().write_regs(self.bus_id, addr, reg_off, chunk) {
+                Ok(()) => {}
+                Err(bareboot_passthrough::SessionError::Status(
+                    bareboot_passthrough::StatusCode::SessionExpired,
+                )) => {
+                    self.bus
+                        .enter()
+                        .map_err(|e| TransportError::Bus(format!("passthrough re-enter: {e}")))?;
+                    self.bus
+                        .session_mut()
+                        .write_regs(self.bus_id, addr, reg_off, chunk)
+                        .map_err(|e| TransportError::Bus(format!("passthrough write 0x{reg_off:04X}: {e}")))?;
+                }
+                Err(e) => {
+                    return Err(TransportError::Bus(format!(
+                        "passthrough write node=0x{addr:02X} reg=0x{reg_off:04X}: {e}"
+                    )));
+                }
+            }
+            if bytes.is_empty() {
+                break;
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
+        let addr = self.resolve_addr(node);
+        let max_chunk = bareboot_passthrough::PT_MAX_PAYLOAD;
+        let mut offset = 0usize;
+        while offset < out.len() {
+            let end = (offset + max_chunk).min(out.len());
+            let chunk = &mut out[offset..end];
+            let reg_off = reg.wrapping_add(offset as u16);
+            let n = match self.bus.session_mut().read_regs(self.bus_id, addr, reg_off, chunk) {
+                Ok(n) => n,
+                Err(bareboot_passthrough::SessionError::Status(
+                    bareboot_passthrough::StatusCode::SessionExpired,
+                )) => {
+                    self.bus
+                        .enter()
+                        .map_err(|e| TransportError::Bus(format!("passthrough re-enter: {e}")))?;
+                    self.bus
+                        .session_mut()
+                        .read_regs(self.bus_id, addr, reg_off, chunk)
+                        .map_err(|e| TransportError::Bus(format!("passthrough read 0x{reg_off:04X}: {e}")))?
+                }
+                Err(e) => {
+                    return Err(TransportError::Bus(format!(
+                        "passthrough read node=0x{addr:02X} reg=0x{reg_off:04X}: {e}"
+                    )));
+                }
+            };
+            if n < chunk.len() {
+                return Err(TransportError::Protocol("passthrough short read response"));
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+}
+
+/// Probes a `bareboot-passthrough` endpoint once and returns the responding I2C
+/// addresses on `bus_id` (cleanly exiting passthrough afterwards).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn scan_passthrough_bus(endpoint: &str, bus_id: u8) -> Result<Vec<u8>, String> {
+    let mut t = PassthroughTransport::open(endpoint, bus_id, 0x20)?;
+    let addrs = t.scan_bus(bus_id)?;
+    let _ = t.exit();
+    Ok(addrs)
+}
+
 /// Unified physical bus transport wrapper implementing `barefoc_master::Transport`.
 pub enum HardwareTransport {
+    #[cfg(not(target_arch = "wasm32"))]
+    Passthrough(PassthroughTransport),
     #[cfg(target_os = "linux")]
     Serial(LinuxSerialTransport),
     #[cfg(target_os = "linux")]
@@ -1448,6 +1780,8 @@ impl Transport for HardwareTransport {
 
     fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Passthrough(t) => t.write(node, reg, bytes),
             #[cfg(target_os = "linux")]
             Self::Serial(t) => t.write(node, reg, bytes),
             #[cfg(target_os = "linux")]
@@ -1468,6 +1802,8 @@ impl Transport for HardwareTransport {
 
     fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Passthrough(t) => t.read(node, reg, out),
             #[cfg(target_os = "linux")]
             Self::Serial(t) => t.read(node, reg, out),
             #[cfg(target_os = "linux")]
@@ -1488,6 +1824,8 @@ impl Transport for HardwareTransport {
 
     fn send_packet(&mut self, packet: &[u8]) -> Result<(), TransportError<Self::Error>> {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Passthrough(t) => t.send_packet(packet),
             #[cfg(target_os = "linux")]
             Self::Serial(t) => t.send_packet(packet),
             #[cfg(target_os = "linux")]
@@ -1734,5 +2072,22 @@ mod can_framing_tests {
     fn short_output_buffer_is_rejected() {
         let mut tiny = [0u8; 4];
         assert!(encode_dxl2_request(0x40, INST_WRITE, &[0; 8], &mut tiny).is_none());
+    }
+
+    #[test]
+    fn filters_internal_host_i2c_adapters_and_keeps_usb_i2c() {
+        assert!(!is_external_i2c_adapter_name("Synopsys DesignWare I2C adapter"));
+        assert!(!is_external_i2c_adapter_name("i915 gmbus dpa"));
+        assert!(!is_external_i2c_adapter_name("i915 gmbus tc6"));
+        assert!(!is_external_i2c_adapter_name("AUX A/DDI A/PHY A"));
+        assert!(!is_external_i2c_adapter_name("AUX USBC1/DDI TC1/PHY TC1"));
+        assert!(!is_external_i2c_adapter_name("NVIDIA i2c adapter 1 at 1:00.0"));
+        assert!(!is_external_i2c_adapter_name("SMBus I801 adapter at 0000:00:1f.4"));
+
+        assert!(is_external_i2c_adapter_name("i2c-ch341-usb at bus 001 device 004"));
+        assert!(is_external_i2c_adapter_name("i2c-tiny-usb at bus 001 device 005"));
+        assert!(is_external_i2c_adapter_name("CP2112 SMBus Bridge on hidraw2"));
+        assert!(is_external_i2c_adapter_name("MCP2221 I2C interface"));
+        assert!(is_external_i2c_adapter_name("FTDI FT232H I2C"));
     }
 }
