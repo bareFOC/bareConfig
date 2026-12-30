@@ -9,6 +9,7 @@ description = "egui workbench (native + web) for BareFOC and BareBoot hardware"
 
 [dependencies]
 bareconfig-core.workspace = true
+bareconfig-panels.workspace = true
 egui.workspace = true
 eframe.workspace = true
 egui_plot.workspace = true

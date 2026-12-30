@@ -1,0 +1,9 @@
+[package]
+name = "bareconfig-panels"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared zero-OS-dep egui 0.37 commissioning panels for bareConfig and RockyControl"
+
+[dependencies]
+egui.workspace = true

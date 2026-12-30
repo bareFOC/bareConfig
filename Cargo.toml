@@ -52,6 +52,7 @@ web-sys = { version = "0.3", features = [
 
 # In-repo crates.
 bareconfig-core = { path = "crates/core" }
+bareconfig-panels = { path = "crates/panels" }
 bareconfig-mcp = { path = "crates/mcp" }
 bareconfig-gui = { path = "crates/gui" }
 

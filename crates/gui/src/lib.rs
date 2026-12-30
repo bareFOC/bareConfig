@@ -12,6 +12,7 @@ pub mod studio;
 pub mod theme;
 pub mod ui_kit;
 
+pub use bareconfig_panels as panels;
 pub use app::{AppMode, BareconfigApp};
 pub use home::{HomeAction, HomeState};
 pub use setup::{SetupPage, SetupState};
