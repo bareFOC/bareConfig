@@ -3,6 +3,7 @@
 pub mod cfg;
 pub mod flash;
 pub mod health;
+pub mod host_calib;
 pub mod joints;
 pub mod motors;
 pub mod session;
@@ -16,6 +17,11 @@ pub use health::{
     decode_active_faults, decode_board_health, decode_board_health_multibus, decode_fault_history,
     decode_safety_limits, encode_safety_limits_patch, BoardHealthSnapshot, DecodedFault,
     FaultHistoryEntry, HardwareCapabilitiesView, SafetyLimitsConfig, SafetyLimitsPatch,
+};
+pub use host_calib::{
+    compass_2dof_vectors, evaluate_1dof_span, evaluate_2dof_envelope, run_host_calib_1dof,
+    run_host_calib_2dof, HostCalib1DConfig, HostCalib1DReport, HostCalib2DConfig,
+    HostCalib2DPoint, HostCalib2DReport,
 };
 pub use joints::{
     coupling_mask_for_pair, first_coupled_motor_slot, JointConfigInput, JointDefinition, JointKind,

@@ -1,6 +1,9 @@
 //! Logical Motor Bank (`DriverResourcePool`) and Sensor Port MCP tools.
 
-use bareconfig_core::services::{MotorUpdatePatch, SensorBusPatch, WorkbenchSession};
+use bareconfig_core::services::{
+    run_host_calib_1dof, run_host_calib_2dof, HostCalib1DConfig, HostCalib2DConfig,
+    MotorUpdatePatch, SensorBusPatch, WorkbenchSession,
+};
 use serde_json::{json, Value};
 
 use crate::protocol::{McpTool, ToolCallResult};
@@ -125,6 +128,50 @@ pub fn tools() -> Vec<McpTool> {
                     "save_nvm": { "type": "boolean", "default": false, "description": "If true, commit updated zero/limits to Flash NVM immediately" }
                 },
                 "required": ["motor_slot", "mode"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_host_calibrate_1dof".to_string(),
+            description: "Run host-driven pure-voltage + angle-sensor 1-DOF endpoint calibration (no current limit dependency). Drives both directions until stall, validates span, and optionally applies soft limits and saves NVM.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "motor_slot": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                    "probe_voltage_v": { "type": "number", "minimum": 0.5, "maximum": 24.0, "default": 7.0 },
+                    "stall_delta_rad": { "type": "number", "default": 0.03 },
+                    "stall_hold_ms": { "type": "integer", "default": 450 },
+                    "min_travel_ms": { "type": "integer", "default": 500 },
+                    "max_seek_ms": { "type": "integer", "default": 5000 },
+                    "poll_interval_ms": { "type": "integer", "default": 120 },
+                    "min_span_deg": { "type": "number", "default": 15.0 },
+                    "max_span_deg": { "type": "number", "default": 360.0 },
+                    "apply_limits": { "type": "boolean", "default": true },
+                    "save_nvm": { "type": "boolean", "default": true }
+                },
+                "required": ["motor_slot"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_host_calibrate_2dof".to_string(),
+            description: "Run host-driven pure-voltage + 3D Hall 2-DOF compass envelope sweep. Temporarily clears MB_COUPLING_MASK, sweeps evenly spaced voltage vectors, records [Bx,By,Bz] envelope, and always disarms + restores coupling.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "motor_a": { "type": "integer", "minimum": 0, "maximum": 3, "default": 1 },
+                    "motor_b": { "type": "integer", "minimum": 0, "maximum": 3, "default": 2 },
+                    "sensor_slot": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                    "probe_voltage_v": { "type": "number", "minimum": 0.5, "maximum": 24.0, "default": 7.0 },
+                    "num_directions": { "type": "integer", "minimum": 4, "maximum": 36, "default": 8 },
+                    "stall_delta_mt": { "type": "number", "default": 1.2 },
+                    "stall_hold_ms": { "type": "integer", "default": 500 },
+                    "min_travel_ms": { "type": "integer", "default": 500 },
+                    "max_seek_ms": { "type": "integer", "default": 4500 },
+                    "poll_interval_ms": { "type": "integer", "default": 120 },
+                    "min_span_mt": { "type": "number", "default": 5.0 }
+                },
+                "required": ["motor_a", "motor_b"]
             }),
         },
     ]
@@ -385,6 +432,139 @@ pub fn dispatch(
                     "save_nvm": save_nvm,
                 }))),
                 Err(e) => Some(ToolCallResult::err_json("SET_ZERO_FAILED", e, None)),
+            }
+        }
+        "bareconfig_host_calibrate_1dof" => {
+            let defaults = HostCalib1DConfig::default();
+            let cfg = HostCalib1DConfig {
+                node_id,
+                motor_slot: args
+                    .get("motor_slot")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.motor_slot as u64) as u8,
+                probe_voltage_v: args
+                    .get("probe_voltage_v")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.probe_voltage_v),
+                stall_delta_rad: args
+                    .get("stall_delta_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.stall_delta_rad),
+                stall_hold_ms: args
+                    .get("stall_hold_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.stall_hold_ms),
+                min_travel_ms: args
+                    .get("min_travel_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.min_travel_ms),
+                max_seek_ms: args
+                    .get("max_seek_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.max_seek_ms),
+                poll_interval_ms: args
+                    .get("poll_interval_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.poll_interval_ms),
+                min_span_deg: args
+                    .get("min_span_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.min_span_deg),
+                max_span_deg: args
+                    .get("max_span_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.max_span_deg),
+                apply_limits: args
+                    .get("apply_limits")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(defaults.apply_limits),
+                save_nvm: args
+                    .get("save_nvm")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(defaults.save_nvm),
+            };
+            let report = run_host_calib_1dof(session, actor, &cfg);
+            if report.valid {
+                Some(ToolCallResult::ok_json(&json!({
+                    "ok": true,
+                    "report": report,
+                })))
+            } else {
+                Some(ToolCallResult::err_json(
+                    "HOST_CALIB_1DOF_FAILED",
+                    report.error.clone().unwrap_or_else(|| "1-DOF sweep failed".to_string()),
+                    Some(json!({ "report": report })),
+                ))
+            }
+        }
+        "bareconfig_host_calibrate_2dof" => {
+            let defaults = HostCalib2DConfig::default();
+            let cfg = HostCalib2DConfig {
+                node_id,
+                motor_a: args
+                    .get("motor_a")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.motor_a as u64) as u8,
+                motor_b: args
+                    .get("motor_b")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.motor_b as u64) as u8,
+                sensor_slot: args
+                    .get("sensor_slot")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.sensor_slot as u64) as u8,
+                probe_voltage_v: args
+                    .get("probe_voltage_v")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.probe_voltage_v),
+                num_directions: args
+                    .get("num_directions")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.num_directions as u64) as usize,
+                stall_delta_mt: args
+                    .get("stall_delta_mt")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.stall_delta_mt),
+                stall_hold_ms: args
+                    .get("stall_hold_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.stall_hold_ms),
+                min_travel_ms: args
+                    .get("min_travel_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.min_travel_ms),
+                max_seek_ms: args
+                    .get("max_seek_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.max_seek_ms),
+                poll_interval_ms: args
+                    .get("poll_interval_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.poll_interval_ms),
+                min_span_mt: args
+                    .get("min_span_mt")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.min_span_mt),
+            };
+            let report = run_host_calib_2dof(session, actor, &cfg);
+            if report.valid {
+                Some(ToolCallResult::ok_json(&json!({
+                    "ok": true,
+                    "report": report,
+                })))
+            } else {
+                Some(ToolCallResult::err_json(
+                    "HOST_CALIB_2DOF_FAILED",
+                    report.error.clone().unwrap_or_else(|| "2-DOF sweep failed".to_string()),
+                    Some(json!({ "report": report })),
+                ))
             }
         }
         _ => None,

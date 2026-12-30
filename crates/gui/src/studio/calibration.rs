@@ -620,6 +620,14 @@ pub struct CalibrationState {
     pub lut_pending_read_idx: Option<u8>,
     pub lut_reading_all: bool,
     pub lut_status: String,
+    pub host_calib_probe_v: f32,
+    pub host_calib_motor_b: u8,
+    pub host_calib_sensor_slot: u8,
+    pub host_calib_busy: bool,
+    pub host_calib_pending_1dof: bool,
+    pub host_calib_pending_2dof: bool,
+    pub host_calib_status: String,
+    pub host_calib_result_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl Default for CalibrationState {
@@ -719,6 +727,15 @@ impl Default for CalibrationState {
             lut_pending_read_idx: None,
             lut_reading_all: false,
             lut_status: "Click Read LUT to load knots from the active motor slot.".to_string(),
+            host_calib_probe_v: 7.0,
+            host_calib_motor_b: 2,
+            host_calib_sensor_slot: 0,
+            host_calib_busy: false,
+            host_calib_pending_1dof: false,
+            host_calib_pending_2dof: false,
+            host_calib_status: "Ready — pure voltage + angle sensor sweep (no current limit)."
+                .to_string(),
+            host_calib_result_rx: None,
         };
         s.refresh_motor_sensor_labels();
         s
@@ -5308,6 +5325,76 @@ fn render_sensor_lut_section(
                     state.dirty = true;
                 }
             });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Host Calibration (Voltage):")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+                ui.label(RichText::new("Probe V").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_probe_v)
+                        .range(0.5..=24.0)
+                        .speed(0.1)
+                        .suffix(" V"),
+                );
+                if ui
+                    .add_enabled(
+                        !state.host_calib_busy,
+                        egui::Button::new(RichText::new("Auto 1-DOF Endpoints").size(11.0)),
+                    )
+                    .on_hover_text("Run host-driven voltage + angle-sensor 1-DOF sweep on active motor slot (applies soft limits & saves NVM)")
+                    .clicked()
+                {
+                    state.host_calib_pending_1dof = true;
+                    state.host_calib_status = format!(
+                        "Starting 1-DOF voltage sweep on M{motor_slot} at {:.1} V…",
+                        state.host_calib_probe_v
+                    );
+                }
+                ui.label(RichText::new("M2").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_motor_b)
+                        .range(0..=3)
+                        .speed(0.1),
+                );
+                ui.label(RichText::new("S").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_sensor_slot)
+                        .range(0..=3)
+                        .speed(0.1),
+                );
+                if ui
+                    .add_enabled(
+                        !state.host_calib_busy,
+                        egui::Button::new(RichText::new("Auto 2-DOF Sweep").size(11.0)),
+                    )
+                    .on_hover_text("Run host-driven 2-DOF compass envelope sweep using (active motor, M2) and 3D Hall sensor slot S")
+                    .clicked()
+                {
+                    state.host_calib_pending_2dof = true;
+                    state.host_calib_status = format!(
+                        "Starting 2-DOF sweep on (M{motor_slot}, M{}) / S{} at {:.1} V…",
+                        state.host_calib_motor_b,
+                        state.host_calib_sensor_slot,
+                        state.host_calib_probe_v
+                    );
+                }
+            });
+            ui.label(
+                RichText::new(&state.host_calib_status)
+                    .size(10.5)
+                    .color(if state.host_calib_busy {
+                        theme.warning()
+                    } else {
+                        text_muted
+                    }),
+            );
 
             ui.add_space(6.0);
             ui.label(RichText::new(&state.lut_status).size(10.5).color(text_muted));

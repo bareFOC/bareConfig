@@ -21,8 +21,8 @@ use egui::{
 use bareconfig_core::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
 use bareconfig_core::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
 use bareconfig_core::engine::transports::{
-    scan_all_transports, scan_all_transports_os_only, AdapterKind, DetectedAdapter,
-    TransportAvailability, TransportScanReport, WebSerialEvent,
+    normalize_udp_passthrough_endpoint, scan_all_transports, scan_all_transports_os_only,
+    AdapterKind, DetectedAdapter, TransportAvailability, TransportScanReport, WebSerialEvent,
 };
 #[cfg(target_arch = "wasm32")]
 use bareconfig_core::engine::transports::{
@@ -571,13 +571,14 @@ impl BareconfigApp {
                                 .to_string();
                     }
                 }
+                let transport_count = AdapterKind::all().len();
                 self.transport_scan.status_message = if count > 0 {
                     format!(
-                        "Checked 5 transports · {count} authorized WebSerial port{} found (I2C/I3C/CAN/SWD require desktop)",
+                        "Checked {transport_count} transports · {count} authorized WebSerial port{} found (I2C/I3C/CAN/SWD/Wi-Fi require desktop)",
                         if count == 1 { "" } else { "s" }
                     )
                 } else {
-                    "Checked 5 transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD require desktop)".to_string()
+                    format!("Checked {transport_count} transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD/Wi-Fi require desktop)")
                 };
                 self.detected_adapters = self.transport_scan.all_adapters();
                 self.home.sync_expanded_from_scan(&self.transport_scan);
@@ -603,8 +604,9 @@ impl BareconfigApp {
                     );
                 }
                 let total = self.transport_scan.total_connectable_devices();
+                let transport_count = AdapterKind::all().len();
                 self.transport_scan.status_message = format!(
-                    "Checked 5 transports · {total} WebSerial device{} ready",
+                    "Checked {transport_count} transports · {total} WebSerial device{} ready",
                     if total == 1 { "" } else { "s" }
                 );
                 self.detected_adapters = self.transport_scan.all_adapters();
@@ -1170,6 +1172,94 @@ impl App for BareconfigApp {
         let mut pending_events = Vec::new();
         while let Ok(sev) = self.session_rx.try_recv() {
             pending_events.push(sev);
+        }
+
+        // Poll / launch background host-based voltage + angle-sensor calibration tasks.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(rx) = &self.studio.calibration.host_calib_result_rx {
+                if let Ok(msg) = rx.try_recv() {
+                    self.studio.calibration.host_calib_status = msg;
+                    self.studio.calibration.host_calib_busy = false;
+                    self.studio.calibration.host_calib_result_rx = None;
+                }
+            }
+            if !self.studio.calibration.host_calib_busy {
+                if self.studio.calibration.host_calib_pending_1dof {
+                    self.studio.calibration.host_calib_pending_1dof = false;
+                    self.studio.calibration.host_calib_busy = true;
+                    let session = self.session.clone();
+                    let cfg = bareconfig_core::services::HostCalib1DConfig {
+                        node_id: Some(self.studio.calibration.active_node_id),
+                        motor_slot: self.studio.calibration.selected_motor_slot as u8,
+                        probe_voltage_v: self.studio.calibration.host_calib_probe_v,
+                        ..Default::default()
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.studio.calibration.host_calib_result_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let rep = bareconfig_core::services::run_host_calib_1dof(&session, "gui", &cfg);
+                        let msg = if rep.valid {
+                            format!(
+                                "1-DOF OK (M{}): min={:.3}, max={:.3} rad (span {:.1}°), min Vbus={:?} V, limits={}, nvm={}",
+                                rep.motor_slot,
+                                rep.min_angle_rad.unwrap_or(0.0),
+                                rep.max_angle_rad.unwrap_or(0.0),
+                                rep.span_deg.unwrap_or(0.0),
+                                rep.min_bus_voltage_v,
+                                rep.limits_applied,
+                                rep.nvm_saved
+                            )
+                        } else {
+                            format!(
+                                "1-DOF FAILED (M{}): {}",
+                                rep.motor_slot,
+                                rep.error.unwrap_or_else(|| "unknown error".to_string())
+                            )
+                        };
+                        let _ = tx.send(msg);
+                    });
+                } else if self.studio.calibration.host_calib_pending_2dof {
+                    self.studio.calibration.host_calib_pending_2dof = false;
+                    self.studio.calibration.host_calib_busy = true;
+                    let session = self.session.clone();
+                    let cfg = bareconfig_core::services::HostCalib2DConfig {
+                        node_id: Some(self.studio.calibration.active_node_id),
+                        motor_a: self.studio.calibration.selected_motor_slot as u8,
+                        motor_b: self.studio.calibration.host_calib_motor_b,
+                        sensor_slot: self.studio.calibration.host_calib_sensor_slot,
+                        probe_voltage_v: self.studio.calibration.host_calib_probe_v,
+                        ..Default::default()
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.studio.calibration.host_calib_result_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let rep = bareconfig_core::services::run_host_calib_2dof(&session, "gui", &cfg);
+                        let msg = if rep.valid {
+                            let s = rep.span_mt.unwrap_or([0.0; 3]);
+                            format!(
+                                "2-DOF OK (M{}, M{} / S{}): {} pts, span=[{:.1}, {:.1}, {:.1}] mT, min Vbus={:?} V",
+                                rep.motor_a,
+                                rep.motor_b,
+                                rep.sensor_slot,
+                                rep.points.len(),
+                                s[0],
+                                s[1],
+                                s[2],
+                                rep.min_bus_voltage_v
+                            )
+                        } else {
+                            format!(
+                                "2-DOF FAILED (M{}, M{}): {}",
+                                rep.motor_a,
+                                rep.motor_b,
+                                rep.error.unwrap_or_else(|| "unknown error".to_string())
+                            )
+                        };
+                        let _ = tx.send(msg);
+                    });
+                }
+            }
         }
         for sev in pending_events {
             let event = match sev {
@@ -2619,6 +2709,11 @@ impl App for BareconfigApp {
                                         },
                                     }
                                 }
+                                6 => TransportConfig::Passthrough {
+                                    endpoint: normalize_udp_passthrough_endpoint(&port),
+                                    bus_id: self.home.passthrough_bus_id,
+                                    address: i2c_addr,
+                                },
                                 _ => TransportConfig::Simulated { node_id: 1 },
                             };
                             self.worker.send(WorkerCommand::Connect(trans_cfg));
