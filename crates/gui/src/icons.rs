@@ -10,7 +10,16 @@ use egui_phosphor::variants::fill as ph;
 /// Register Phosphor Fill icon font with the given `egui::Context`.
 pub fn install_loaders(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    fonts.font_data.insert(
+        "phosphor".to_owned(),
+        egui::FontData::from_static(egui_phosphor::Variant::Fill.font_bytes()).into(),
+    );
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.push("phosphor".to_owned());
+    }
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        family.push("phosphor".to_owned());
+    }
     ctx.set_fonts(fonts);
 }
 
