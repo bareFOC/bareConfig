@@ -16,16 +16,18 @@ pub enum AdapterKind {
     I3c,
     Can,
     ProbeRs,
+    WifiUdp,
 }
 
 impl AdapterKind {
-    pub const fn all() -> [AdapterKind; 5] {
+    pub const fn all() -> [AdapterKind; 6] {
         [
             AdapterKind::Serial,
             AdapterKind::I2c,
             AdapterKind::I3c,
             AdapterKind::Can,
             AdapterKind::ProbeRs,
+            AdapterKind::WifiUdp,
         ]
     }
 
@@ -36,6 +38,7 @@ impl AdapterKind {
             AdapterKind::I3c => "I3C Bus",
             AdapterKind::Can => "SocketCAN",
             AdapterKind::ProbeRs => "SWD Debug Probe",
+            AdapterKind::WifiUdp => "Wi-Fi UDP (Passthrough)",
         }
     }
 
@@ -46,6 +49,7 @@ impl AdapterKind {
             AdapterKind::I3c => "Linux /dev/i3c-* bus controller (1–12.5 MHz)",
             AdapterKind::Can => "Linux SocketCAN (can0 / vcan0) FDCAN & Classic CAN",
             AdapterKind::ProbeRs => "ST-Link, Raspberry Pi Debugprobe, WCH-Link (probe-rs)",
+            AdapterKind::WifiUdp => "Wireless BareBoot passthrough bridge (UDP :7779)",
         }
     }
 
@@ -56,7 +60,31 @@ impl AdapterKind {
             AdapterKind::I3c => 3,
             AdapterKind::Can => 4,
             AdapterKind::ProbeRs => 5,
+            AdapterKind::WifiUdp => 6,
         }
+    }
+}
+
+/// Default Wi-Fi SoftAP passthrough endpoint exposed by `rk-esp32s3` / `rk-rp2350`.
+pub const DEFAULT_WIFI_PASSTHROUGH_ENDPOINT: &str = "udp://192.168.4.1:7779";
+/// Default UDP port for BareBoot passthrough over Wi-Fi / USB-Net.
+pub const DEFAULT_WIFI_PASSTHROUGH_PORT: u16 = 7779;
+
+/// Normalizes a user-supplied host/address (`"192.168.4.1"`, `"192.168.4.1:7779"`,
+/// or `"udp://192.168.4.1:7779"`) into a canonical `udp://<host>:<port>` URI.
+pub fn normalize_udp_passthrough_endpoint(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("udp://")
+        .or_else(|| trimmed.strip_prefix("UDP://"))
+        .unwrap_or(trimmed);
+    if without_scheme.contains(':') {
+        format!("udp://{without_scheme}")
+    } else {
+        format!("udp://{without_scheme}:{DEFAULT_WIFI_PASSTHROUGH_PORT}")
     }
 }
 
@@ -370,7 +398,34 @@ pub fn is_webserial_available() -> bool {
 }
 
 /// Checks all supported hardware transports and builds a structured availability report.
+/// Scans all supported transports using the existing full probe (including
+/// short-timeout probing of serial ports for `bareboot-passthrough` bridges).
+///
+/// Only call this when disconnected; use [`scan_all_transports_os_only`] when
+/// a port may already be open in the worker.
 pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
+    scan_all_transports_impl(prev_scan_count, true, &[])
+}
+
+/// Scans all supported transports using **OS enumeration only**.
+///
+/// Never opens, probes, or sends exit commands to any serial port or bus
+/// adapter so an active worker connection is completely undisturbed.
+/// Previously discovered passthrough bridge adapters in `existing_passthrough`
+/// whose port still exists in `/dev` are preserved so their UI label does not
+/// flicker.
+pub fn scan_all_transports_os_only(
+    prev_scan_count: u32,
+    existing_passthrough: &[DetectedAdapter],
+) -> TransportScanReport {
+    scan_all_transports_impl(prev_scan_count, false, existing_passthrough)
+}
+
+fn scan_all_transports_impl(
+    prev_scan_count: u32,
+    probe_passthrough: bool,
+    existing_passthrough: &[DetectedAdapter],
+) -> TransportScanReport {
     let scan_count = prev_scan_count.saturating_add(1);
 
     #[cfg(target_arch = "wasm32")]
@@ -418,6 +473,12 @@ pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
                 status_detail: "Desktop app only (probe-rs SWD)".to_string(),
                 adapters: Vec::new(),
             },
+            TransportProbeEntry {
+                kind: AdapterKind::WifiUdp,
+                availability: TransportAvailability::DesktopOnly,
+                status_detail: "Desktop/Mobile app only (UDP :7779)".to_string(),
+                adapters: Vec::new(),
+            },
         ];
 
         let status_message = if webserial_ok {
@@ -435,42 +496,57 @@ pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let passthrough_bridges = detect_passthrough_bridges();
-        let passthrough_ports: Vec<String> =
-            passthrough_bridges.iter().map(|(p, _)| p.clone()).collect();
+        let os_serial_ports = detect_serial_ports();
+        let (mut i2c_adapters, passthrough_ports): (Vec<DetectedAdapter>, Vec<String>) =
+            if probe_passthrough {
+                let passthrough_bridges = detect_passthrough_bridges();
+                let ports: Vec<String> =
+                    passthrough_bridges.iter().map(|(p, _)| p.clone()).collect();
+                let adapters = passthrough_bridges
+                    .into_iter()
+                    .map(|(port, addrs)| {
+                        let label = if addrs.is_empty() {
+                            format!("USB-to-I2C Bridge ({port}) · no nodes yet")
+                        } else {
+                            let list = addrs
+                                .iter()
+                                .map(|a| format!("0x{a:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!(
+                                "USB-to-I2C Bridge ({}) · {} device{}: {list}",
+                                port,
+                                addrs.len(),
+                                if addrs.len() == 1 { "" } else { "s" }
+                            )
+                        };
+                        DetectedAdapter {
+                            kind: AdapterKind::I2c,
+                            label,
+                            path_or_id: port,
+                        }
+                    })
+                    .collect();
+                (adapters, ports)
+            } else {
+                let preserved: Vec<DetectedAdapter> = existing_passthrough
+                    .iter()
+                    .filter(|a| {
+                        a.kind == AdapterKind::I2c && os_serial_ports.contains(&a.path_or_id)
+                    })
+                    .cloned()
+                    .collect();
+                let ports: Vec<String> = preserved.iter().map(|a| a.path_or_id.clone()).collect();
+                (preserved, ports)
+            };
 
-        let serial_adapters: Vec<DetectedAdapter> = detect_serial_ports()
+        let serial_adapters: Vec<DetectedAdapter> = os_serial_ports
             .into_iter()
             .filter(|port| !passthrough_ports.contains(port))
             .map(|port| DetectedAdapter {
                 kind: AdapterKind::Serial,
                 label: format!("USB Serial ({port})"),
                 path_or_id: port,
-            })
-            .collect();
-        let mut i2c_adapters: Vec<DetectedAdapter> = passthrough_bridges
-            .into_iter()
-            .map(|(port, addrs)| {
-                let label = if addrs.is_empty() {
-                    format!("USB-to-I2C Bridge ({port}) · no nodes yet")
-                } else {
-                    let list = addrs
-                        .iter()
-                        .map(|a| format!("0x{a:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        "USB-to-I2C Bridge ({}) · {} device{}: {list}",
-                        port,
-                        addrs.len(),
-                        if addrs.len() == 1 { "" } else { "s" }
-                    )
-                };
-                DetectedAdapter {
-                    kind: AdapterKind::I2c,
-                    label,
-                    path_or_id: port,
-                }
             })
             .collect();
         i2c_adapters.extend(detect_i2c_buses().into_iter().map(|bus| DetectedAdapter {
@@ -528,6 +604,16 @@ pub fn scan_all_transports(prev_scan_count: u32) -> TransportScanReport {
             make_entry(AdapterKind::I3c, i3c_adapters, "No /dev/i3c-* controllers detected"),
             make_entry(AdapterKind::Can, can_adapters, "No can* / vcan* SocketCAN interfaces up"),
             make_entry(AdapterKind::ProbeRs, probe_adapters, "No SWD debug probes reported by probe-rs"),
+            TransportProbeEntry {
+                kind: AdapterKind::WifiUdp,
+                availability: TransportAvailability::NoDevices,
+                status_detail: format!("Enter robot IP (default {DEFAULT_WIFI_PASSTHROUGH_ENDPOINT})"),
+                adapters: vec![DetectedAdapter {
+                    kind: AdapterKind::WifiUdp,
+                    label: "Rocky Wi-Fi AP (:7779)".to_string(),
+                    path_or_id: DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
+                }],
+            },
         ];
 
         let total_devices: usize = entries.iter().map(|e| e.adapters.len()).sum();
@@ -871,6 +957,7 @@ impl Transport for LinuxSerialTransport {
 #[cfg(target_os = "linux")]
 pub struct LinuxUartMultibusTransport {
     bus: bareboot_client::SerialMultibusBus<bareboot_client::SerialBus>,
+    last_alert_pending: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -879,7 +966,13 @@ impl LinuxUartMultibusTransport {
         let serial = bareboot_client::SerialBus::new(port, baud).map_err(|e| e.to_string())?;
         Ok(Self {
             bus: bareboot_client::SerialMultibusBus::new(serial, 0, baud),
+            last_alert_pending: false,
         })
+    }
+
+    /// Returns whether the most recent node -> host reply carried `CTRL_ALERT_PENDING` (`0x04`).
+    pub fn last_alert_pending(&self) -> bool {
+        self.last_alert_pending
     }
 
     fn exchange(
@@ -887,14 +980,17 @@ impl LinuxUartMultibusTransport {
         node: u8,
         payload: &[u8],
     ) -> Result<Vec<u8>, TransportError<String>> {
-        self.bus
+        let resp = self
+            .bus
             .exchange_channel(
                 bare_commons::multibus_wire::CHANNEL_APP,
                 node,
                 payload,
                 std::time::Duration::from_millis(500),
             )
-            .map_err(|e| TransportError::Bus(e.to_string()))
+            .map_err(|e| TransportError::Bus(e.to_string()))?;
+        self.last_alert_pending = self.bus.last_alert_pending();
+        Ok(resp)
     }
 }
 
@@ -1557,11 +1653,31 @@ impl SharedHostTransport {
 // ---------------------------------------------------------------------------
 // Cross-platform BareBoot Passthrough Bridge (USB-to-I2C / UDP-to-I2C)
 // ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MagSlotReading {
+    pub bx_mt: f32,
+    pub by_mt: f32,
+    pub bz_mt: f32,
+    pub norm_mt: f32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BoardSensorRow {
+    pub addr: u8,
+    pub board_name: String,
+    pub joint_names: [String; 4],
+    pub sensor_map: Option<[u8; 4]>,
+    pub mag_slots: [MagSlotReading; 4],
+    pub active_sensor_count: u8,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PassthroughTransport {
     bus: bareboot_client::PassthroughBus,
     bus_id: u8,
     default_addr: u8,
+    last_addr: Option<u8>,
     endpoint: String,
 }
 
@@ -1587,6 +1703,7 @@ impl PassthroughTransport {
             bus,
             bus_id,
             default_addr,
+            last_addr: None,
             endpoint: endpoint.to_string(),
         })
     }
@@ -1604,6 +1721,13 @@ impl PassthroughTransport {
     /// Returns the default 7-bit I2C node address.
     pub fn default_addr(&self) -> u8 {
         self.default_addr
+    }
+
+    /// Updates the default 7-bit I2C node address used when `node == 0`.
+    pub fn set_default_addr(&mut self, addr: u8) {
+        if addr != 0 {
+            self.default_addr = addr;
+        }
     }
 
     /// Scans the selected downstream bus using a single `OP_SCAN_BUS` frame and
@@ -1633,6 +1757,74 @@ impl PassthroughTransport {
         Ok(addrs)
     }
 
+    /// Scans `bus_id` and reads board name, joint names, `REG_SENSOR_MAP`, and
+    /// 3D Hall magnetometer slots (`S0..S3`) for every responding servo node.
+    pub fn scan_board_sensors(&mut self, bus_id: u8) -> Result<Vec<BoardSensorRow>, String> {
+        let addrs = self.scan_bus(bus_id)?;
+        let prev_bus = self.bus_id;
+        self.bus_id = bus_id;
+        let mut rows = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let mut name_buf = [0u8; 16];
+            let board_name = if self.read(addr, 0x0328, &mut name_buf).is_ok() {
+                let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                String::from_utf8_lossy(&name_buf[..end]).trim().to_string()
+            } else {
+                String::new()
+            };
+
+            let mut joint_names = [String::new(), String::new(), String::new(), String::new()];
+            for (i, reg) in [0x0338u16, 0x0344, 0x0350, 0x035C].into_iter().enumerate() {
+                let mut jb = [0u8; 12];
+                if self.read(addr, reg, &mut jb).is_ok() {
+                    let end = jb.iter().position(|&b| b == 0).unwrap_or(jb.len());
+                    joint_names[i] = String::from_utf8_lossy(&jb[..end]).trim().to_string();
+                }
+            }
+
+            let mut smap = [0u8; 4];
+            let sensor_map = if self.read(addr, 0x0378, &mut smap).is_ok() {
+                Some(smap)
+            } else {
+                None
+            };
+
+            let mut mag_slots = [MagSlotReading::default(); 4];
+            let mut active_sensor_count = 0u8;
+            for (i, reg) in [0x0380u16, 0x0390, 0x03A0, 0x03B0].into_iter().enumerate() {
+                let mut mb = [0u8; 16];
+                if self.read(addr, reg, &mut mb).is_ok() {
+                    let bx = f32::from_le_bytes([mb[0], mb[1], mb[2], mb[3]]);
+                    let by = f32::from_le_bytes([mb[4], mb[5], mb[6], mb[7]]);
+                    let bz = f32::from_le_bytes([mb[8], mb[9], mb[10], mb[11]]);
+                    let norm_mt = f32::from_le_bytes([mb[12], mb[13], mb[14], mb[15]]);
+                    let active = norm_mt.is_finite() && norm_mt > 0.001 && norm_mt < 10_000.0;
+                    if active {
+                        active_sensor_count += 1;
+                    }
+                    mag_slots[i] = MagSlotReading {
+                        bx_mt: bx,
+                        by_mt: by,
+                        bz_mt: bz,
+                        norm_mt,
+                        active,
+                    };
+                }
+            }
+
+            rows.push(BoardSensorRow {
+                addr,
+                board_name,
+                joint_names,
+                sensor_map,
+                mag_slots,
+                active_sensor_count,
+            });
+        }
+        self.bus_id = prev_bus;
+        Ok(rows)
+    }
+
     /// Returns bridge capability info via `OP_GET_INFO`.
     pub fn get_info(&mut self) -> Result<bareboot_passthrough::DeviceInfo, String> {
         self.bus
@@ -1657,11 +1849,30 @@ impl PassthroughTransport {
     }
 
     fn resolve_addr(&self, node: u8) -> u8 {
-        if node == 0 {
-            self.default_addr
-        } else {
-            node
+        resolve_passthrough_addr(self.default_addr, node)
+    }
+
+    fn prepare_target(&mut self, node: u8) -> u8 {
+        let addr = self.resolve_addr(node);
+        if let Some(prev) = self.last_addr {
+            if prev != addr {
+                // Brief settle window when switching downstream I2C target addresses
+                // through the passthrough bridge to avoid back-to-back collisions.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
+        self.last_addr = Some(addr);
+        addr
+    }
+}
+
+/// Resolves the target 7-bit I2C address for a passthrough request.
+/// Explicit non-zero `node` always overrides `default_addr`.
+pub(crate) fn resolve_passthrough_addr(default_addr: u8, node: u8) -> u8 {
+    if node == 0 {
+        default_addr
+    } else {
+        node
     }
 }
 
@@ -1677,7 +1888,7 @@ impl Transport for PassthroughTransport {
     type Error = String;
 
     fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
-        let addr = self.resolve_addr(node);
+        let addr = self.prepare_target(node);
         let max_chunk = bareboot_passthrough::PT_MAX_PAYLOAD;
         let mut offset = 0usize;
         while offset < bytes.len() || (bytes.is_empty() && offset == 0) {
@@ -1712,7 +1923,7 @@ impl Transport for PassthroughTransport {
     }
 
     fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
-        let addr = self.resolve_addr(node);
+        let addr = self.prepare_target(node);
         let max_chunk = bareboot_passthrough::PT_MAX_PAYLOAD;
         let mut offset = 0usize;
         while offset < out.len() {
@@ -1927,6 +2138,14 @@ mod handoff_tests {
                 .push(format!("flash exchange len={}", frame.len()));
             self.inner.exchange(frame, timeout)
         }
+    }
+
+    #[test]
+    fn passthrough_resolve_addr_prefers_explicit_node() {
+        assert_eq!(resolve_passthrough_addr(0x26, 0x23), 0x23);
+        assert_eq!(resolve_passthrough_addr(0x26, 0x26), 0x26);
+        assert_eq!(resolve_passthrough_addr(0x26, 0), 0x26);
+        assert_eq!(resolve_passthrough_addr(0x23, 0x26), 0x26);
     }
 
     #[test]

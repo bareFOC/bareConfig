@@ -81,9 +81,13 @@ pub enum HomeAction {
     LaunchSetup {
         board_id: Option<String>,
     },
-    LaunchCalibrate,
+    LaunchCalibrate {
+        node_id: u8,
+    },
     LaunchJoints,
-    LaunchStudio,
+    LaunchStudio {
+        node_id: u8,
+    },
     RenameNode {
         node_id: u8,
         name: String,
@@ -110,7 +114,7 @@ pub struct HomeState {
     pub probe_selector: String,
 
     /// Expansion state for `[Serial, I2C, I3C, CAN, ProbeRs]` inside the Other Transports drawer.
-    pub expanded_transports: [bool; 5],
+    pub expanded_transports: [bool; 6],
     /// Collapsed by default so unavailable or empty transports stay tucked out of sight.
     pub show_other_transports: bool,
     /// Collapsed by default so browser WebSerial isn't cluttered with Linux `/dev/tty*` inputs.
@@ -141,6 +145,9 @@ pub struct HomeState {
     // Inline human-readable node rename state
     pub editing_node: Option<u8>,
     pub editing_node_name: String,
+
+    /// Periodic OS-only port/adapter auto-refresh toggle (every 3.0 s on Home page).
+    pub auto_refresh: bool,
 }
 
 impl Default for HomeState {
@@ -156,7 +163,7 @@ impl Default for HomeState {
             can_bitrate: 1_000_000,
             probe_chip: "STM32H503KBUx".to_string(),
             probe_selector: String::new(),
-            expanded_transports: [true, false, false, false, false],
+            expanded_transports: [true, false, false, false, false, false],
             show_other_transports: false,
             show_manual_serial: false,
             blank_board_choice: String::new(),
@@ -178,6 +185,7 @@ impl Default for HomeState {
             import_cfg_error: String::new(),
             editing_node: None,
             editing_node_name: String::new(),
+            auto_refresh: true,
         }
     }
 }
@@ -190,6 +198,7 @@ impl HomeState {
             AdapterKind::I3c => 2,
             AdapterKind::Can => 3,
             AdapterKind::ProbeRs => 4,
+            AdapterKind::WifiUdp => 5,
         }
     }
 
@@ -348,14 +357,10 @@ max_velocity_rad: 200.0
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let gh_img = egui::Image::new(icons::icon("github"))
-                                .fit_to_exact_size(Vec2::splat(15.0))
-                                .tint(theme.base_content());
-                            let gh_btn = egui::Button::image(gh_img)
+                            let gh_btn = icons::icon_button("github", 15.0, theme.base_content())
                                 .fill(theme.base_200())
                                 .stroke(Stroke::new(1.0, theme.base_300()))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::splat(28.0));
+                                .corner_radius(CornerRadius::same(6));
                             if ui
                                 .add(gh_btn)
                                 .on_hover_text("Open bareFOC/bareConfig on GitHub")
@@ -484,19 +489,29 @@ max_velocity_rad: 200.0
             .collect();
 
         ui_kit::section_card(ui, theme, outer_w, |ui, inner_w| {
-            // Top Header Row: Title + Concise Ready Summary + Refresh
-            let render_refresh = |ui: &mut Ui, action: &mut Option<HomeAction>| {
-                let lbl = if webserial_scanning {
-                    "Scanning..."
-                } else {
-                    "Refresh"
-                };
-                if ui_kit::secondary_button(ui, theme, lbl, !webserial_scanning)
-                    .on_hover_text("Scan USB Serial, I2C, I3C, SocketCAN, and SWD debug probes")
-                    .clicked()
-                {
-                    *action = Some(HomeAction::RefreshAdapters);
-                }
+            // Top Header Row: Title + Concise Ready Summary + Auto toggle + Refresh
+            let mut render_refresh = |ui: &mut Ui, action: &mut Option<HomeAction>| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let lbl = if webserial_scanning {
+                        "Scanning..."
+                    } else {
+                        "Refresh"
+                    };
+                    if ui_kit::secondary_button(ui, theme, lbl, !webserial_scanning)
+                        .on_hover_text("Scan USB Serial, I2C, I3C, SocketCAN, and SWD debug probes")
+                        .clicked()
+                    {
+                        *action = Some(HomeAction::RefreshAdapters);
+                    }
+                    ui.checkbox(
+                        &mut self.auto_refresh,
+                        RichText::new("Auto").size(12.0).color(text_muted),
+                    )
+                    .on_hover_text(
+                        "Automatically refresh OS port/adapter list every 3 s without disturbing active connections",
+                    );
+                });
             };
 
             let ready_summary = {
@@ -651,6 +666,7 @@ max_velocity_rad: 200.0
                                                 AdapterKind::ProbeRs => {
                                                     self.probe_selector = adapter.path_or_id.clone();
                                                 }
+                                                AdapterKind::WifiUdp => {}
                                             }
                                             action = Some(HomeAction::Connect {
                                                 transport: adapter.kind.transport_id(),
@@ -1055,6 +1071,28 @@ max_velocity_rad: 200.0
                     }
                 });
             }
+            AdapterKind::WifiUdp => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Endpoint: {}",
+                            bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT
+                        ))
+                        .size(12.0)
+                        .color(text_muted),
+                    );
+                    if ui_kit::compact_button(ui, theme, "Connect", false).clicked() {
+                        action = Some(HomeAction::Connect {
+                            transport: 6,
+                            port: bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
+                            baud: self.selected_baud,
+                            i2c_addr: self.i2c_addr,
+                            can_bitrate: self.can_bitrate,
+                            probe_chip: self.probe_chip.clone(),
+                        });
+                    }
+                });
+            }
         }
 
         action
@@ -1427,13 +1465,17 @@ max_velocity_rad: 200.0
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if ui_kit::primary_button(ui, theme, "Configure", true).clicked() {
-                                action = Some(HomeAction::LaunchCalibrate);
+                                action = Some(HomeAction::LaunchCalibrate {
+                                    node_id: node.node_id,
+                                });
                             }
                             if ui_kit::secondary_button(ui, theme, "Flash", true).clicked() {
                                 action = Some(HomeAction::LaunchSetup { board_id: None });
                             }
                             if ui_kit::accent_button(ui, theme, "Drive", true).clicked() {
-                                action = Some(HomeAction::LaunchStudio);
+                                action = Some(HomeAction::LaunchStudio {
+                                    node_id: node.node_id,
+                                });
                             }
                         });
                     });
@@ -1442,13 +1484,17 @@ max_velocity_rad: 200.0
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui_kit::primary_button(ui, theme, "Configure", true).clicked() {
-                            action = Some(HomeAction::LaunchCalibrate);
+                            action = Some(HomeAction::LaunchCalibrate {
+                                node_id: node.node_id,
+                            });
                         }
                         if ui_kit::secondary_button(ui, theme, "Flash", true).clicked() {
                             action = Some(HomeAction::LaunchSetup { board_id: None });
                         }
                         if ui_kit::accent_button(ui, theme, "Drive", true).clicked() {
-                            action = Some(HomeAction::LaunchStudio);
+                            action = Some(HomeAction::LaunchStudio {
+                                node_id: node.node_id,
+                            });
                         }
                     });
                 }
@@ -1969,7 +2015,7 @@ max_velocity_rad: 200.0
                             .selected_text(&self.new_project_chip)
                             .width((inner_w - 150.0).clamp(150.0, 260.0))
                             .show_ui(ui, |ui| {
-                                for chip in ["stm32h503kbu6", "stm32f405rg", "stm32g431cb", "ch32v203c8t6", "rp2350"] {
+                                for chip in ["stm32h503kbu6", "stm32f405rg", "stm32g431cb", "ch32v203c8t6", "ch32l103k8u6", "rp2350"] {
                                     ui.selectable_value(&mut self.new_project_chip, chip.to_string(), chip);
                                 }
                             });
