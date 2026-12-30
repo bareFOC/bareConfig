@@ -146,6 +146,7 @@ pub fn tools() -> Vec<McpTool> {
                     "poll_interval_ms": { "type": "integer", "default": 120 },
                     "min_span_deg": { "type": "number", "default": 15.0 },
                     "max_span_deg": { "type": "number", "default": 360.0 },
+                    "retract_ms": { "type": "integer", "default": 250, "description": "Opposite-direction retract pulse duration (ms) between first touch and confirmation re-touch" },
                     "apply_limits": { "type": "boolean", "default": true },
                     "save_nvm": { "type": "boolean", "default": true }
                 },
@@ -478,6 +479,10 @@ pub fn dispatch(
                     .and_then(|v| v.as_f64())
                     .map(|v| v as f32)
                     .unwrap_or(defaults.max_span_deg),
+                retract_ms: args
+                    .get("retract_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.retract_ms),
                 apply_limits: args
                     .get("apply_limits")
                     .and_then(|v| v.as_bool())

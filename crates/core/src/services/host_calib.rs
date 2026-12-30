@@ -28,6 +28,7 @@ pub struct HostCalib1DConfig {
     pub poll_interval_ms: u64,
     pub min_span_deg: f32,
     pub max_span_deg: f32,
+    pub retract_ms: u64,
     pub apply_limits: bool,
     pub save_nvm: bool,
 }
@@ -45,6 +46,7 @@ impl Default for HostCalib1DConfig {
             poll_interval_ms: 120,
             min_span_deg: 15.0,
             max_span_deg: 360.0,
+            retract_ms: 250,
             apply_limits: true,
             save_nvm: true,
         }
@@ -304,6 +306,12 @@ pub fn run_host_calib_1dof(
     let max_seek = Duration::from_millis(cfg.max_seek_ms.max(1500));
 
     select_motor(session, actor, nid, slot);
+    // Save existing soft limits and temporarily widen to [-100, +100] rad so stale
+    // limits cannot clamp either direction during calibration.
+    let saved_min = read_f32_retry(session, nid, registers::MB_MIN_POSITION_LIMIT, -1000.0, 1000.0);
+    let saved_max = read_f32_retry(session, nid, registers::MB_MAX_POSITION_LIMIT, -1000.0, 1000.0);
+    let _ = write_reg(session, actor, nid, registers::MB_MIN_POSITION_LIMIT, &(-100.0f32).to_le_bytes());
+    let _ = write_reg(session, actor, nid, registers::MB_MAX_POSITION_LIMIT, &(100.0f32).to_le_bytes());
     let _ = write_reg(session, actor, nid, registers::MB_VOLTAGE_LIMIT, &volts.to_le_bytes());
     let _ = write_reg(session, actor, nid, registers::MB_CONTROL_MODE, &[0]);
     let base_raw = read_f32_retry(session, nid, registers::MB_RAW_ANGLE, -100.0, 100.0);
@@ -313,7 +321,7 @@ pub fn run_host_calib_1dof(
 
     let mut min_vbus: Option<f32> = None;
 
-    let mut seek = |dir_v: f32| -> (Option<f32>, Option<f32>, usize) {
+    let mut seek_once = |dir_v: f32, travel_floor: Duration, hold_floor: Duration| -> (Option<f32>, usize) {
         select_motor(session, actor, nid, slot);
         for _ in 0..4 {
             let _ = write_reg(session, actor, nid, registers::MB_CONTROL_MODE, &[0]);
@@ -351,17 +359,32 @@ pub fn run_host_calib_1dof(
                         ref_at = now;
                     }
                     Some(_) => {
-                        if t0.elapsed() >= min_travel && now.duration_since(ref_at) >= stall_hold {
+                        if t0.elapsed() >= travel_floor && now.duration_since(ref_at) >= hold_floor {
                             break;
                         }
                     }
                 }
             }
         }
+        (last_raw, samples)
+    };
+
+    // Double-touch seek: hit endstop, briefly retract in opposite direction to clear
+    // stiction/gear binding, then re-touch to confirm the endpoint.
+    let retract = Duration::from_millis(cfg.retract_ms.min(1000));
+    let mut seek = |dir_v: f32| -> (Option<f32>, Option<f32>, usize) {
+        let (_first_raw, n1) = seek_once(dir_v, min_travel, stall_hold);
+        let (final_raw, n2) = if !retract.is_zero() {
+            let _ = write_reg(session, actor, nid, registers::MB_TARGET, &(-dir_v).to_le_bytes());
+            std::thread::sleep(retract);
+            seek_once(dir_v, Duration::from_millis(400), Duration::from_millis(400))
+        } else {
+            (_first_raw, 0)
+        };
         disarm_motor(session, actor, nid, slot);
         std::thread::sleep(Duration::from_millis(200));
-        let last_ang = last_raw.map(|r| r + zero_off);
-        (last_raw, last_ang, samples)
+        let last_ang = final_raw.map(|r| r + zero_off);
+        (final_raw, last_ang, n1 + n2)
     };
 
     let (raw_neg, ang_neg, samples_neg) = seek(-volts);
@@ -407,10 +430,25 @@ pub fn run_host_calib_1dof(
                 }
             }
             Err(err) => {
+                // Restore previous soft limits on failed sweep.
+                select_motor(session, actor, nid, slot);
+                if let Some(mn) = saved_min {
+                    let _ = write_reg(session, actor, nid, registers::MB_MIN_POSITION_LIMIT, &mn.to_le_bytes());
+                }
+                if let Some(mx) = saved_max {
+                    let _ = write_reg(session, actor, nid, registers::MB_MAX_POSITION_LIMIT, &mx.to_le_bytes());
+                }
                 report.error = Some(err);
             }
         },
         _ => {
+            select_motor(session, actor, nid, slot);
+            if let Some(mn) = saved_min {
+                let _ = write_reg(session, actor, nid, registers::MB_MIN_POSITION_LIMIT, &mn.to_le_bytes());
+            }
+            if let Some(mx) = saved_max {
+                let _ = write_reg(session, actor, nid, registers::MB_MAX_POSITION_LIMIT, &mx.to_le_bytes());
+            }
             report.error = Some("Failed to read valid endpoint angles on both directions".to_string());
         }
     }
