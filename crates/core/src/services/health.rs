@@ -259,6 +259,52 @@ pub fn decode_board_health(
 ) -> BoardHealthSnapshot {
     let error_mask = read_u16(table, registers::REG_HARDWARE_ERROR_STATUS);
     let ext_error_mask = read_u32(table, registers::REG_HARDWARE_ERROR_STATUS_EXT);
+    decode_board_health_with_errors(
+        node_id,
+        table,
+        error_mask,
+        ext_error_mask,
+        live_bus_v,
+        live_bus_a,
+        live_temp_mosfet_c,
+        live_temp_mcu_c,
+    )
+}
+
+/// Decode board health over MultiBus using the live `MB_HARDWARE_ERROR_STATUS` (`0x0114`) u32
+/// instead of legacy `REG_HARDWARE_ERROR_STATUS*` offsets.
+pub fn decode_board_health_multibus(
+    node_id: u8,
+    table: &[u8],
+    mb_hw_error: u32,
+    live_bus_v: f32,
+    live_bus_a: f32,
+    live_temp_mosfet_c: f32,
+    live_temp_mcu_c: f32,
+) -> BoardHealthSnapshot {
+    let error_mask = (mb_hw_error & 0xFFFF) as u16;
+    decode_board_health_with_errors(
+        node_id,
+        table,
+        error_mask,
+        mb_hw_error,
+        live_bus_v,
+        live_bus_a,
+        live_temp_mosfet_c,
+        live_temp_mcu_c,
+    )
+}
+
+fn decode_board_health_with_errors(
+    node_id: u8,
+    table: &[u8],
+    error_mask: u16,
+    ext_error_mask: u32,
+    live_bus_v: f32,
+    live_bus_a: f32,
+    live_temp_mosfet_c: f32,
+    live_temp_mcu_c: f32,
+) -> BoardHealthSnapshot {
     let active_faults = decode_active_faults(error_mask, ext_error_mask);
     let fault_history = decode_fault_history(table);
 
@@ -348,5 +394,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(writes.len(), 2);
+    }
+
+    #[test]
+    fn multibus_health_uses_mb_hw_error_not_legacy_offsets() {
+        let mut table = vec![0u8; registers::CONTROL_TABLE_SIZE];
+        let ext_off = registers::REG_HARDWARE_ERROR_STATUS_EXT as usize;
+        let fake_ext = registers::ERR_EXT_STALL_DETECTED | registers::ERR_EXT_BUS_WATCHDOG;
+        table[ext_off..ext_off + 4].copy_from_slice(&fake_ext.to_le_bytes());
+
+        let legacy = decode_board_health(0x26, &table, 24.0, 0.0, 30.0, 32.0);
+        assert!(!legacy.nominal);
+
+        let mb_clean = decode_board_health_multibus(0x26, &table, 0, 24.0, 0.0, 30.0, 32.0);
+        assert!(mb_clean.nominal);
+        assert_eq!(mb_clean.error_mask, 0);
+        assert_eq!(mb_clean.ext_error_mask, 0);
+        assert!(mb_clean.active_faults.is_empty());
+
+        let mb_fault = decode_board_health_multibus(
+            0x26,
+            &table,
+            registers::ERR_EXT_STALL_DETECTED,
+            24.0,
+            0.0,
+            30.0,
+            32.0,
+        );
+        assert!(!mb_fault.nominal);
+        assert_eq!(mb_fault.active_faults.len(), 1);
+        assert_eq!(mb_fault.active_faults[0].code, "EXT_STALL_DETECTED");
     }
 }

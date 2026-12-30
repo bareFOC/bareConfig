@@ -110,7 +110,7 @@ const MULTIBUS_REGS: &[HumanRegEntry] = &[
     HumanRegEntry { addr: 0x0118, name: "MB_BUS_VOLTAGE", ty: "f32", byte_len: 4, command: "RO supply voltage (V)" },
     HumanRegEntry { addr: 0x011C, name: "MB_TEMPERATURE", ty: "f32", byte_len: 4, command: "RO MCU temp (°C)" },
     HumanRegEntry { addr: 0x0124, name: "MB_ZERO_ELEC_ANG", ty: "f32", byte_len: 4, command: "Zero electric angle (rad)" },
-    HumanRegEntry { addr: 0x0128, name: "MB_SENSOR_DIR", ty: "u8", byte_len: 1, command: "Sensor direction (0=CCW, 1=CW)" },
+    HumanRegEntry { addr: 0x0128, name: "MB_SENSOR_DIR", ty: "i8", byte_len: 1, command: "Sensor direction (1=CW, -1/0xFF=CCW)" },
     HumanRegEntry { addr: 0x0130, name: "MB_POLE_PAIRS", ty: "u8", byte_len: 1, command: "Motor pole pairs" },
     HumanRegEntry { addr: 0x0158, name: "MB_MOTOR_SELECT", ty: "u8", byte_len: 1, command: "Active motor slot (0..3)" },
     HumanRegEntry { addr: 0x015C, name: "MB_NUM_MOTORS", ty: "u8", byte_len: 1, command: "RO motor slot count" },

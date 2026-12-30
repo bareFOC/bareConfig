@@ -186,6 +186,14 @@ impl MotorService {
         }
     }
 
+    fn motor_pos(&self, slot: usize) -> Option<usize> {
+        self.motors.iter().position(|m| m.slot == slot)
+    }
+
+    fn next_free_slot(&self) -> Option<usize> {
+        (0..MAX_LOGICAL_MOTORS).find(|cand| !self.motors.iter().any(|m| m.slot == *cand))
+    }
+
     pub fn sync_from_control_table(&mut self, table: &[u8]) {
         if table.len() >= 0x5B {
             let freq = u32::from_le_bytes([table[0x54], table[0x55], table[0x56], table[0x57]]);
@@ -196,8 +204,8 @@ impl MotorService {
             self.sensor_bus.averaging = table[0x59];
             self.sensor_bus.crc_enable = table[0x5A] != 0;
         }
-        for (slot, m) in self.motors.iter_mut().enumerate() {
-            let Some(base) = motor_bank_base(slot) else {
+        for m in self.motors.iter_mut() {
+            let Some(base) = motor_bank_base(m.slot) else {
                 continue;
             };
             if base + 0x18 <= table.len() {
@@ -279,11 +287,11 @@ impl MotorService {
         motor_type: MotorType,
         name: Option<String>,
     ) -> Result<(LogicalMotorView, Vec<WorkerCommand>), String> {
-        if self.motors.len() >= MAX_LOGICAL_MOTORS {
+        let Some(slot) = self.next_free_slot() else {
             return Err(format!(
                 "Maximum logical motor slots ({MAX_LOGICAL_MOTORS}) reached"
             ));
-        }
+        };
         let alloc = self
             .pool
             .allocate_best_fit(motor_type, &self.allocations)
@@ -293,7 +301,6 @@ impl MotorService {
                     .unwrap_or_else(|| "No free motor port available".to_string())
             })?;
 
-        let slot = self.motors.len();
         let driver_stage_name = self
             .pool
             .stage_for(&alloc)
@@ -327,8 +334,9 @@ impl MotorService {
                 None
             },
         };
-        self.allocations.push(alloc);
-        self.motors.push(motor.clone());
+        let insert_pos = self.motors.partition_point(|m| m.slot < slot);
+        self.allocations.insert(insert_pos, alloc);
+        self.motors.insert(insert_pos, motor.clone());
 
         let mut cmds = Vec::new();
         if let Some(addr) = registers::reg_motor_type(slot) {
@@ -338,9 +346,10 @@ impl MotorService {
                 data: vec![motor_type as u8],
             });
         }
+        let max_slot_count = self.motors.iter().map(|m| m.slot + 1).max().unwrap_or(1);
         cmds.push(WorkerCommand::ConfigureSimBoard {
-            motor_count: self.motors.len(),
-            sensor_count: self.sensors.len().max(self.motors.len()),
+            motor_count: max_slot_count,
+            sensor_count: self.sensors.len().max(max_slot_count),
         });
         Ok((motor, cmds))
     }
@@ -350,14 +359,11 @@ impl MotorService {
         node_id: u8,
         slot: usize,
     ) -> Result<Vec<WorkerCommand>, String> {
-        if slot >= self.motors.len() {
+        let Some(pos) = self.motor_pos(slot) else {
             return Err(format!("Motor slot M{slot} does not exist"));
-        }
-        self.motors.remove(slot);
-        self.allocations.remove(slot);
-        for (i, m) in self.motors.iter_mut().enumerate() {
-            m.slot = i;
-        }
+        };
+        self.motors.remove(pos);
+        self.allocations.remove(pos);
         let mut cmds = Vec::new();
         if let Some(addr) = registers::reg_motor_type(slot) {
             cmds.push(WorkerCommand::WriteRegister {
@@ -366,8 +372,9 @@ impl MotorService {
                 data: vec![MotorType::None as u8],
             });
         }
+        let max_slot_count = self.motors.iter().map(|m| m.slot + 1).max().unwrap_or(1);
         cmds.push(WorkerCommand::ConfigureSimBoard {
-            motor_count: self.motors.len().max(1),
+            motor_count: max_slot_count,
             sensor_count: self.sensors.len().max(1),
         });
         Ok(cmds)
@@ -379,16 +386,16 @@ impl MotorService {
         slot: usize,
         patch: MotorUpdatePatch,
     ) -> Result<(LogicalMotorView, Vec<WorkerCommand>), String> {
-        if slot >= self.motors.len() {
+        let Some(pos) = self.motor_pos(slot) else {
             return Err(format!("Motor slot M{slot} does not exist"));
-        }
+        };
         let mut cmds = Vec::new();
 
         if let Some(ty_str) = &patch.motor_type {
             let new_ty = parse_motor_type(ty_str)?;
             let new_alloc = self
                 .pool
-                .reallocate_motor(slot, new_ty, &self.allocations)
+                .reallocate_motor(pos, new_ty, &self.allocations)
                 .ok_or_else(|| {
                     self.pool
                         .allocation_block_reason(new_ty, &self.allocations)
@@ -399,11 +406,11 @@ impl MotorService {
                 .stage_for(&new_alloc)
                 .map(|s| s.driver_ic.clone())
                 .unwrap_or_else(|| "driver".to_string());
-            self.motors[slot].motor_type = motor_type_short_name(new_ty).to_string();
-            self.motors[slot].wiring_port = new_alloc.port_label.clone();
-            self.motors[slot].driver_stage_name = chip;
-            self.motors[slot].half_bridges_used = new_alloc.hb_count;
-            self.allocations[slot] = new_alloc;
+            self.motors[pos].motor_type = motor_type_short_name(new_ty).to_string();
+            self.motors[pos].wiring_port = new_alloc.port_label.clone();
+            self.motors[pos].driver_stage_name = chip;
+            self.motors[pos].half_bridges_used = new_alloc.hb_count;
+            self.allocations[pos] = new_alloc;
             if let Some(addr) = registers::reg_motor_type(slot) {
                 cmds.push(WorkerCommand::WriteRegister {
                     node_id,
@@ -414,7 +421,7 @@ impl MotorService {
         }
 
         let mut push_slot_cfg = false;
-        let m = &mut self.motors[slot];
+        let m = &mut self.motors[pos];
         if let Some(name) = patch.name {
             m.name = name;
         }
@@ -494,10 +501,10 @@ impl MotorService {
         slot: usize,
         enabled: bool,
     ) -> Result<Vec<WorkerCommand>, String> {
-        if slot >= self.motors.len() {
+        let Some(pos) = self.motor_pos(slot) else {
             return Err(format!("Motor slot M{slot} does not exist"));
-        }
-        self.motors[slot].enabled = enabled;
+        };
+        self.motors[pos].enabled = enabled;
         Ok(vec![WorkerCommand::SetMotorEnabled {
             node_id,
             motor_slot: slot,
@@ -525,5 +532,84 @@ mod tests {
             .add_motor(1, MotorType::Bldc, Some("Primary".to_string()))
             .unwrap();
         assert_eq!(m.name, "Primary");
+        assert_eq!(m.slot, 0);
+    }
+
+    #[test]
+    fn remove_preserves_physical_slots_and_add_reuses_lowest_free_slot() {
+        let mut svc = MotorService::default();
+        svc.motors = (0..3)
+            .map(|slot| LogicalMotorView {
+                slot,
+                name: format!("Motor M{slot}"),
+                motor_type: "BLDC".to_string(),
+                wiring_port: format!("U{slot}/V{slot}/W{slot}"),
+                driver_stage_name: "DRV8311".to_string(),
+                half_bridges_used: 3,
+                enabled: true,
+                pole_pairs: 7,
+                phase_resistance_ohm: 0.5,
+                phase_inductance_h: 0.0002,
+                kv_rating: 100.0,
+                voltage_align_v: 3.0,
+                pwm_frequency_hz: 24_000,
+                zero_electric_angle_rad: 0.0,
+                sensor_direction: 1,
+                aligned: false,
+                sensor_slot: Some(slot),
+            })
+            .collect();
+        svc.allocations = (0..3)
+            .map(|i| MotorHardwareAllocation {
+                stage_idx: i,
+                hb_start: 0,
+                hb_count: 3,
+                port_label: format!("U{i}/V{i}/W{i}"),
+                motor_type: MotorType::Bldc,
+            })
+            .collect();
+        svc.pool = DriverResourcePool {
+            stages: (0..3)
+                .map(|i| crate::bsp::driver_pool::DriverStageResource {
+                    stage_idx: i,
+                    cfg_name: format!("m{i}"),
+                    driver_ic: "DRV8311".to_string(),
+                    capable_motor_mask: 0x02,
+                    total_half_bridges: 3,
+                    is_indexed_stepper: false,
+                    has_per_phase_shunts: false,
+                    runtime_configurable: false,
+                    pwm_frequency_hz: 24_000,
+                    preferred_motor_type: MotorType::Bldc,
+                })
+                .collect(),
+        };
+
+        // Remove physical M0: M1 and M2 must keep physical slots 1 and 2.
+        let cmds = svc.remove_motor(0x26, 0).unwrap();
+        let slots: Vec<usize> = svc.motors.iter().map(|m| m.slot).collect();
+        assert_eq!(slots, vec![1, 2]);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            WorkerCommand::WriteRegister {
+                address,
+                data,
+                ..
+            } if *address == registers::REG_MOTOR0_TYPE && data == &[MotorType::None as u8]
+        )));
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            WorkerCommand::WriteRegister { address, .. }
+                if *address == registers::REG_MOTOR1_TYPE || *address == registers::REG_MOTOR2_TYPE
+        )));
+        assert!(svc.remove_motor(0x26, 0).is_err());
+
+        // Add back: must reclaim lowest free physical slot 0 before M1 and M2.
+        let (readded, _) = svc
+            .add_motor(0x26, MotorType::Bldc, Some("Re-added".to_string()))
+            .unwrap();
+        assert_eq!(readded.slot, 0);
+        let slots: Vec<usize> = svc.motors.iter().map(|m| m.slot).collect();
+        assert_eq!(slots, vec![0, 1, 2]);
     }
 }

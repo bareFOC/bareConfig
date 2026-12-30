@@ -140,7 +140,14 @@ pub fn render_bootloader_flasher(
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "UART Multibus profile (protocol: uart-multibus): DOWN = PB7 (host TX -> node RX),                                  UP = PB6 (node TX, GPIO-switched floating/open-drain/push-pull). Boot baud is                                  always 115200; per-session addressing is volatile (discovery + ASSIGN_ADDR) with                                  (addr, baud) handed to the app via SoftResetMailbox BUS_TYPE_UART_MULTIBUS.                                  A solo node on a plain 3.3 V UART still flashes with stock raw serial tools at                                  115200 (guarded dual-mode receiver). Use the App Flasher's segment scan to                                  enumerate/bind nodes before flashing.",
+                                "UART Multibus profile (protocol: uart-multibus): tx_pin = PB6 (node TX, GPIO-switched \
+                                 floating/open-drain/push-pull), rx_pin = PB7 (host TX -> node RX). Also supports \
+                                 protocol: uart-single-wire (data_pin HDSEL or tied tx_pin+rx_pin) and protocol: rs485 \
+                                 (tx_pin+rx_pin+de_pin). Boot baud is always 115200; per-session addressing is volatile \
+                                 (discovery + ASSIGN_ADDR) with (addr, baud) handed to the app via SoftResetMailbox \
+                                 BUS_TYPE_UART_MULTIBUS. A solo node on a plain 3.3 V UART still flashes with stock raw \
+                                 serial tools at 115200 (guarded dual-mode receiver). Use the App Flasher's segment scan \
+                                 to enumerate/bind nodes before flashing.",
                             )
                             .size(10.0)
                             .color(text_muted),

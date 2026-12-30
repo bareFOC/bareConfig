@@ -8,6 +8,7 @@
 //! - Stages 2–4 (`BoardFlash`, `Calibrate`, `DriveTune`): Collapsible Global Left Navigation Sidebar
 //!   (216px expanded or 54px icon-only rail with tooltips) + full-height main viewport.
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use egui::{
 use bareconfig_core::bsp::discovery::{spawn_github_examples_fetch, BspDiscovery, DiscoveredBoard};
 use bareconfig_core::bsp::schema::{parse_barefoc_cfg, BarefocBoardConfig};
 use bareconfig_core::engine::transports::{
-    scan_all_transports, AdapterKind, DetectedAdapter, TransportAvailability, TransportScanReport,
-    WebSerialEvent,
+    scan_all_transports, scan_all_transports_os_only, AdapterKind, DetectedAdapter,
+    TransportAvailability, TransportScanReport, WebSerialEvent,
 };
 #[cfg(target_arch = "wasm32")]
 use bareconfig_core::engine::transports::{
@@ -47,6 +48,53 @@ pub enum AppMode {
     DriveTune,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowDestination {
+    Home,
+    Setup(SetupPage),
+    Hardware(HardwareSection),
+    Studio(MotorWorkspace),
+}
+
+/// Maps write/action MCP tool names to their corresponding GUI destination.
+/// Passive read/poll tools intentionally return `None` so polling never flickers the UI.
+pub(crate) fn agent_action_destination(action: &str) -> Option<FollowDestination> {
+    match action {
+        "connect" | "disconnect" | "scan_nodes" | "select_board" => Some(FollowDestination::Home),
+        "flash_firmware" | "flash_bootloader" => Some(FollowDestination::Setup(SetupPage::Flash)),
+        "patch_cfg" => Some(FollowDestination::Setup(SetupPage::CfgConfig)),
+        "add_motor" | "update_motor" | "remove_motor" | "run_calibration" => {
+            Some(FollowDestination::Hardware(HardwareSection::Motors))
+        }
+        "scan_sensors" | "configure_sensor" | "configure_sensor_bus" => {
+            Some(FollowDestination::Hardware(HardwareSection::Sensors))
+        }
+        "configure_joint"
+        | "remove_joint"
+        | "home_joint"
+        | "abort_homing"
+        | "run_2dof_calibration" => Some(FollowDestination::Studio(MotorWorkspace::JointSetup)),
+        "tune_loop" | "run_step_benchmark" => {
+            Some(FollowDestination::Studio(MotorWorkspace::LoopTuning))
+        }
+        "drive_joint" | "drive_motion" | "drive_open_loop" | "set_torque_enable" => {
+            Some(FollowDestination::Studio(MotorWorkspace::Drive))
+        }
+        "configure_hardware_limits"
+        | "save_nvm"
+        | "identify_led"
+        | "set_identify_led"
+        | "reboot_node"
+        | "emergency_stop"
+        | "clear_estop"
+        | "configure_safety_guardrails" => {
+            Some(FollowDestination::Studio(MotorWorkspace::BoardHealth))
+        }
+        "write_register" => Some(FollowDestination::Studio(MotorWorkspace::ControlTable)),
+        _ => None,
+    }
+}
+
 pub struct BareconfigApp {
     pub session: Arc<WorkbenchSession>,
     pub session_rx: Receiver<SessionEvent>,
@@ -59,9 +107,9 @@ pub struct BareconfigApp {
     pub studio: StudioState,
     #[cfg(not(target_arch = "wasm32"))]
     pub mcp_server: Option<McpServer>,
-    pub mcp_recent_activity: Vec<String>,
     pub mcp_config_copied: bool,
     pub mcp_popover_open: bool,
+    pub follow_agent: bool,
     pub discovery: BspDiscovery,
     pub discovered_boards: Vec<DiscoveredBoard>,
     pub available_boards: Vec<BarefocBoardConfig>,
@@ -86,6 +134,8 @@ pub struct BareconfigApp {
     pub bus_probe_state: BusProbeState,
     pub connection_info: String,
     pub connected_nodes: Vec<DiscoveredNode>,
+    pub missed_scans: HashMap<u8, u8>,
+    pub last_home_auto_refresh_s: f64,
     pub active_node_id: u8,
     pub last_board_mode: AppMode,
     pub disconnect_confirm_open: bool,
@@ -167,9 +217,9 @@ impl Default for BareconfigApp {
             studio,
             #[cfg(not(target_arch = "wasm32"))]
             mcp_server,
-            mcp_recent_activity: Vec::new(),
             mcp_config_copied: false,
             mcp_popover_open: false,
+            follow_agent: true,
             discovery,
             discovered_boards,
             available_boards,
@@ -191,6 +241,8 @@ impl Default for BareconfigApp {
             bus_probe_state: BusProbeState::Idle,
             connection_info: String::new(),
             connected_nodes: Vec::new(),
+            missed_scans: HashMap::new(),
+            last_home_auto_refresh_s: -1.0,
             active_node_id: 1,
             last_board_mode: AppMode::Calibrate,
             disconnect_confirm_open: false,
@@ -200,6 +252,39 @@ impl Default for BareconfigApp {
 }
 
 impl BareconfigApp {
+    fn apply_agent_action(&mut self, action: &str, node_id: Option<u8>) {
+        if !self.follow_agent {
+            return;
+        }
+        let Some(dest) = agent_action_destination(action) else {
+            return;
+        };
+        if let Some(nid) = node_id {
+            if nid != self.active_node_id
+                && self.connected_nodes.iter().any(|n| n.node_id == nid)
+            {
+                self.set_active_node(nid);
+            }
+        }
+        match dest {
+            FollowDestination::Home => {
+                self.mode = AppMode::Connect;
+            }
+            FollowDestination::Setup(page) => {
+                self.mode = AppMode::BoardFlash;
+                self.setup.active_page = page;
+            }
+            FollowDestination::Hardware(section) => {
+                self.mode = AppMode::Calibrate;
+                self.studio.hardware_section = section;
+            }
+            FollowDestination::Studio(workspace) => {
+                self.mode = AppMode::DriveTune;
+                self.studio.active_workspace = workspace;
+            }
+        }
+    }
+
     fn set_active_node(&mut self, node_id: u8) {
         self.active_node_id = node_id;
         self.session.set_active_node_id(node_id);
@@ -216,6 +301,7 @@ impl BareconfigApp {
         if self.is_connected {
             self.worker.send(WorkerCommand::SetActiveNode { node_id });
             self.worker.send(WorkerCommand::ReadControlTable { node_id });
+            self.worker.send(WorkerCommand::ReadJointConfig { node_id });
         }
     }
 
@@ -414,6 +500,10 @@ impl BareconfigApp {
     }
 
     fn refresh_all_transports(&mut self) {
+        if self.is_connected {
+            self.refresh_all_transports_os_only();
+            return;
+        }
         self.transport_scan = scan_all_transports(self.transport_scan.scan_count);
         self.webserial_notice.clear();
         self.detected_adapters = self.transport_scan.all_adapters();
@@ -430,6 +520,27 @@ impl BareconfigApp {
                 self.webserial_scanning = false;
             }
         }
+    }
+
+    fn refresh_all_transports_os_only(&mut self) {
+        let existing_passthrough: Vec<DetectedAdapter> = self
+            .transport_scan
+            .entries
+            .iter()
+            .find(|e| e.kind == AdapterKind::I2c)
+            .map(|entry| {
+                entry
+                    .adapters
+                    .iter()
+                    .filter(|a| a.label.starts_with("USB-to-I2C Bridge"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.transport_scan =
+            scan_all_transports_os_only(self.transport_scan.scan_count, &existing_passthrough);
+        self.detected_adapters = self.transport_scan.all_adapters();
+        self.home.sync_expanded_from_scan(&self.transport_scan);
     }
 
     fn poll_webserial_events(&mut self) {
@@ -616,9 +727,7 @@ impl BareconfigApp {
 
         if collapsed {
             let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-            egui::Image::new(icons::icon(icon_name))
-                .tint(icon_col)
-                .paint_at(ui, icon_rect);
+            icons::paint_icon(ui, icon_name, icon_rect, 16.0, icon_col);
 
             let tip = match badge {
                 Some(tag) => format!("{label} ({tag})"),
@@ -630,9 +739,7 @@ impl BareconfigApp {
                 Pos2::new(rect.left() + 18.0, rect.center().y),
                 Vec2::splat(15.0),
             );
-            egui::Image::new(icons::icon(icon_name))
-                .tint(icon_col)
-                .paint_at(ui, icon_rect);
+            icons::paint_icon(ui, icon_name, icon_rect, 15.0, icon_col);
 
             painter.text(
                 Pos2::new(rect.left() + 33.0, rect.center().y),
@@ -828,30 +935,16 @@ impl BareconfigApp {
                 if Self::sidebar_nav_row(
                     ui,
                     &self.theme,
-                    "cpu",
-                    "Drivers",
+                    "link",
+                    "Communication",
                     None,
                     self.mode == AppMode::Calibrate
-                        && self.studio.hardware_section == HardwareSection::Drivers,
+                        && self.studio.hardware_section == HardwareSection::Communication,
                     collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::Calibrate;
-                    self.studio.hardware_section = HardwareSection::Drivers;
-                }
-                if Self::sidebar_nav_row(
-                    ui,
-                    &self.theme,
-                    "compass",
-                    "Sensors",
-                    None,
-                    self.mode == AppMode::Calibrate
-                        && self.studio.hardware_section == HardwareSection::Sensors,
-                    collapsed,
-                ) {
-                    self.studio.stop_all_open_loop(&self.worker);
-                    self.mode = AppMode::Calibrate;
-                    self.studio.hardware_section = HardwareSection::Sensors;
+                    self.studio.hardware_section = HardwareSection::Communication;
                 }
                 if Self::sidebar_nav_row(
                     ui,
@@ -870,16 +963,16 @@ impl BareconfigApp {
                 if Self::sidebar_nav_row(
                     ui,
                     &self.theme,
-                    "link",
-                    "Communication",
+                    "compass",
+                    "Sensors",
                     None,
                     self.mode == AppMode::Calibrate
-                        && self.studio.hardware_section == HardwareSection::Communication,
+                        && self.studio.hardware_section == HardwareSection::Sensors,
                     collapsed,
                 ) {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::Calibrate;
-                    self.studio.hardware_section = HardwareSection::Communication;
+                    self.studio.hardware_section = HardwareSection::Sensors;
                 }
 
                 // Section 3: JOINTS & DRIVE (joints, tuning & drive)
@@ -902,6 +995,20 @@ impl BareconfigApp {
                 if Self::sidebar_nav_row(
                     ui,
                     &self.theme,
+                    "chart-square",
+                    "Drive",
+                    None,
+                    self.mode == AppMode::DriveTune
+                        && self.studio.active_workspace == MotorWorkspace::Drive,
+                    collapsed,
+                ) {
+                    self.studio.stop_all_open_loop(&self.worker);
+                    self.mode = AppMode::DriveTune;
+                    self.studio.active_workspace = MotorWorkspace::Drive;
+                }
+                if Self::sidebar_nav_row(
+                    ui,
+                    &self.theme,
                     "tuning-square",
                     "Control & Tuning",
                     None,
@@ -912,23 +1019,6 @@ impl BareconfigApp {
                     self.studio.stop_all_open_loop(&self.worker);
                     self.mode = AppMode::DriveTune;
                     self.studio.active_workspace = MotorWorkspace::LoopTuning;
-                }
-                if Self::sidebar_nav_row(
-                    ui,
-                    &self.theme,
-                    "chart-square",
-                    "Drive & Live Scope",
-                    None,
-                    self.mode == AppMode::DriveTune
-                        && matches!(
-                            self.studio.active_workspace,
-                            MotorWorkspace::Drive | MotorWorkspace::Oscilloscope
-                        ),
-                    collapsed,
-                ) {
-                    self.studio.stop_all_open_loop(&self.worker);
-                    self.mode = AppMode::DriveTune;
-                    self.studio.active_workspace = MotorWorkspace::Drive;
                 }
 
                 // Section 4: Advanced power-user tools (collapsed by default for beginners)
@@ -941,6 +1031,11 @@ impl BareconfigApp {
                         if self.is_connected {
                             self.worker.send(WorkerCommand::ReadControlTable { node_id: self.active_node_id });
                         }
+                    }
+                    if Self::sidebar_nav_row(ui, &self.theme, "chart-square", "Live Scope", None, self.mode == AppMode::DriveTune && self.studio.active_workspace == MotorWorkspace::Oscilloscope, true) {
+                        self.studio.stop_all_open_loop(&self.worker);
+                        self.mode = AppMode::DriveTune;
+                        self.studio.active_workspace = MotorWorkspace::Oscilloscope;
                     }
                     if Self::sidebar_nav_row(ui, &self.theme, "bolt", "FOC Vector Scope", None, self.mode == AppMode::DriveTune && self.studio.active_workspace == MotorWorkspace::VectorScope, true) {
                         self.studio.stop_all_open_loop(&self.worker);
@@ -983,6 +1078,11 @@ impl BareconfigApp {
                             if self.is_connected {
                                 self.worker.send(WorkerCommand::ReadControlTable { node_id: self.active_node_id });
                             }
+                        }
+                        if Self::sidebar_nav_row(ui, &self.theme, "chart-square", "Live Scope", None, self.mode == AppMode::DriveTune && self.studio.active_workspace == MotorWorkspace::Oscilloscope, false) {
+                            self.studio.stop_all_open_loop(&self.worker);
+                            self.mode = AppMode::DriveTune;
+                            self.studio.active_workspace = MotorWorkspace::Oscilloscope;
                         }
                         if Self::sidebar_nav_row(ui, &self.theme, "bolt", "FOC Vector Scope", None, self.mode == AppMode::DriveTune && self.studio.active_workspace == MotorWorkspace::VectorScope, false) {
                             self.studio.stop_all_open_loop(&self.worker);
@@ -1051,6 +1151,19 @@ impl App for BareconfigApp {
 
         // Poll pending WebSerial enumeration or port-picker result
         self.poll_webserial_events();
+
+        // Non-intrusive Home page OS-only hardware auto-refresh every 3.0 s
+        let now_s = ctx.input(|i| i.time);
+        if self.mode == AppMode::Connect && self.home.auto_refresh && !self.webserial_scanning {
+            if self.last_home_auto_refresh_s < 0.0 {
+                self.last_home_auto_refresh_s = now_s;
+            } else if (now_s - self.last_home_auto_refresh_s) >= 3.0 {
+                self.last_home_auto_refresh_s = now_s;
+                self.refresh_all_transports_os_only();
+            }
+        } else if self.mode != AppMode::Connect {
+            self.last_home_auto_refresh_s = -1.0;
+        }
         #[cfg(not(target_arch = "wasm32"))]
 
         // Drain incoming live WorkbenchSession events (covers both GUI & autonomous MCP actions)
@@ -1080,6 +1193,12 @@ impl App for BareconfigApp {
                     continue;
                 }
                 SessionEvent::MotorsChanged | SessionEvent::JointsChanged => continue,
+                SessionEvent::AgentAction {
+                    action, node_id, ..
+                } => {
+                    self.apply_agent_action(&action, node_id);
+                    continue;
+                }
             };
             match event {
                 UiEvent::Connected { info } => {
@@ -1092,6 +1211,7 @@ impl App for BareconfigApp {
                     self.bus_probe_state = BusProbeState::Idle;
                     self.connection_info.clear();
                     self.connected_nodes.clear();
+                    self.missed_scans.clear();
                     self.mode = AppMode::Connect;
                 }
                 UiEvent::Log(line) => {
@@ -1100,6 +1220,17 @@ impl App for BareconfigApp {
                 }
                 UiEvent::Telemetry(data) => {
                     self.studio.update_telemetry(&data);
+                    if let Some(hz) = data.sensor_bus_freq_hz {
+                        let khz = hz / 1_000;
+                        if khz > 0 {
+                            for bus in self.setup.host_comm.configured_buses.iter_mut() {
+                                if bus.role == crate::setup::host_comm::BusRole::Sensor {
+                                    bus.speed_khz = khz;
+                                    bus.bitrate = hz;
+                                }
+                            }
+                        }
+                    }
                 }
                 UiEvent::NodeDiscovered(node) => {
                     let was_empty = self.connected_nodes.is_empty();
@@ -1118,6 +1249,7 @@ impl App for BareconfigApp {
                         self.connected_nodes.push(node.clone());
                         self.connected_nodes.sort_by_key(|n| n.node_id);
                     }
+                    self.missed_scans.insert(node.node_id, 0);
                     let has_active = self
                         .connected_nodes
                         .iter()
@@ -1127,13 +1259,108 @@ impl App for BareconfigApp {
                     }
                     self.studio.update_node(&node);
                 }
+                UiEvent::BoardNameUpdated {
+                    node_id,
+                    board_name,
+                } => {
+                    if let Some(existing) = self
+                        .connected_nodes
+                        .iter_mut()
+                        .find(|n| n.node_id == node_id)
+                    {
+                        existing.board_name = board_name;
+                    }
+                }
                 UiEvent::BusScanComplete { found_count } => {
                     if found_count == 0 && !self.barefoc_node_verified {
                         self.bus_probe_state = BusProbeState::NoFirmwareDetected;
                     }
                 }
-                UiEvent::ControlTableData { table, .. } => {
+                UiEvent::BridgeNodesRefreshed { nodes } => {
+                    let require_i2c_addr_range = matches!(self.transport_choice, 2 | 3);
+                    let (newly_added, switch_active_to, return_to_home) =
+                        apply_bridge_nodes_refresh(
+                            &mut self.connected_nodes,
+                            &mut self.missed_scans,
+                            self.active_node_id,
+                            &nodes,
+                            require_i2c_addr_range,
+                        );
+                    for node in &newly_added {
+                        if node.model_number != 0 {
+                            self.barefoc_node_verified = true;
+                            self.bus_probe_state = BusProbeState::BarefocReady;
+                            self.auto_detect_board_for_node(node);
+                        }
+                        self.studio.update_node(node);
+                    }
+                    if let Some(next_id) = switch_active_to {
+                        self.set_active_node(next_id);
+                    } else if return_to_home {
+                        self.mode = AppMode::Connect;
+                    }
+                }
+                UiEvent::ControlTableData { node_id, table } => {
+                    let is_mb = matches!(self.transport_choice, 2 | 3);
+                    let (base, len) = if is_mb {
+                        (bareconfig_core::engine::registers::MB_BOARD_NAME as usize, 16usize)
+                    } else {
+                        (bareconfig_core::engine::registers::REG_BOARD_NAME as usize, 15usize)
+                    };
+                    if let Some(slice) = table.get(base..base + len) {
+                        if let Some(name) =
+                            bareconfig_core::engine::registers::decode_ascii_board_name(slice)
+                        {
+                            if !name.is_empty() {
+                                if let Some(existing) = self
+                                    .connected_nodes
+                                    .iter_mut()
+                                    .find(|n| n.node_id == node_id)
+                                {
+                                    existing.board_name = name;
+                                }
+                            }
+                        }
+                    }
                     self.studio.update_control_table(table);
+                }
+                UiEvent::RegisterValue {
+                    node_id,
+                    address,
+                    data,
+                } => {
+                    let name_base = if matches!(self.transport_choice, 2 | 3) {
+                        bareconfig_core::engine::registers::MB_BOARD_NAME
+                    } else {
+                        bareconfig_core::engine::registers::REG_BOARD_NAME
+                    };
+                    if address == name_base {
+                        if let Some(name) =
+                            bareconfig_core::engine::registers::decode_ascii_board_name(&data)
+                        {
+                            if !name.is_empty() {
+                                if let Some(existing) = self
+                                    .connected_nodes
+                                    .iter_mut()
+                                    .find(|n| n.node_id == node_id)
+                                {
+                                    existing.board_name = name;
+                                }
+                            }
+                        }
+                    } else if matches!(
+                        address,
+                        bareconfig_core::engine::registers::MB_SENSOR_LUT_FLAGS
+                            | bareconfig_core::engine::registers::MB_SENSOR_LUT_LEN
+                            | bareconfig_core::engine::registers::MB_SENSOR_LUT_RAW
+                            | bareconfig_core::engine::registers::MB_SENSOR_LUT_MECH
+                            | bareconfig_core::engine::registers::MB_RAW_ANGLE
+                            | bareconfig_core::engine::registers::MB_SENSOR_ANGLE
+                    ) {
+                        self.studio
+                            .calibration
+                            .handle_lut_register_value(address, &data, &self.worker);
+                    }
                 }
                 UiEvent::AlignmentComplete {
                     success,
@@ -1261,6 +1488,106 @@ impl App for BareconfigApp {
                     };
                     self.studio.calibration.auto_calib_last_report = Some(report);
                 }
+                UiEvent::Calib2DStatus {
+                    node_id,
+                    state,
+                    progress,
+                    rays_done,
+                    alpha_rad,
+                    beta_rad,
+                } => {
+                    let cal = &mut self.studio.calibration;
+                    if node_id == cal.active_node_id || cal.calib_2d_running {
+                        cal.calib_2d_state = state;
+                        cal.calib_2d_progress = progress.clamp(0.0, 1.0);
+                        cal.calib_2d_rays_done = rays_done;
+                        cal.calib_2d_live_alpha_rad = alpha_rad;
+                        cal.calib_2d_live_beta_rad = beta_rad;
+                        if state != 0 || cal.calib_2d_running {
+                            let pt = [alpha_rad.to_degrees() as f64, beta_rad.to_degrees() as f64];
+                            let push = cal
+                                .calib_2d_trail_deg
+                                .last()
+                                .map(|prev| {
+                                    (pt[0] - prev[0]).abs() > 0.05 || (pt[1] - prev[1]).abs() > 0.05
+                                })
+                                .unwrap_or(true);
+                            if push && pt[0].is_finite() && pt[1].is_finite() {
+                                if cal.calib_2d_trail_deg.len() >= 512 {
+                                    cal.calib_2d_trail_deg.remove(0);
+                                }
+                                cal.calib_2d_trail_deg.push(pt);
+                            }
+                        }
+                        cal.calib_2d_running = state != 0;
+                        cal.calib_2d_status = if state == 0 && (progress >= 0.99 || rays_done >= 16) {
+                            "2-DOF calibration finished — reading BoundaryLut2D...".to_string()
+                        } else if state == 0 {
+                            "Idle".to_string()
+                        } else {
+                            format!("Running (state {state}) · ray {rays_done}/16 · {:.0}%", (progress * 100.0).clamp(0.0, 100.0))
+                        };
+                    }
+                }
+                UiEvent::BoundaryLut2DData {
+                    node_id,
+                    enabled,
+                    center_alpha_rad,
+                    center_beta_rad,
+                    margin_rad,
+                    radii_rad,
+                } => {
+                    let cal = &mut self.studio.calibration;
+                    if node_id == cal.active_node_id || !cal.calib_2d_has_result {
+                        let is_final = !cal.calib_2d_running || cal.calib_2d_state == 0;
+                        cal.calib_2d_has_result = true;
+                        cal.calib_2d_center_rad = [center_alpha_rad, center_beta_rad];
+                        cal.calib_2d_radii_rad = radii_rad;
+                        if is_final {
+                            cal.calib_2d_running = false;
+                            cal.calib_2d_boundary_enabled = enabled;
+                            cal.calib_2d_margin_deg = margin_rad.to_degrees().max(0.0);
+                            let min_r = radii_rad.iter().copied().fold(f32::INFINITY, f32::min).to_degrees();
+                            let max_r = radii_rad.iter().copied().fold(0.0f32, f32::max).to_degrees();
+                            cal.calib_2d_status = format!(
+                                "Boundary loaded ({}) · radius {:.1}°–{:.1}° · margin {:.1}°",
+                                if enabled { "enabled" } else { "disabled" },
+                                if min_r.is_finite() { min_r } else { 0.0 },
+                                max_r,
+                                cal.calib_2d_margin_deg,
+                            );
+                        }
+                    }
+                }
+                UiEvent::JointConfigLoaded {
+                    node_id,
+                    coupling_mask,
+                    sensor_map,
+                    joint_names,
+                    num_motors,
+                } => {
+                    if node_id == self.active_node_id {
+                        self.studio.joints.apply_live_joint_config(
+                            node_id,
+                            coupling_mask,
+                            sensor_map,
+                            joint_names,
+                            num_motors,
+                        );
+                        // Sync CalibrationState motor enable flags to match the live
+                        // coupled/configured joints instead of leaving all PCB ports enabled.
+                        if coupling_mask != 0 || self.studio.joints.joints.iter().any(|j| !j.name.is_empty()) {
+                            for m in &mut self.studio.calibration.motors {
+                                let used = self.studio.joints.joints.iter().any(|j| {
+                                    j.motor_a == m.slot
+                                        || (matches!(j.dof, crate::studio::joints::JointDof::TwoDof)
+                                            && j.motor_b == m.slot)
+                                });
+                                m.enabled = used;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1296,6 +1623,16 @@ impl App for BareconfigApp {
             )
             .show(ui, |ui| {
                 ui.set_min_height(32.0);
+                let on_home = self.mode == AppMode::Connect;
+                let is_hex_bus = matches!(self.transport_choice, 2 | 3 | 4);
+                let mut clicked_node: Option<u8> = None;
+                let right_w_id = egui::Id::new("top_bar_right_controls_w");
+                let prev_right_w: f32 = ui
+                    .ctx()
+                    .data(|d| d.get_temp(right_w_id).unwrap_or(104.0));
+                let total_row_w = ui.available_width();
+                let mut split_idx = self.connected_nodes.len();
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -1319,7 +1656,6 @@ impl App for BareconfigApp {
                         self.mode = AppMode::Connect;
                     }
 
-                    let on_home = self.mode == AppMode::Connect;
                     let home_fill = if on_home {
                         self.theme.primary().linear_multiply(0.14)
                     } else {
@@ -1358,165 +1694,173 @@ impl App for BareconfigApp {
                         self.mode = AppMode::Connect;
                     }
 
-                    // Connected Board Tabs (browser-tab style, name only with address in tooltip)
+                    // Dynamic Row 1 Board Tabs: fill available space between Home and
+                    // right-aligned controls; remaining boards wrap into rows below.
                     if node_ready && !self.connected_nodes.is_empty() {
-                        let is_hex_bus = matches!(self.transport_choice, 2 | 3 | 4);
-                        let mut clicked_node: Option<u8> = None;
-                        ui.separator();
+                        let used_left = (ui.cursor().left() - ui.max_rect().left()).max(0.0);
+                        // Leave a tight 8 px gap between the last Row 1 tab and the E-STOP button.
+                        let mut budget = (total_row_w - used_left - prev_right_w - 8.0).max(0.0);
+                        let font_id = egui::FontId::proportional(12.0);
+                        let mut fit = 0usize;
                         for node in &self.connected_nodes {
-                            let is_active =
-                                !on_home && node.node_id == self.active_node_id;
                             let name = node.display_name(is_hex_bus);
-                            let addr = bareconfig_core::engine::worker::format_node_label(
-                                self.transport_choice,
-                                node.node_id,
-                            );
-                            let fill = if is_active {
-                                self.theme.primary().linear_multiply(0.14)
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(name, font_id.clone(), Color32::WHITE)
+                                .size()
+                                .x;
+                            // dot(10) + text + button pad(~8) + close '×'(~12) + gap(6)
+                            let est_w = text_w + 36.0;
+                            if est_w <= budget {
+                                budget -= est_w;
+                                fit += 1;
                             } else {
-                                Color32::TRANSPARENT
-                            };
-                            let text_color = if is_active {
-                                self.theme.primary()
-                            } else {
-                                self.theme.base_content()
-                            };
-                            let tab_resp = ui
-                                .horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-                                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-                                    ui.painter().circle_filled(dot_rect.center(), 3.2, text_color);
-                                    let r = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(name.as_str())
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(text_color),
-                                            )
-                                            .fill(fill)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(5)),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{name} ({addr} · Model 0x{:04X})",
-                                            node.model_number
-                                        ));
-                                    let close_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(self.theme.text_muted()),
-                                            )
-                                            .fill(fill)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(4)),
-                                        )
-                                        .on_hover_text(if self.connected_nodes.len() > 1 {
-                                            "Disconnect bridge (all shared boards)"
-                                        } else {
-                                            "Disconnect board"
-                                        });
-                                    if close_resp.clicked() {
-                                        self.disconnect_confirm_open = true;
-                                    }
-                                    r
-                                })
-                                .inner;
-                            if is_active {
-                                let r = tab_resp.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(r.left() + 4.0, r.bottom() + 2.0),
-                                        Pos2::new(r.right() - 4.0, r.bottom() + 2.0),
-                                    ],
-                                    Stroke::new(2.0, self.theme.primary()),
+                                break;
+                            }
+                        }
+                        split_idx = fit;
+                        if split_idx > 0 {
+                            ui.separator();
+                            for node in &self.connected_nodes[..split_idx] {
+                                let is_active =
+                                    !on_home && node.node_id == self.active_node_id;
+                                let name = node.display_name(is_hex_bus);
+                                let addr = bareconfig_core::engine::worker::format_node_label(
+                                    self.transport_choice,
+                                    node.node_id,
                                 );
+                                let fill = if is_active {
+                                    self.theme.primary().linear_multiply(0.14)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let text_color = if is_active {
+                                    self.theme.primary()
+                                } else {
+                                    self.theme.base_content()
+                                };
+                                let tab_resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(10.0, 14.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.2,
+                                            text_color,
+                                        );
+                                        let r = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(name.as_str())
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(text_color),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(5)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{name} ({addr} · Model 0x{:04X})",
+                                                node.model_number
+                                            ));
+                                        let close_resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(self.theme.text_muted()),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .on_hover_text(if self.connected_nodes.len() > 1 {
+                                                "Disconnect bridge (all shared boards)"
+                                            } else {
+                                                "Disconnect board"
+                                            });
+                                        if close_resp.clicked() {
+                                            self.disconnect_confirm_open = true;
+                                        }
+                                        r
+                                    })
+                                    .inner;
+                                if is_active {
+                                    let r = tab_resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(r.left() + 4.0, r.bottom() + 2.0),
+                                            Pos2::new(r.right() - 4.0, r.bottom() + 2.0),
+                                        ],
+                                        Stroke::new(2.0, self.theme.primary()),
+                                    );
+                                }
+                                if tab_resp.clicked() {
+                                    clicked_node = Some(node.node_id);
+                                }
                             }
-                            if tab_resp.clicked() {
-                                clicked_node = Some(node.node_id);
-                            }
-                        }
-                        if let Some(new_id) = clicked_node {
-                            if new_id != self.active_node_id {
-                                self.studio.stop_all_open_loop(&self.worker);
-                                self.set_active_node(new_id);
-                            }
-                            if on_home {
-                                self.mode = self.last_board_mode;
-                            }
-                        }
-                    }
-
-                    // Zone 2: Live Telemetry (progressive disclosure so right-side controls never clip)
-                    if self.mode != AppMode::Connect && node_ready && viewport_w >= 1080.0 {
-                        ui.separator();
-
-                        let (dial_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        let painter = ui.painter();
-                        let c = dial_rect.center();
-                        painter.circle_stroke(c, 8.5, Stroke::new(1.3, self.theme.base_300()));
-                        let tip = Pos2::new(
-                            c.x + 7.5 * self.studio.hero_angle_rad.cos(),
-                            c.y + 7.5 * self.studio.hero_angle_rad.sin(),
-                        );
-                        painter.line_segment([c, tip], Stroke::new(2.0, self.theme.accent_barefoc()));
-
-                        let deg = self.studio.hero_angle_rad.to_degrees().rem_euclid(360.0);
-                        let rpm = (self.studio.hero_velocity_rad_s * 60.0) / (2.0 * PI);
-                        ui.label(
-                            RichText::new(format!("{deg:5.1}°"))
-                                .monospace()
-                                .size(11.5)
-                                .strong()
-                                .color(self.theme.base_content()),
-                        );
-                        ui.label(
-                            RichText::new(format!("{rpm:4.0} RPM"))
-                                .monospace()
-                                .size(11.0)
-                                .color(self.theme.base_content()),
-                        );
-
-                        if viewport_w >= 1220.0 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "· Iq {:+.2}A · {:.1}V · {:.0}°C",
-                                    self.studio.hero_iq,
-                                    self.studio.hero_bus_voltage,
-                                    self.studio.hero_temp_c
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(self.theme.text_muted()),
-                            );
                         }
                     }
 
                     // Zone 3 (Right-aligned): Utilities + Connection + ARMED + E-STOP
+                    let mut measured_right_w = prev_right_w;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let right_edge = ui.max_rect().right();
+                        let mut left_most = right_edge;
 
                         // Theme cycle
-                        let theme_img = egui::Image::new(icons::icon(self.theme_pref.icon_name()))
-                            .fit_to_exact_size(Vec2::splat(15.0))
-                            .tint(self.theme.base_content());
-                        let theme_btn = egui::Button::image(theme_img)
-                            .fill(self.theme.base_100())
-                            .stroke(Stroke::new(1.0, self.theme.base_300()))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::splat(28.0));
-                        if ui
+                        let theme_btn = icons::icon_button(
+                            self.theme_pref.icon_name(),
+                            15.0,
+                            self.theme.base_content(),
+                        )
+                        .fill(self.theme.base_100())
+                        .stroke(Stroke::new(1.0, self.theme.base_300()))
+                        .corner_radius(CornerRadius::same(6));
+                        let theme_r = ui
                             .add(theme_btn)
-                            .on_hover_text(self.theme_pref.tooltip())
-                            .clicked()
-                        {
+                            .on_hover_text(self.theme_pref.tooltip());
+                        left_most = left_most.min(theme_r.rect.left());
+                        if theme_r.clicked() {
                             self.theme_pref.cycle();
                             let sys_dark = ctx.system_theme() != Some(egui::Theme::Light);
                             self.theme = self.theme_pref.resolve(sys_dark);
                             ctx.set_visuals(self.theme.visuals());
+                        }
+
+                        // Follow toggle: auto-navigate GUI to live MCP agent write/action calls
+                        let (follow_fill, follow_stroke, follow_fg) = if self.follow_agent {
+                            (
+                                self.theme.primary().gamma_multiply(0.22),
+                                Stroke::new(1.0, self.theme.primary()),
+                                self.theme.primary(),
+                            )
+                        } else {
+                            (
+                                self.theme.base_100(),
+                                Stroke::new(1.0, self.theme.base_300()),
+                                self.theme.text_muted(),
+                            )
+                        };
+                        let follow_btn = icons::icon_button("robot", 16.0, follow_fg)
+                            .fill(follow_fill)
+                            .stroke(follow_stroke)
+                            .corner_radius(CornerRadius::same(6));
+                        let follow_tip = if self.follow_agent {
+                            "Following live MCP agent actions (click to pause auto-navigation)"
+                        } else {
+                            "Auto-navigation paused (click to follow live MCP agent actions)"
+                        };
+                        let follow_r = ui.add(follow_btn).on_hover_text(follow_tip);
+                        left_most = left_most.min(follow_r.rect.left());
+                        if follow_r.clicked() {
+                            self.follow_agent = !self.follow_agent;
                         }
 
                         // Connection control: when connected, disconnecting is done via the tab × button.
@@ -1542,43 +1886,157 @@ impl App for BareconfigApp {
 
                         // Universal E-STOP ALL (always reachable in Top Bar whenever connected)
                         if node_ready {
-                            let estop_all_btn = egui::Button::new(
-                                RichText::new("E-STOP ALL")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(self.theme.error_content()),
-                            )
-                            .fill(self.theme.error())
-                            .stroke(Stroke::new(1.0, self.theme.error()))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui
-                                .add_sized([88.0, 28.0], estop_all_btn)
-                                .on_hover_text("Emergency stop ALL connected boards immediately")
-                                .clicked()
-                            {
-                                self.studio.trigger_emergency_stop(&self.worker);
-                                for n in &self.connected_nodes {
-                                    self.worker.send(WorkerCommand::SetGoalVelocity {
-                                        node_id: n.node_id,
-                                        velocity: 0.0,
-                                    });
-                                    self.worker.send(WorkerCommand::SetGoalCurrent {
-                                        node_id: n.node_id,
-                                        current: 0.0,
-                                    });
-                                    self.worker.send(WorkerCommand::SetGoalVoltage {
-                                        node_id: n.node_id,
-                                        voltage: 0.0,
-                                    });
-                                    self.worker.send(WorkerCommand::SetTorqueEnable {
-                                        node_id: n.node_id,
-                                        enable: false,
-                                    });
-                                }
+                            let estop_all_btn =
+                                icons::icon_button("skull", 16.0, self.theme.error_content())
+                                    .fill(self.theme.error())
+                                    .stroke(Stroke::new(1.0, self.theme.error()))
+                                    .corner_radius(CornerRadius::same(6));
+                            let estop_r = ui.add(estop_all_btn).on_hover_text(
+                                "E-STOP ALL — Emergency stop ALL connected boards immediately",
+                            );
+                            left_most = left_most.min(estop_r.rect.left());
+                            if estop_r.clicked() {
+                                let node_ids: Vec<u8> =
+                                    self.connected_nodes.iter().map(|n| n.node_id).collect();
+                                self.studio
+                                    .trigger_emergency_stop_all(&self.worker, node_ids);
+                                self.session.emergency_stop(
+                                    "gui",
+                                    None,
+                                    "Operator E-STOP ALL pressed in top bar",
+                                );
                             }
                         }
+                        measured_right_w = (right_edge - left_most).max(0.0);
                     });
+                    ui.ctx().data_mut(|d| d.insert_temp(right_w_id, measured_right_w));
                 });
+
+                // Overflow Board Tabs — only rendered when Row 1 fills up; explicitly
+                // chunked against total_row_w so Row 2, Row 3, ... never clip right.
+                if node_ready && split_idx < self.connected_nodes.len() {
+                    let font_id = egui::FontId::proportional(12.0);
+                    let row_budget = (total_row_w - 8.0).max(120.0);
+                    let mut overflow_rows: Vec<(usize, usize)> = Vec::new();
+                    let mut row_start = split_idx;
+                    let mut row_used = 0.0f32;
+                    for i in split_idx..self.connected_nodes.len() {
+                        let name = self.connected_nodes[i].display_name(is_hex_bus);
+                        let text_w = ui
+                            .painter()
+                            .layout_no_wrap(name, font_id.clone(), Color32::WHITE)
+                            .size()
+                            .x;
+                        let est_w = text_w + 36.0;
+                        if i > row_start && row_used + est_w > row_budget {
+                            overflow_rows.push((row_start, i));
+                            row_start = i;
+                            row_used = est_w;
+                        } else {
+                            row_used += est_w;
+                        }
+                    }
+                    if row_start < self.connected_nodes.len() {
+                        overflow_rows.push((row_start, self.connected_nodes.len()));
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    for (r_idx, (start, end)) in overflow_rows.into_iter().enumerate() {
+                        if r_idx > 0 {
+                            ui.add_space(3.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for node in &self.connected_nodes[start..end] {
+                                let is_active =
+                                    !on_home && node.node_id == self.active_node_id;
+                                let name = node.display_name(is_hex_bus);
+                                let addr = bareconfig_core::engine::worker::format_node_label(
+                                    self.transport_choice,
+                                    node.node_id,
+                                );
+                                let fill = if is_active {
+                                    self.theme.primary().linear_multiply(0.14)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let text_color = if is_active {
+                                    self.theme.primary()
+                                } else {
+                                    self.theme.base_content()
+                                };
+                                let tab_resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                                        ui.painter().circle_filled(dot_rect.center(), 3.2, text_color);
+                                        let r = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(name.as_str())
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(text_color),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(5)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{name} ({addr} · Model 0x{:04X})",
+                                                node.model_number
+                                            ));
+                                        let close_resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(self.theme.text_muted()),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .on_hover_text(if self.connected_nodes.len() > 1 {
+                                                "Disconnect bridge (all shared boards)"
+                                            } else {
+                                                "Disconnect board"
+                                            });
+                                        if close_resp.clicked() {
+                                            self.disconnect_confirm_open = true;
+                                        }
+                                        r
+                                    })
+                                    .inner;
+                                if is_active {
+                                    let r = tab_resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(r.left() + 4.0, r.bottom() + 2.0),
+                                            Pos2::new(r.right() - 4.0, r.bottom() + 2.0),
+                                        ],
+                                        Stroke::new(2.0, self.theme.primary()),
+                                    );
+                                }
+                                if tab_resp.clicked() {
+                                    clicked_node = Some(node.node_id);
+                                }
+                            }
+                        });
+                    }
+                }
+                if let Some(new_id) = clicked_node {
+                    if new_id != self.active_node_id {
+                        self.studio.stop_all_open_loop(&self.worker);
+                        self.set_active_node(new_id);
+                    }
+                    if on_home {
+                        self.mode = self.last_board_mode;
+                    }
+                }
             });
 
         // Secondary Active-Board Context Bar (shown only when viewing a board tab, hidden on Home)
@@ -1652,7 +2110,7 @@ impl App for BareconfigApp {
                             );
                         }
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let right_resp = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
                             let estop_btn = egui::Button::new(
@@ -2172,14 +2630,20 @@ impl App for BareconfigApp {
                             self.setup.active_page = SetupPage::Flash;
                             self.mode = AppMode::BoardFlash;
                         }
-                        HomeAction::LaunchCalibrate => {
+                        HomeAction::LaunchCalibrate { node_id } => {
+                            if self.active_node_id != node_id {
+                                self.set_active_node(node_id);
+                            }
                             self.mode = AppMode::Calibrate;
                         }
                         HomeAction::LaunchJoints => {
                             self.studio.active_workspace = MotorWorkspace::JointSetup;
                             self.mode = AppMode::DriveTune;
                         }
-                        HomeAction::LaunchStudio => {
+                        HomeAction::LaunchStudio { node_id } => {
+                            if self.active_node_id != node_id {
+                                self.set_active_node(node_id);
+                            }
                             self.studio.active_workspace = MotorWorkspace::Drive;
                             self.mode = AppMode::DriveTune;
                         }
@@ -2244,46 +2708,40 @@ impl App for BareconfigApp {
                         self.render_disconnected_prompt(ui, "Hardware Setup");
                     } else if self.studio.hardware_section == HardwareSection::Communication {
                         let content_w = (ui.available_width() - 4.0).max(260.0);
-                        let mut apply_bus = false;
                         crate::ui_kit::workspace_header(
                             ui,
                             &self.theme,
                             content_w,
                             "link",
                             "Communication",
-                            "Configure the board's host communication interface (UART, I2C/I3C, CAN, or USB).",
+                            "View the board's host communication link and configure sensor bus speed.",
                             None,
-                            |ui| {
-                                let has_bus = self.setup.host_comm.has_enabled_bus();
-                                if crate::ui_kit::primary_button(
-                                    ui,
-                                    &self.theme,
-                                    "Apply Bus & Connect",
-                                    has_bus,
-                                )
-                                .clicked()
-                                {
-                                    apply_bus = true;
-                                }
-                            },
+                            |_| {},
                         );
                         ui.add_space(crate::ui_kit::COL_GAP);
                         let scroll_h = (ui.available_height() - 4.0).max(200.0);
+                        let mut new_sensor_freq_hz: Option<u32> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("hardware_comm_scroll")
                             .auto_shrink([false, false])
                             .max_height(scroll_h)
                             .show(ui, |ui| {
                                 let inner_w = (ui.available_width() - 4.0).max(260.0);
-                                crate::setup::host_comm::render_host_comm(
+                                new_sensor_freq_hz = crate::setup::host_comm::render_host_comm(
                                     ui,
                                     &mut self.setup.host_comm,
                                     &self.theme,
                                     inner_w,
                                 );
                             });
-                        if apply_bus {
-                            self.setup.trigger_apply_bus(&self.worker);
+                        if let Some(freq_hz) = new_sensor_freq_hz {
+                            self.studio.calibration.sensor_bus_freq_hz = freq_hz;
+                            self.studio.calibration.dirty = true;
+                            self.worker.send(WorkerCommand::WriteRegister {
+                                node_id: self.active_node_id,
+                                address: bareconfig_core::engine::registers::MB_SENSOR_BUS_FREQ_HZ,
+                                data: freq_hz.to_le_bytes().to_vec(),
+                            });
                         }
                     } else {
                         let action = self
@@ -2291,16 +2749,13 @@ impl App for BareconfigApp {
                             .render_calibrate_stage(ui, &self.worker, &self.theme);
                         if action == CalibrationAction::ContinueToDrive {
                             match self.studio.hardware_section {
-                                HardwareSection::Drivers => {
-                                    self.studio.hardware_section = HardwareSection::Sensors;
-                                }
-                                HardwareSection::Sensors => {
+                                HardwareSection::Communication => {
                                     self.studio.hardware_section = HardwareSection::Motors;
                                 }
                                 HardwareSection::Motors => {
-                                    self.studio.hardware_section = HardwareSection::Communication;
+                                    self.studio.hardware_section = HardwareSection::Sensors;
                                 }
-                                HardwareSection::Communication => {
+                                HardwareSection::Sensors => {
                                     self.studio.active_workspace = MotorWorkspace::JointSetup;
                                     self.mode = AppMode::DriveTune;
                                 }
@@ -2326,15 +2781,100 @@ impl App for BareconfigApp {
         if self.webserial_scanning || self.github_syncing {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if self.is_connected {
-            let on_sensor_or_driver_page = self.mode == AppMode::Calibrate
+            let on_sensor_or_comm_page = self.mode == AppMode::Calibrate
                 && matches!(
                     self.studio.hardware_section,
-                    HardwareSection::Drivers | HardwareSection::Sensors
+                    HardwareSection::Communication | HardwareSection::Sensors
                 );
-            let repaint_ms = if on_sensor_or_driver_page { 200 } else { 50 };
+            let repaint_ms = if on_sensor_or_comm_page { 200 } else { 50 };
             ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+        } else if self.mode == AppMode::Connect && self.home.auto_refresh {
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
         }
     }
+}
+
+/// Applies a lightweight background multi-drop bridge scan result using
+/// 3-strike missing-node removal.
+///
+/// - Only adds newly discovered nodes whose `node_id` is in the valid range
+///   (`0x08..=0x77` for I2C/I3C/Passthrough, `1..=0x7F` for CAN/serial).
+/// - Resets `missed_scans[node_id]` to `0` for every node present in `refreshed`.
+/// - Keeps existing nodes' live `board_name` intact (fills only if empty).
+/// - Removes a node only after **3 consecutive missed scans**.
+/// - Returns `(newly_added, switch_active_to, return_to_home)`.
+pub(crate) fn apply_bridge_nodes_refresh(
+    connected_nodes: &mut Vec<DiscoveredNode>,
+    missed_scans: &mut HashMap<u8, u8>,
+    active_node_id: u8,
+    refreshed: &[DiscoveredNode],
+    require_i2c_addr_range: bool,
+) -> (Vec<DiscoveredNode>, Option<u8>, bool) {
+    let is_valid_id = |id: u8| {
+        if require_i2c_addr_range {
+            (0x08..=0x77).contains(&id)
+        } else {
+            id != 0 && id <= 0x7F
+        }
+    };
+
+    let mut seen_ids = Vec::with_capacity(refreshed.len());
+    let mut newly_added = Vec::new();
+    for node in refreshed {
+        if !is_valid_id(node.node_id) {
+            continue;
+        }
+        seen_ids.push(node.node_id);
+        missed_scans.insert(node.node_id, 0);
+        if let Some(existing) = connected_nodes
+            .iter_mut()
+            .find(|n| n.node_id == node.node_id)
+        {
+            if existing.board_name.is_empty() && !node.board_name.is_empty() {
+                existing.board_name = node.board_name.clone();
+            }
+        } else {
+            connected_nodes.push(node.clone());
+            newly_added.push(node.clone());
+        }
+    }
+    if !newly_added.is_empty() {
+        connected_nodes.sort_by_key(|n| n.node_id);
+    }
+
+    let mut removed_active = false;
+    let mut to_remove = Vec::new();
+    for node in connected_nodes.iter() {
+        if !seen_ids.contains(&node.node_id) {
+            let entry = missed_scans.entry(node.node_id).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if *entry >= 3 {
+                to_remove.push(node.node_id);
+            }
+        }
+    }
+
+    if !to_remove.is_empty() {
+        for id in &to_remove {
+            missed_scans.remove(id);
+            if *id == active_node_id {
+                removed_active = true;
+            }
+        }
+        connected_nodes.retain(|n| !to_remove.contains(&n.node_id));
+    }
+
+    let (switch_active_to, return_to_home) = if removed_active {
+        if let Some(first) = connected_nodes.first() {
+            (Some(first.node_id), false)
+        } else {
+            (None, true)
+        }
+    } else {
+        (None, false)
+    };
+
+    (newly_added, switch_active_to, return_to_home)
 }
 
 #[cfg(test)]
@@ -2360,5 +2900,235 @@ mod tests {
         assert!(!is_ready(true, false));
         assert!(!is_ready(false, true));
         assert!(is_ready(true, true));
+    }
+
+    #[test]
+    fn agent_action_destination_maps_writes_and_skips_reads() {
+        // Home
+        for a in ["connect", "disconnect", "scan_nodes", "select_board"] {
+            assert_eq!(agent_action_destination(a), Some(FollowDestination::Home), "{a}");
+        }
+        // Boot & Flash
+        for a in ["flash_firmware", "flash_bootloader"] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Setup(SetupPage::Flash)),
+                "{a}"
+            );
+        }
+        assert_eq!(
+            agent_action_destination("patch_cfg"),
+            Some(FollowDestination::Setup(SetupPage::CfgConfig))
+        );
+        // Hardware Setup
+        for a in ["add_motor", "update_motor", "remove_motor", "run_calibration"] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Hardware(HardwareSection::Motors)),
+                "{a}"
+            );
+        }
+        for a in ["scan_sensors", "configure_sensor", "configure_sensor_bus"] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Hardware(HardwareSection::Sensors)),
+                "{a}"
+            );
+        }
+        // Joints & Drive
+        for a in [
+            "configure_joint",
+            "remove_joint",
+            "home_joint",
+            "abort_homing",
+            "run_2dof_calibration",
+        ] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Studio(MotorWorkspace::JointSetup)),
+                "{a}"
+            );
+        }
+        for a in ["tune_loop", "run_step_benchmark"] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Studio(MotorWorkspace::LoopTuning)),
+                "{a}"
+            );
+        }
+        for a in [
+            "drive_joint",
+            "drive_motion",
+            "drive_open_loop",
+            "set_torque_enable",
+        ] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Studio(MotorWorkspace::Drive)),
+                "{a}"
+            );
+        }
+        // Advanced Tools
+        for a in [
+            "configure_hardware_limits",
+            "save_nvm",
+            "identify_led",
+            "set_identify_led",
+            "reboot_node",
+            "emergency_stop",
+            "clear_estop",
+            "configure_safety_guardrails",
+        ] {
+            assert_eq!(
+                agent_action_destination(a),
+                Some(FollowDestination::Studio(MotorWorkspace::BoardHealth)),
+                "{a}"
+            );
+        }
+        assert_eq!(
+            agent_action_destination("write_register"),
+            Some(FollowDestination::Studio(MotorWorkspace::ControlTable))
+        );
+        // Passive read/poll tools must return None
+        for a in [
+            "get_status",
+            "sample_telemetry",
+            "read_register",
+            "read_boundary_lut",
+            "list_boards",
+            "list_joints",
+            "list_motors",
+            "list_transports",
+            "get_cfg",
+            "get_board_health",
+            "renew_lease",
+            "validate_cfg",
+            "check_cfg_pins",
+        ] {
+            assert_eq!(agent_action_destination(a), None, "{a}");
+        }
+    }
+
+    fn make_test_node(node_id: u8, board_name: &str) -> DiscoveredNode {
+        DiscoveredNode {
+            node_id,
+            model_number: 0x0503,
+            fw_version: 1,
+            uid: [0u8; 12],
+            board_name: board_name.to_string(),
+        }
+    }
+
+    #[test]
+    fn bridge_refresh_three_strike_removal_and_reset() {
+        let mut nodes = vec![make_test_node(0x20, "Left"), make_test_node(0x30, "Right")];
+        let mut missed = HashMap::new();
+
+        // Miss 1: 0x20 stays
+        let (added, switch, home) = apply_bridge_nodes_refresh(
+            &mut nodes,
+            &mut missed,
+            0x20,
+            &[make_test_node(0x30, "")],
+            true,
+        );
+        assert!(added.is_empty());
+        assert_eq!(switch, None);
+        assert!(!home);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(missed.get(&0x20), Some(&1));
+        assert_eq!(missed.get(&0x30), Some(&0));
+        // Live board name must NOT be overwritten
+        assert_eq!(nodes[1].board_name, "Right");
+
+        // Miss 2: 0x20 still stays
+        let (_, switch, home) = apply_bridge_nodes_refresh(
+            &mut nodes,
+            &mut missed,
+            0x20,
+            &[make_test_node(0x30, "Stale")],
+            true,
+        );
+        assert_eq!(switch, None);
+        assert!(!home);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(missed.get(&0x20), Some(&2));
+        assert_eq!(nodes[1].board_name, "Right");
+
+        // Recovery before strike 3 resets miss count to 0
+        let (_, switch, home) = apply_bridge_nodes_refresh(
+            &mut nodes,
+            &mut missed,
+            0x20,
+            &[make_test_node(0x20, ""), make_test_node(0x30, "")],
+            true,
+        );
+        assert_eq!(switch, None);
+        assert!(!home);
+        assert_eq!(missed.get(&0x20), Some(&0));
+        assert_eq!(nodes[0].board_name, "Left");
+
+        // Three consecutive misses remove active 0x20 and switch to 0x30
+        for strike in 1..=2 {
+            let (_, switch, home) = apply_bridge_nodes_refresh(
+                &mut nodes,
+                &mut missed,
+                0x20,
+                &[make_test_node(0x30, "")],
+                true,
+            );
+            assert_eq!(missed.get(&0x20), Some(&strike));
+            assert_eq!(nodes.len(), 2);
+            assert_eq!(switch, None);
+            assert!(!home);
+        }
+        let (_, switch, home) = apply_bridge_nodes_refresh(
+            &mut nodes,
+            &mut missed,
+            0x20,
+            &[make_test_node(0x30, "")],
+            true,
+        );
+        assert_eq!(nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(), vec![0x30]);
+        assert_eq!(missed.get(&0x20), None);
+        assert_eq!(switch, Some(0x30));
+        assert!(!home);
+
+        // Removing the last remaining node returns to Home
+        for _ in 0..2 {
+            let (_, switch, home) =
+                apply_bridge_nodes_refresh(&mut nodes, &mut missed, 0x30, &[], true);
+            assert_eq!(switch, None);
+            assert!(!home);
+            assert_eq!(nodes.len(), 1);
+        }
+        let (_, switch, home) =
+            apply_bridge_nodes_refresh(&mut nodes, &mut missed, 0x30, &[], true);
+        assert!(nodes.is_empty());
+        assert_eq!(switch, None);
+        assert!(home);
+    }
+
+    #[test]
+    fn bridge_refresh_ignores_stray_i2c_addresses() {
+        let mut nodes = vec![make_test_node(0x30, "Main")];
+        let mut missed = HashMap::new();
+        let (added, _, _) = apply_bridge_nodes_refresh(
+            &mut nodes,
+            &mut missed,
+            0x30,
+            &[
+                make_test_node(0x00, "Bad0"),
+                make_test_node(0x01, "Bad1"),
+                make_test_node(0x30, ""),
+                make_test_node(0x21, "New"),
+            ],
+            true,
+        );
+        assert_eq!(added.iter().map(|n| n.node_id).collect::<Vec<_>>(), vec![0x21]);
+        assert_eq!(
+            nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+            vec![0x21, 0x30]
+        );
     }
 }

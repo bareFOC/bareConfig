@@ -159,11 +159,20 @@ pub fn execute_flash(req: &FlashRequest) -> Result<FlashReport, String> {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("passthrough flash requires device/endpoint (e.g. serial:///dev/ttyACM0 or udp://host:7779)")?;
                 let timeout = Duration::from_secs(2);
+                let target_node = req.address;
                 if req.request_bootloader {
-                    let _ = bareboot_client::request_bootloader(endpoint, timeout);
+                    if let Some(node) = target_node {
+                        let _ = bareboot_client::request_bootloader_node(endpoint, node, timeout);
+                    } else {
+                        let _ = bareboot_client::request_bootloader(endpoint, timeout);
+                    }
                 }
-                let bus = bareboot_client::open_passthrough(endpoint, timeout)
-                    .map_err(|e| format!("Failed to open passthrough endpoint '{endpoint}': {e}"))?;
+                let bus = if let Some(node) = target_node {
+                    bareboot_client::open_passthrough_node(endpoint, node, timeout)
+                } else {
+                    bareboot_client::open_passthrough(endpoint, timeout)
+                }
+                .map_err(|e| format!("Failed to open passthrough endpoint '{endpoint}': {e}"))?;
                 bareboot_client::run_flash(
                     bus,
                     &bytes,

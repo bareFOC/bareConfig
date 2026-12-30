@@ -97,6 +97,36 @@ pub fn tools() -> Vec<McpTool> {
                 }
             }),
         },
+        McpTool {
+            name: "bareconfig_i2c_proxy".to_string(),
+            description: "Run a safety-gated downstream I2C sensor bus passthrough transaction via MultiBus MB_I2C_PROXY_* (0x03D4..=0x03E3). Motors must be disarmed.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "cmd": { "type": "string", "enum": ["transfer", "write", "read"], "default": "transfer", "description": "Passthrough operation: 'transfer' (write_read), 'write', or 'read'" },
+                    "i2c_addr": { "type": "integer", "minimum": 8, "maximum": 127, "description": "7-bit downstream I2C address (0x08..=0x7F)" },
+                    "reg": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Sensor register byte (for transfer/write)" },
+                    "len": { "type": "integer", "minimum": 0, "maximum": 8, "default": 1, "description": "Payload length (0..=8)" },
+                    "data": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "description": "Optional TX bytes for 'write'" }
+                },
+                "required": ["i2c_addr"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_set_zero".to_string(),
+            description: "Zero the selected motor via MultiBus MB_SET_ZERO_CMD (0x03E4): 'manual' captures current linearized angle (shifting valid soft limits), 'midpoint' centers zero and soft limits symmetrically.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "motor_slot": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0-based motor slot index (0..3)" },
+                    "mode": { "type": "string", "enum": ["manual", "midpoint"], "description": "'manual' (Set Zero Here) or 'midpoint' (Center Between Limits)" },
+                    "save_nvm": { "type": "boolean", "default": false, "description": "If true, commit updated zero/limits to Flash NVM immediately" }
+                },
+                "required": ["motor_slot", "mode"]
+            }),
+        },
     ]
 }
 
@@ -270,6 +300,91 @@ pub fn dispatch(
                     "bank": session.motor_bank_snapshot(),
                 }))),
                 Err(e) => Some(ToolCallResult::err_json("SENSOR_BUS_FAILED", e, None)),
+            }
+        }
+        "bareconfig_i2c_proxy" => {
+            let Some(i2c_addr) = args
+                .get("i2c_addr")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+            else {
+                return Some(ToolCallResult::err_json(
+                    "INVALID_ARGUMENT",
+                    "Missing integer 'i2c_addr' (0x08..=0x7F)",
+                    None,
+                ));
+            };
+            let cmd = args
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("transfer");
+            let reg = args.get("reg").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            let len = args.get("len").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let tx_data: Option<Vec<u8>> = args.get("data").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect()
+                })
+            });
+            match session.i2c_proxy(
+                actor,
+                node_id,
+                cmd,
+                i2c_addr,
+                reg,
+                len,
+                tx_data.as_deref(),
+            ) {
+                Ok(result) => Some(ToolCallResult::ok_json(&json!({
+                    "ok": result.ok,
+                    "result": result,
+                }))),
+                Err(e) => Some(ToolCallResult::err_json("I2C_PROXY_FAILED", e, None)),
+            }
+        }
+        "bareconfig_set_zero" => {
+            let Some(motor_slot) = args
+                .get("motor_slot")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+            else {
+                return Some(ToolCallResult::err_json(
+                    "INVALID_ARGUMENT",
+                    "Missing required integer parameter 'motor_slot' (0..=3)",
+                    None,
+                ));
+            };
+            let mode_str = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mode_code = match mode_str.as_str() {
+                "manual" => bareconfig_core::engine::registers::CMD_SET_ZERO_MANUAL,
+                "midpoint" => bareconfig_core::engine::registers::CMD_SET_ZERO_MIDPOINT,
+                _ => {
+                    return Some(ToolCallResult::err_json(
+                        "INVALID_ARGUMENT",
+                        "Invalid 'mode': expected 'manual' or 'midpoint'",
+                        None,
+                    ));
+                }
+            };
+            let save_nvm = args
+                .get("save_nvm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match session.set_zero_position(actor, node_id, motor_slot, mode_code, save_nvm) {
+                Ok(mode_label) => Some(ToolCallResult::ok_json(&json!({
+                    "ok": true,
+                    "node_id": node_id.unwrap_or_else(|| session.active_node_id()),
+                    "motor_slot": motor_slot,
+                    "mode": mode_label,
+                    "save_nvm": save_nvm,
+                }))),
+                Err(e) => Some(ToolCallResult::err_json("SET_ZERO_FAILED", e, None)),
             }
         }
         _ => None,

@@ -13,6 +13,42 @@ pub enum JointKind {
     Parallel3Dof,
 }
 
+/// Canonical 2-DOF coupling bitmask table matching
+/// `barefoc_core::control_table::table::COUPLING_PAIRS`.
+pub const COUPLING_PAIRS: [(u8, usize, usize); 6] = [
+    (0x01, 0, 1),
+    (0x02, 2, 3),
+    (0x04, 1, 2),
+    (0x08, 0, 2),
+    (0x10, 0, 3),
+    (0x20, 1, 3),
+];
+
+/// Resolve the `MB_COUPLING_MASK` bit for an unordered 2-DOF motor slot pair `(motor_a, motor_b)`.
+pub fn coupling_mask_for_pair(motor_a: usize, motor_b: usize) -> Option<u8> {
+    COUPLING_PAIRS.iter().find_map(|&(bit, a, b)| {
+        if (motor_a == a && motor_b == b) || (motor_a == b && motor_b == a) {
+            Some(bit)
+        } else {
+            None
+        }
+    })
+}
+
+/// Resolve the primary motor slot inside the first active coupled pair in `MB_COUPLING_MASK`.
+///
+/// Mapping follows [`COUPLING_PAIRS`]:
+/// `0x01 -> 0`, `0x02 -> 2`, `0x04 -> 1`, `0x08 -> 0`, `0x10 -> 0`, `0x20 -> 1`.
+pub fn first_coupled_motor_slot(coupling_mask: u8) -> Option<usize> {
+    COUPLING_PAIRS.iter().find_map(|&(bit, motor_a, _motor_b)| {
+        if (coupling_mask & bit) != 0 {
+            Some(motor_a)
+        } else {
+            None
+        }
+    })
+}
+
 impl JointKind {
     pub fn from_str_name(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -34,12 +70,25 @@ impl JointKind {
         }
     }
 
-    pub fn coupling_mask(self) -> u8 {
+    pub fn coupling_mask_for_slots(self, motor_slots: &[usize]) -> Result<u8, String> {
         match self {
-            Self::Single => 0,
-            Self::Differential => 1,
-            Self::Parallel2Dof => 2,
-            Self::Parallel3Dof => 3,
+            Self::Single => Ok(0),
+            Self::Differential | Self::Parallel2Dof => {
+                if motor_slots.len() != 2 {
+                    return Err(format!(
+                        "Joint kind {:?} requires exactly 2 motor slots to compute coupling_mask, got {}",
+                        self,
+                        motor_slots.len()
+                    ));
+                }
+                coupling_mask_for_pair(motor_slots[0], motor_slots[1]).ok_or_else(|| {
+                    format!(
+                        "Unsupported 2-DOF motor pair ({}, {}). Valid pairs are (0,1), (2,3), (1,2), (0,2), (0,3), (1,3)",
+                        motor_slots[0], motor_slots[1]
+                    )
+                })
+            }
+            Self::Parallel3Dof => Ok(0),
         }
     }
 }
@@ -156,6 +205,7 @@ impl JointService {
         }
 
         let idx = input.index.unwrap_or(self.joints.len());
+        let coupling_mask = input.kind.coupling_mask_for_slots(&input.motor_slots)?;
         let def = JointDefinition {
             index: idx,
             name: input.name,
@@ -184,7 +234,7 @@ impl JointService {
 
         let cmds = vec![WorkerCommand::ApplyJointKinematics {
             node_id,
-            coupling_mask: def.kind.coupling_mask(),
+            coupling_mask,
             sensor_map,
             gear_ratio: def.gear_ratio,
             diff_matrix: def.diff_matrix,
@@ -354,5 +404,83 @@ mod tests {
 
         assert!(js.build_drive_command(1, 0, &[220.0], false).is_err());
         assert!(js.build_drive_command(1, 0, &[45.0], false).is_ok());
+    }
+
+    #[test]
+    fn computes_coupling_mask_from_motor_pair() {
+        assert_eq!(coupling_mask_for_pair(0, 1), Some(0x01));
+        assert_eq!(coupling_mask_for_pair(1, 0), Some(0x01));
+        assert_eq!(coupling_mask_for_pair(2, 3), Some(0x02));
+        assert_eq!(coupling_mask_for_pair(1, 2), Some(0x04));
+        assert_eq!(coupling_mask_for_pair(2, 1), Some(0x04));
+        assert_eq!(coupling_mask_for_pair(0, 2), Some(0x08));
+        assert_eq!(coupling_mask_for_pair(0, 3), Some(0x10));
+        assert_eq!(coupling_mask_for_pair(1, 3), Some(0x20));
+        assert_eq!(coupling_mask_for_pair(1, 1), None);
+        assert_eq!(coupling_mask_for_pair(0, 4), None);
+
+        let mut js = JointService::default();
+        let (_, cmds_12) = js
+            .configure_joint(
+                0x26,
+                4,
+                JointConfigInput {
+                    index: None,
+                    name: "TorsoDiff".to_string(),
+                    kind: JointKind::Differential,
+                    motor_slots: vec![1, 2],
+                    gear_ratio: 1.0,
+                    diff_matrix: None,
+                    linkage_lengths_mm: None,
+                    soft_min_deg: -45.0,
+                    soft_max_deg: 45.0,
+                    homing_offset_rad: 0.0,
+                },
+            )
+            .unwrap();
+        match &cmds_12[0] {
+            WorkerCommand::ApplyJointKinematics { coupling_mask, .. } => {
+                assert_eq!(*coupling_mask, 0x04);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mut js2 = JointService::default();
+        let (_, cmds_01) = js2
+            .configure_joint(
+                0x26,
+                4,
+                JointConfigInput {
+                    index: None,
+                    name: "WristDiff".to_string(),
+                    kind: JointKind::Differential,
+                    motor_slots: vec![0, 1],
+                    gear_ratio: 1.0,
+                    diff_matrix: None,
+                    linkage_lengths_mm: None,
+                    soft_min_deg: -45.0,
+                    soft_max_deg: 45.0,
+                    homing_offset_rad: 0.0,
+                },
+            )
+            .unwrap();
+        match &cmds_01[0] {
+            WorkerCommand::ApplyJointKinematics { coupling_mask, .. } => {
+                assert_eq!(*coupling_mask, 0x01);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_coupled_motor_slot_matches_coupling_pairs() {
+        assert_eq!(first_coupled_motor_slot(0x00), None);
+        assert_eq!(first_coupled_motor_slot(0x01), Some(0));
+        assert_eq!(first_coupled_motor_slot(0x02), Some(2));
+        assert_eq!(first_coupled_motor_slot(0x04), Some(1));
+        assert_eq!(first_coupled_motor_slot(0x08), Some(0));
+        assert_eq!(first_coupled_motor_slot(0x10), Some(0));
+        assert_eq!(first_coupled_motor_slot(0x20), Some(1));
+        assert_eq!(first_coupled_motor_slot(0xC0), None);
     }
 }

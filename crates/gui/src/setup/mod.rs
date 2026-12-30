@@ -130,18 +130,40 @@ impl SetupState {
                                 comm.scl_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
                                 comm.sda_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
                             ),
-                            "uart-multibus" => (
-                                comm.down_pin.as_ref().or(comm.tx_pin.as_ref()).map(|p| p.to_klipper_string()).unwrap_or_default(),
-                                comm.up_pin.as_ref().or(comm.rx_pin.as_ref()).map(|p| p.to_klipper_string()).unwrap_or_default(),
+                            "spi" => (
+                                comm.sck_pin.as_ref().map(|p| format!("SCK {}", p.to_klipper_string())).unwrap_or_default(),
+                                format!(
+                                    "MISO {} / MOSI {}",
+                                    comm.miso_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_else(|| "—".to_string()),
+                                    comm.mosi_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_else(|| "—".to_string()),
+                                ),
+                            ),
+                            "uart-single-wire" if comm.data_pin.is_some() => (
+                                comm.data_pin.as_ref().map(|p| format!("DATA {}", p.to_klipper_string())).unwrap_or_default(),
+                                String::new(),
+                            ),
+                            "uart-multibus" | "uart-single-wire" | "rs485" => (
+                                comm.tx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
+                                comm.rx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
                             ),
                             _ => (
                                 comm.tx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
                                 comm.rx_pin.as_ref().map(|p| p.to_klipper_string()).unwrap_or_default(),
                             ),
                         };
+                        let role = if comm.bootloader {
+                            host_comm::BusRole::Host
+                        } else {
+                            match comm.role.to_ascii_lowercase().as_str() {
+                                "master" => host_comm::BusRole::Sensor,
+                                "target" | "both" => host_comm::BusRole::Host,
+                                _ => host_comm::BusRole::Unconfigured,
+                            }
+                        };
                         let default_bitrate = match proto.as_str() {
                             "can" => 1_000_000,
                             "i2c" | "i3c" => 400_000,
+                            "spi" => 1_000_000,
                             _ => 250_000,
                         };
                         let bitrate = comm.bitrate.unwrap_or(default_bitrate);
@@ -161,7 +183,8 @@ impl SetupState {
                             tx_scl_pin,
                             rx_sda_pin,
                             speed_khz,
-                            enabled: true,
+                            enabled: role != host_comm::BusRole::Unconfigured,
+                            role,
                         });
                     }
                     self.host_comm.configured_buses = buses;
@@ -235,6 +258,15 @@ impl SetupState {
                         } else {
                             400
                         };
+                        let role = if comm.bootloader {
+                            host_comm::BusRole::Host
+                        } else {
+                            match comm.role.to_ascii_lowercase().as_str() {
+                                "master" => host_comm::BusRole::Sensor,
+                                "target" | "both" => host_comm::BusRole::Host,
+                                _ => host_comm::BusRole::Unconfigured,
+                            }
+                        };
                         buses.push(host_comm::ConfiguredHostBus {
                             name: name.clone(),
                             protocol: proto,
@@ -246,7 +278,8 @@ impl SetupState {
                             tx_scl_pin,
                             rx_sda_pin,
                             speed_khz,
-                            enabled: true,
+                            enabled: role != host_comm::BusRole::Unconfigured,
+                            role,
                         });
                     }
                     self.host_comm.configured_buses = buses;
@@ -517,13 +550,6 @@ impl SetupState {
                         if ui_kit::primary_button(ui, theme, primary_label, !busy).clicked() {
                             trigger_flash = true;
                         }
-                        if node_verified
-                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true)
-                                .on_hover_text("Firmware is verified — jump to Hardware Setup (Drivers & Sensors)")
-                                .clicked()
-                        {
-                            go_calibrate = true;
-                        }
                         if ui_kit::secondary_button(ui, theme, log_label, true).clicked() {
                             toggle_logs = true;
                         }
@@ -540,8 +566,6 @@ impl SetupState {
                 }
             }
             SetupPage::OverviewBus => {
-                let mut go_calibrate = false;
-
                 ui_kit::workspace_header(
                     ui,
                     theme,
@@ -550,17 +574,8 @@ impl SetupState {
                     "Board Pins",
                     "Verify MCU alternate-function pin routing and safe boot states.",
                     None,
-                    |ui| {
-                        if node_verified
-                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true).clicked()
-                        {
-                            go_calibrate = true;
-                        }
-                    },
+                    |_| {},
                 );
-                if go_calibrate {
-                    action = SetupAction::ContinueToCalibrate;
-                }
             }
             SetupPage::CfgConfig => {
                 let save_label = if self.cfg_editor.dirty {
@@ -596,11 +611,6 @@ impl SetupState {
                         }
                         if ui_kit::secondary_button(ui, theme, "Validate", true).clicked() {
                             do_validate = true;
-                        }
-                        if node_verified
-                            && ui_kit::accent_button(ui, theme, "Hardware Setup ->", true).clicked()
-                        {
-                            go_calibrate = true;
                         }
                     },
                 );
@@ -873,7 +883,7 @@ impl SetupState {
                         theme,
                         content_w,
                         "Bootloader & Runtime Profile Backups",
-                        "Flash Sector 0 Katapult bootloader or export / backup / restore runtime profiles.",
+                        "Flash BareBoot bootloader or export / backup / restore runtime profiles.",
                         |_| {},
                         |ui, _inner_w| {
                             ui.horizontal_wrapped(|ui| {
@@ -883,7 +893,7 @@ impl SetupState {
                                     egui::TextEdit::singleline(&mut self.bootloader_flasher.bootloader_bin)
                                         .desired_width(240.0),
                                 );
-                                if ui_kit::secondary_button(ui, theme, "Flash Bootloader (Sector 0)", true)
+                                if ui_kit::secondary_button(ui, theme, "Flash Bootloader", true)
                                     .clicked()
                                 {
                                     self.show_flash_logs = true;

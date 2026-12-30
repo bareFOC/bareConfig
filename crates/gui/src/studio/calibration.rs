@@ -298,12 +298,41 @@ pub struct LiveSensorChannel {
     /// Optional 3-axis magnetic flux vector (`[Bx, By, Bz]` in mT) for 3D Hall sensors.
     pub mag_xyz_mt: Option<[f32; 3]>,
     pub mag_miss_count: u8,
+    /// TMAG5273 CORDIC angle plane (`0=XY`, `1=YZ`, `2=XZ`).
+    pub angle_plane: u8,
     pub bus_detected: bool,
+    /// 2-bit scan health flag (`SCAN_FLAG_LIVE`, `SCAN_FLAG_ZERO_FIELD`, `SCAN_FLAG_UNRESPONSIVE`).
+    pub scan_health_flags: u8,
     pub crc_errors: u16,
     pub present: bool,
 }
 
+/// High-level sensor health classification displayed on Studio sensor cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorHealthStatus {
+    /// Responding normally with non-zero field/angle readings.
+    Live,
+    /// Detected and responding, but reporting `0.0 mT` / zero-field or a CRC/fault flag.
+    ZeroFieldFault,
+    /// Failed consecutive reads (NACK / bus error) or missing on the latest scan.
+    Unresponsive,
+}
+
 impl LiveSensorChannel {
+    /// Returns the classified [`SensorHealthStatus`] for UI badges and tooltips.
+    pub fn health_status(&self) -> SensorHealthStatus {
+        if !self.bus_detected || self.scan_health_flags == registers::SCAN_FLAG_UNRESPONSIVE {
+            SensorHealthStatus::Unresponsive
+        } else if self.scan_health_flags == registers::SCAN_FLAG_ZERO_FIELD
+            || self.crc_errors > 0
+            || (self.is_3d_hall() && self.mag_xyz_mt.is_some() && self.mag_field_mt <= 0.05)
+        {
+            SensorHealthStatus::ZeroFieldFault
+        } else {
+            SensorHealthStatus::Live
+        }
+    }
+
     /// Returns `true` when this channel is a 3-axis Hall sensor (e.g. TMAG5273 / TLV493D).
     pub fn is_3d_hall(&self) -> bool {
         let lower = self.short_chip.to_ascii_lowercase();
@@ -380,7 +409,9 @@ impl LiveSensorChannel {
             mag_field_mt: mag,
             mag_xyz_mt: None,
             mag_miss_count: 0,
+            angle_plane: 0,
             bus_detected: true,
+            scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
             present: true,
         }
@@ -409,7 +440,9 @@ impl LiveSensorChannel {
             mag_field_mt: 0.0,
             mag_xyz_mt: None,
             mag_miss_count: 0,
+            angle_plane: 0,
             bus_detected: true,
+            scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
             present: false,
         }
@@ -436,7 +469,9 @@ impl LiveSensorChannel {
             mag_field_mt: 40.0,
             mag_xyz_mt: None,
             mag_miss_count: 0,
+            angle_plane: 0,
             bus_detected: true,
+            scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
             present: true,
         }
@@ -545,12 +580,46 @@ pub struct CalibrationState {
     pub auto_calib_status: String,
     pub auto_calib_last_report: Option<bareconfig_core::engine::auto_calib::AutoCalibReport>,
 
+    // 2-DOF Autonomous Workspace Calibration state (MultiBus BoundaryLut2D<16>)
+    pub calib_2d_probe_limit_a: f32,
+    pub calib_2d_sweep_vel_rad_s: f32,
+    pub calib_2d_stall_thresh: f32,
+    pub calib_2d_margin_deg: f32,
+    pub calib_2d_freedrive_mode: bool,
+    pub calib_2d_running: bool,
+    pub calib_2d_state: u8,
+    pub calib_2d_progress: f32,
+    pub calib_2d_rays_done: u8,
+    pub calib_2d_live_alpha_rad: f32,
+    pub calib_2d_live_beta_rad: f32,
+    pub calib_2d_trail_deg: Vec<[f64; 2]>,
+    pub calib_2d_center_rad: [f32; 2],
+    pub calib_2d_radii_rad: [f32; 16],
+    pub calib_2d_boundary_enabled: bool,
+    pub calib_2d_has_result: bool,
+    pub calib_2d_status: String,
+
     // Host-side f64 kinematic model fitting state
     pub kin_temp_sensor_enabled: bool,
     pub kin_samples: Vec<(f64, f64)>,
     pub kin_fit_report: Option<bareconfig_core::engine::kinematics_fit::KinematicFitReport>,
     pub kin_selected_candidate: usize,
     pub kin_fit_status: String,
+
+    // 1D Sensor Linearization LUT state (MultiBus 0x03C0..=0x03CF)
+    pub lut_enabled: bool,
+    pub lut_wrap_2pi: bool,
+    pub lut_len: u8,
+    pub lut_index: u8,
+    pub lut_raw_deg: f32,
+    pub lut_mech_deg: f32,
+    pub lut_live_raw_rad: f32,
+    pub lut_live_lin_rad: f32,
+    pub lut_knots_deg: [(f32, f32); 16],
+    pub lut_knot_valid: [bool; 16],
+    pub lut_pending_read_idx: Option<u8>,
+    pub lut_reading_all: bool,
+    pub lut_status: String,
 }
 
 impl Default for CalibrationState {
@@ -615,11 +684,41 @@ impl Default for CalibrationState {
             auto_calib_stage_label: "Idle".to_string(),
             auto_calib_status: "Ready to run 6-stage auto-calibration".to_string(),
             auto_calib_last_report: None,
+            calib_2d_probe_limit_a: 0.4,
+            calib_2d_sweep_vel_rad_s: 1.5,
+            calib_2d_stall_thresh: 0.05,
+            calib_2d_margin_deg: 5.0,
+            calib_2d_freedrive_mode: false,
+            calib_2d_running: false,
+            calib_2d_state: 0,
+            calib_2d_progress: 0.0,
+            calib_2d_rays_done: 0,
+            calib_2d_live_alpha_rad: 0.0,
+            calib_2d_live_beta_rad: 0.0,
+            calib_2d_trail_deg: Vec::new(),
+            calib_2d_center_rad: [0.0, 0.0],
+            calib_2d_radii_rad: [0.0; 16],
+            calib_2d_boundary_enabled: false,
+            calib_2d_has_result: false,
+            calib_2d_status: "Configure safety limits and start sweep, or read existing boundary.".to_string(),
             kin_temp_sensor_enabled: false,
             kin_samples: Vec::new(),
             kin_fit_report: None,
             kin_selected_candidate: 0,
             kin_fit_status: "Collect samples or run preview sweep to fit kinematic model".to_string(),
+            lut_enabled: false,
+            lut_wrap_2pi: true,
+            lut_len: 0,
+            lut_index: 0,
+            lut_raw_deg: 0.0,
+            lut_mech_deg: 0.0,
+            lut_live_raw_rad: 0.0,
+            lut_live_lin_rad: 0.0,
+            lut_knots_deg: [(0.0, 0.0); 16],
+            lut_knot_valid: [false; 16],
+            lut_pending_read_idx: None,
+            lut_reading_all: false,
+            lut_status: "Click Read LUT to load knots from the active motor slot.".to_string(),
         };
         s.refresh_motor_sensor_labels();
         s
@@ -765,7 +864,9 @@ impl CalibrationState {
                     },
                     mag_xyz_mt: None,
                     mag_miss_count: 0,
+                    angle_plane: 0,
                     bus_detected: true,
+                    scan_health_flags: registers::SCAN_FLAG_LIVE,
                     crc_errors: 0,
                     present: phys,
                 });
@@ -980,11 +1081,28 @@ impl CalibrationState {
             } else {
                 0.0
             };
+            // Sync live firmware-configured sensor type/address for blank-config boards
+            // (e.g. fishyservo-stm32h5) so assigned sensors aren't stuck as Unassigned.
+            if let Some(&live_type) = data.dyn_sensor_types.get(i) {
+                if !s.user_added && !s.cfg_locked && live_type != 0 && live_type != s.sensor_type_id {
+                    s.sensor_type_id = live_type;
+                    if let Some(&addr) = data.dyn_sensor_bus_addrs.get(i) {
+                        if addr != 0 {
+                            s.bus_addr_or_cs = addr;
+                        }
+                    }
+                    s.refresh_labels();
+                }
+            }
             if s.has_physical_encoder() {
                 if let Some(&addr) = data.dyn_sensor_bus_addrs.get(i) {
                     if addr != 0 {
+                        let addr_changed = s.bus_addr_or_cs != addr;
                         s.bus_addr_or_cs = addr;
                         s.present = true;
+                        if addr_changed {
+                            s.refresh_labels();
+                        }
                         if let Some(ref scanned) = data.scanned_sensor_addrs {
                             if !scanned.is_empty() {
                                 s.bus_detected = scanned.contains(&addr);
@@ -993,6 +1111,15 @@ impl CalibrationState {
                             }
                         } else {
                             s.bus_detected = true;
+                        }
+                        if let Some(ref scanned_health) = data.scanned_sensor_health {
+                            if let Some((_, flags)) =
+                                scanned_health.iter().copied().find(|(a, _)| *a == addr)
+                            {
+                                s.scan_health_flags = flags;
+                            } else {
+                                s.scan_health_flags = registers::SCAN_FLAG_LIVE;
+                            }
                         }
                     } else if !s.user_added && !data.dyn_sensor_bus_addrs.is_empty() {
                         s.bus_addr_or_cs = 0;
@@ -1047,6 +1174,8 @@ impl CalibrationState {
                 if !s.cfg_locked {
                     s.sensor_type_id = info.sensor_type_id;
                     s.bus_addr_or_cs = info.bus_addr_or_cs;
+                    s.bus_detected = true;
+                    s.scan_health_flags = info.health_flags;
                     s.refresh_labels();
                 }
             } else {
@@ -1055,6 +1184,8 @@ impl CalibrationState {
                 ch.present = true;
                 ch.sensor_type_id = info.sensor_type_id;
                 ch.bus_addr_or_cs = info.bus_addr_or_cs;
+                ch.bus_detected = true;
+                ch.scan_health_flags = info.health_flags;
                 ch.refresh_labels();
                 self.sensors.push(ch);
             }
@@ -1068,6 +1199,141 @@ impl CalibrationState {
         }
         self.discovered_sensors = discovered;
         self.refresh_motor_sensor_labels();
+    }
+
+    pub fn handle_lut_register_value(
+        &mut self,
+        address: u16,
+        data: &[u8],
+        worker: &WorkerHandles,
+    ) {
+        let node_id = self.active_node_id;
+        match address {
+            registers::MB_SENSOR_LUT_FLAGS if !data.is_empty() => {
+                let flags = data[0];
+                self.lut_enabled = (flags & 0x01) != 0;
+                self.lut_wrap_2pi = (flags & 0x02) != 0;
+            }
+            registers::MB_SENSOR_LUT_LEN if !data.is_empty() => {
+                let len = data[0].min(16);
+                self.lut_len = len;
+                if self.lut_reading_all {
+                    self.lut_knot_valid = [false; 16];
+                    if len == 0 {
+                        self.lut_reading_all = false;
+                        self.lut_pending_read_idx = None;
+                        self.lut_status = "LUT is empty (0/16 knots).".to_string();
+                    } else {
+                        self.lut_pending_read_idx = Some(0);
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_INDEX,
+                            data: vec![0],
+                        });
+                        worker.send(WorkerCommand::ReadRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_RAW,
+                            len: 4,
+                        });
+                        worker.send(WorkerCommand::ReadRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_MECH,
+                            len: 4,
+                        });
+                    }
+                }
+            }
+            registers::MB_SENSOR_LUT_RAW if data.len() >= 4 => {
+                let raw_rad = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                let raw_deg = raw_rad.to_degrees();
+                if let Some(idx) = self.lut_pending_read_idx {
+                    if (idx as usize) < 16 {
+                        self.lut_knots_deg[idx as usize].0 = raw_deg;
+                    }
+                } else {
+                    self.lut_raw_deg = raw_deg;
+                }
+            }
+            registers::MB_SENSOR_LUT_MECH if data.len() >= 4 => {
+                let mech_rad = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                let mech_deg = mech_rad.to_degrees();
+                if let Some(idx) = self.lut_pending_read_idx {
+                    if (idx as usize) < 16 {
+                        self.lut_knots_deg[idx as usize].1 = mech_deg;
+                        self.lut_knot_valid[idx as usize] = true;
+                    }
+                    let next = idx + 1;
+                    if self.lut_reading_all && next < self.lut_len.min(16) {
+                        self.lut_pending_read_idx = Some(next);
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_INDEX,
+                            data: vec![next],
+                        });
+                        worker.send(WorkerCommand::ReadRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_RAW,
+                            len: 4,
+                        });
+                        worker.send(WorkerCommand::ReadRegister {
+                            node_id,
+                            address: registers::MB_SENSOR_LUT_MECH,
+                            len: 4,
+                        });
+                    } else {
+                        self.lut_reading_all = false;
+                        self.lut_pending_read_idx = None;
+                        self.lut_status = format!(
+                            "Loaded {}/16 knots · {}",
+                            self.lut_len,
+                            if self.lut_enabled { "Enabled" } else { "Disabled" }
+                        );
+                    }
+                } else {
+                    self.lut_mech_deg = mech_deg;
+                }
+            }
+            registers::MB_RAW_ANGLE if data.len() >= 4 => {
+                self.lut_live_raw_rad = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            }
+            registers::MB_SENSOR_ANGLE if data.len() >= 4 => {
+                self.lut_live_lin_rad = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn request_lut_refresh(&mut self, worker: &WorkerHandles) {
+        let node_id = self.active_node_id;
+        let motor_slot = self.selected_motor_slot.min(3) as u8;
+        self.lut_reading_all = true;
+        self.lut_pending_read_idx = None;
+        self.lut_status = format!("Reading LUT for M{motor_slot}...");
+        worker.send(WorkerCommand::WriteRegister {
+            node_id,
+            address: registers::MB_MOTOR_SELECT,
+            data: vec![motor_slot],
+        });
+        worker.send(WorkerCommand::ReadRegister {
+            node_id,
+            address: registers::MB_SENSOR_LUT_FLAGS,
+            len: 1,
+        });
+        worker.send(WorkerCommand::ReadRegister {
+            node_id,
+            address: registers::MB_RAW_ANGLE,
+            len: 4,
+        });
+        worker.send(WorkerCommand::ReadRegister {
+            node_id,
+            address: registers::MB_SENSOR_ANGLE,
+            len: 4,
+        });
+        worker.send(WorkerCommand::ReadRegister {
+            node_id,
+            address: registers::MB_SENSOR_LUT_LEN,
+            len: 1,
+        });
     }
 
     pub fn handle_slot_alignment(
@@ -1124,13 +1390,23 @@ impl CalibrationState {
             .collect()
     }
 
-    /// Re-indexes logical motor slot numbers and their MotorBound sensor links after add/remove.
+    /// Returns the `Vec` index of the motor occupying physical slot `phys_slot`.
+    fn motor_pos_by_slot(&self, phys_slot: usize) -> Option<usize> {
+        self.motors.iter().position(|m| m.slot == phys_slot)
+    }
+
+    /// Returns the lowest unused physical motor slot in `0..MAX_LOGICAL_MOTORS`.
+    fn next_free_motor_slot(&self) -> Option<usize> {
+        (0..MAX_LOGICAL_MOTORS).find(|cand| !self.motors.iter().any(|m| m.slot == *cand))
+    }
+
+    /// Synchronizes MotorBound sensor slot labels and selection bounds without
+    /// changing any remaining motor's physical slot index.
     fn reindex_motor_slots(&mut self) {
-        for (idx, m) in self.motors.iter_mut().enumerate() {
-            m.slot = idx;
+        for m in &self.motors {
             if let Some(s_idx) = m.assigned_sensor_slot {
                 if let Some(s) = self.sensors.get_mut(s_idx) {
-                    s.role = SensorRole::MotorBound { motor_slot: idx };
+                    s.role = SensorRole::MotorBound { motor_slot: m.slot };
                 }
             }
         }
@@ -1139,7 +1415,7 @@ impl CalibrationState {
             self.assign_motor_slot = 0;
         } else {
             self.selected_motor_slot = self.selected_motor_slot.min(self.motors.len() - 1);
-            self.assign_motor_slot = self.selected_motor_slot;
+            self.assign_motor_slot = self.motors[self.selected_motor_slot].slot;
         }
         self.refresh_motor_sensor_labels();
     }
@@ -1225,16 +1501,18 @@ impl CalibrationState {
     }
 
     /// Adds a new logical motor of `motor_type` by automatically claiming a compatible
-    /// physical port from `self.driver_pool`.
+    /// physical port from `self.driver_pool` and the lowest free physical slot index.
     pub fn add_motor(&mut self, motor_type: MotorType, worker: &WorkerHandles) -> bool {
+        let Some(phys_slot) = self.next_free_motor_slot() else {
+            return false;
+        };
         let existing = self.active_allocations();
         let Some(alloc) = self.driver_pool.allocate_best_fit(motor_type, &existing) else {
             return false;
         };
 
-        let slot = self.motors.len();
-        let mut m = MotorSlotConfig::default_for(slot);
-        m.name = format!("Motor {}", slot + 1);
+        let mut m = MotorSlotConfig::default_for(phys_slot);
+        m.name = format!("Motor {}", phys_slot + 1);
         m.apply_allocation(alloc.clone(), &self.driver_pool);
         m.pole_pairs = self.default_pole_pairs;
         m.enabled = true;
@@ -1244,49 +1522,47 @@ impl CalibrationState {
         if s_slot < 4 {
             self.slot_supported_masks[s_slot] = 0x7FFF;
         }
-        self.sensors.push(LiveSensorChannel::new_motor_slot(s_slot, slot));
+        self.sensors.push(LiveSensorChannel::new_motor_slot(s_slot, phys_slot));
         m.assigned_sensor_slot = Some(s_slot);
 
         let port_label = alloc.port_label.clone();
-        self.motors.push(m);
-        self.selected_motor_slot = slot;
-        self.assign_motor_slot = slot;
+        let insert_pos = self.motors.partition_point(|existing| existing.slot < phys_slot);
+        self.motors.insert(insert_pos, m);
+        self.selected_motor_slot = insert_pos;
+        self.assign_motor_slot = phys_slot;
         self.dirty = true;
         self.save_status = format!(
-            "Added M{slot} ({} · {port_label})",
+            "Added M{phys_slot} ({} · {port_label})",
             motor_type_short_name(motor_type)
         );
         self.refresh_motor_sensor_labels();
 
         let node_id = self.active_node_id;
-        if let Some(reg_off) = registers::reg_motor_type(slot) {
+        if let Some(reg_off) = registers::reg_motor_type(phys_slot) {
             worker.send(WorkerCommand::WriteRegister {
                 node_id,
                 address: reg_off as u16,
                 data: vec![motor_type as u8],
             });
         }
-        worker.send(WorkerCommand::SetMotorEnabled {
-            node_id,
-            motor_slot: slot,
-            enabled: true,
-        });
+        let max_slot_count = self.motors.iter().map(|m| m.slot + 1).max().unwrap_or(1);
         worker.send(WorkerCommand::ConfigureSimBoard {
-            motor_count: self.motors.len().max(1),
+            motor_count: max_slot_count,
             sensor_count: self.sensors.len().max(1),
         });
         true
     }
 
-    /// Removes the logical motor at `slot`, frees its physical port allocation,
+    /// Removes the logical motor occupying physical slot `phys_slot`, frees its
+    /// physical port allocation without shifting remaining motors' slot indices,
     /// and notifies the controller / simulator.
-    pub fn remove_motor(&mut self, slot: usize, worker: &WorkerHandles) -> bool {
-        if slot >= self.motors.len() {
+    pub fn remove_motor(&mut self, phys_slot: usize, worker: &WorkerHandles) -> bool {
+        let Some(pos) = self.motor_pos_by_slot(phys_slot) else {
             return false;
-        }
+        };
         self.stop_open_loop(worker);
 
-        let removed = self.motors.remove(slot);
+        let removed = self.motors.remove(pos);
         let removed_port = removed.port_label();
         let removed_name = removed.name.clone();
 
@@ -1312,34 +1588,22 @@ impl CalibrationState {
 
         self.reindex_motor_slots();
         self.dirty = true;
-        self.save_status = format!("Removed {removed_name} · freed {removed_port}");
+        self.save_status = format!(
+            "Removed M{} ({removed_name}) · freed {removed_port}",
+            removed.slot
+        );
 
         let node_id = self.active_node_id;
-        for (idx, m) in self.motors.iter().enumerate() {
-            if let Some(reg_off) = registers::reg_motor_type(idx) {
-                worker.send(WorkerCommand::WriteRegister {
-                    node_id,
-                    address: reg_off as u16,
-                    data: vec![m.motor_type as u8],
-                });
-            }
-        }
-        for empty_slot in self.motors.len()..MAX_LOGICAL_MOTORS {
-            if let Some(reg_off) = registers::reg_motor_type(empty_slot) {
-                worker.send(WorkerCommand::WriteRegister {
-                    node_id,
-                    address: reg_off as u16,
-                    data: vec![MotorType::None as u8],
-                });
-            }
-            worker.send(WorkerCommand::SetMotorEnabled {
+        if let Some(reg_off) = registers::reg_motor_type(removed.slot) {
+            worker.send(WorkerCommand::WriteRegister {
                 node_id,
-                motor_slot: empty_slot,
-                enabled: false,
+                address: reg_off as u16,
+                data: vec![MotorType::None as u8],
             });
         }
+        let max_slot_count = self.motors.iter().map(|m| m.slot + 1).max().unwrap_or(1);
         worker.send(WorkerCommand::ConfigureSimBoard {
-            motor_count: self.motors.len().max(1),
+            motor_count: max_slot_count,
             sensor_count: self.sensors.len().max(1),
         });
         true
@@ -1367,12 +1631,13 @@ impl CalibrationState {
         self.motors[slot].apply_allocation(new_alloc, &self.driver_pool);
         self.motors[slot].align_complete = false;
         self.dirty = true;
+        let phys_slot = self.motors[slot].slot;
         self.save_status = format!(
-            "Switched M{slot} to {} ({port_label})",
+            "Switched M{phys_slot} to {} ({port_label})",
             motor_type_short_name(new_type)
         );
 
-        if let Some(reg_off) = registers::reg_motor_type(slot) {
+        if let Some(reg_off) = registers::reg_motor_type(phys_slot) {
             worker.send(WorkerCommand::WriteRegister {
                 node_id: self.active_node_id,
                 address: reg_off as u16,
@@ -1397,13 +1662,9 @@ impl CalibrationState {
 
     pub fn save_board_and_profile(&mut self, worker: &WorkerHandles) {
         let node_id = self.active_node_id;
-        for (slot, m) in self.motors.iter().enumerate() {
-            worker.send(WorkerCommand::SetMotorEnabled {
-                node_id,
-                motor_slot: slot,
-                enabled: m.enabled,
-            });
-            if let Some(reg_off) = registers::reg_motor_type(slot) {
+        for (vec_idx, m) in self.motors.iter().enumerate() {
+            let phys_slot = m.slot;
+            if let Some(reg_off) = registers::reg_motor_type(phys_slot) {
                 worker.send(WorkerCommand::WriteRegister {
                     node_id,
                     address: reg_off as u16,
@@ -1412,7 +1673,7 @@ impl CalibrationState {
             }
             worker.send(WorkerCommand::WriteMotorSlotConfig {
                 node_id,
-                motor_slot: slot,
+                motor_slot: phys_slot,
                 pole_pairs: m.pole_pairs,
                 phase_resistance: m.phase_resistance,
                 phase_inductance: m.phase_inductance_mh * 1e-3,
@@ -1420,10 +1681,10 @@ impl CalibrationState {
                 voltage_align: m.voltage_align,
                 pwm_frequency_hz: m.pwm_frequency_hz,
             });
-            if let Some(s) = self.motor_sensor(slot) {
+            if let Some(s) = self.motor_sensor(vec_idx) {
                 worker.send(WorkerCommand::AssignSensorToMotor {
                     node_id,
-                    motor_slot: slot,
+                    motor_slot: phys_slot,
                     sensor_type: s.sensor_type_id,
                     bus_addr_or_cs: s.bus_addr_or_cs,
                     board_name: self.assign_board_name.clone(),
@@ -1433,7 +1694,10 @@ impl CalibrationState {
                 });
             }
         }
-        for empty_slot in self.motors.len()..MAX_LOGICAL_MOTORS {
+        for empty_slot in 0..MAX_LOGICAL_MOTORS {
+            if self.motors.iter().any(|m| m.slot == empty_slot) {
+                continue;
+            }
             if let Some(reg_off) = registers::reg_motor_type(empty_slot) {
                 worker.send(WorkerCommand::WriteRegister {
                     node_id,
@@ -1441,11 +1705,6 @@ impl CalibrationState {
                     data: vec![MotorType::None as u8],
                 });
             }
-            worker.send(WorkerCommand::SetMotorEnabled {
-                node_id,
-                motor_slot: empty_slot,
-                enabled: false,
-            });
         }
         for (slot, s) in self.sensors.iter().enumerate() {
             if !s.cfg_locked {
@@ -1593,7 +1852,7 @@ pub fn render_drivers_setup(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Driver IC and pinout are compiled from barefoc.cfg. Each driver slot exposes its half-bridge count and supported motor types (capable_motor_mask).",
+                        "Driver IC and pinout are configured in barefoc.cfg.",
                     )
                     .size(11.0)
                     .color(text_muted),
@@ -1727,10 +1986,58 @@ pub fn render_drivers_setup(
                                     if !m.has_per_phase_shunts {
                                         ui.add_space(3.0);
                                         ui.label(
-                                            RichText::new("No per-phase inline shunts")
+                                            RichText::new("No phase current sensors")
                                                 .size(10.5)
                                                 .color(text_muted),
                                         );
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    let mut pwm_changed = false;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new("PWM Frequency")
+                                                .size(11.5)
+                                                .color(text_muted),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut m.pwm_frequency_hz)
+                                                    .range(1_000..=100_000)
+                                                    .speed(500.0)
+                                                    .suffix(" Hz"),
+                                            )
+                                            .changed()
+                                        {
+                                            pwm_changed = true;
+                                        }
+                                        for (lbl, hz) in [
+                                            ("16k", 16_000u32),
+                                            ("24k", 24_000),
+                                            ("40k", 40_000),
+                                        ] {
+                                            let act = m.pwm_frequency_hz == hz;
+                                            if ui_kit::compact_button(ui, theme, lbl, act).clicked()
+                                            {
+                                                m.pwm_frequency_hz = hz;
+                                                pwm_changed = true;
+                                            }
+                                        }
+                                    });
+                                    if pwm_changed {
+                                        state.dirty = true;
+                                        worker.send(WorkerCommand::WriteMotorSlotConfig {
+                                            node_id: state.active_node_id,
+                                            motor_slot: m.slot,
+                                            pole_pairs: m.pole_pairs,
+                                            phase_resistance: m.phase_resistance,
+                                            phase_inductance: m.phase_inductance_mh * 1e-3,
+                                            kv_rating: m.kv_rating,
+                                            voltage_align: m.voltage_align,
+                                            pwm_frequency_hz: m.pwm_frequency_hz,
+                                        });
                                     }
                                 });
                             });
@@ -1746,6 +2053,42 @@ pub fn render_drivers_setup(
 }
 
 /// Renders `HARDWARE SETUP -> Sensors` (rotor sensors, external sensors & bus discovery).
+fn render_sensor_health_badge(ui: &mut egui::Ui, theme: &ThemeMode, s: &LiveSensorChannel) {
+    let status = s.health_status();
+    let (label, fg, tooltip) = match status {
+        SensorHealthStatus::Live => ("Live", theme.success(), None),
+        SensorHealthStatus::ZeroFieldFault => (
+            "Zero Field / Fault",
+            theme.warning(),
+            Some(
+                "Sensor responded on I2C, but reads 0.0 mT or has a fault/CRC error.\n\
+                 Possible causes: Standby/brownout reset, missing magnet, or bus corruption.\n\
+                 Next checks: cold power cycle, inspect wiring/magnet placement, or test raw registers via I2C proxy (0x03D4..=0x03E3).",
+            ),
+        ),
+        SensorHealthStatus::Unresponsive => (
+            "NACK / Unresponsive",
+            theme.error(),
+            Some(
+                "Sensor passed the initial probe or was configured, but failed consecutive reads (NACK / bus error).\n\
+                 Next checks: cold power cycle, verify SDA/SCL wiring and pull-ups, or probe raw registers via I2C proxy (0x03D4..=0x03E3).",
+            ),
+        ),
+    };
+    let resp = Frame::new()
+        .fill(fg.linear_multiply(0.14))
+        .stroke(Stroke::new(1.0, fg.linear_multiply(0.6)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(9.5).strong().color(fg));
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
+}
+
 pub fn render_sensors_setup(
     state: &mut CalibrationState,
     ui: &mut Ui,
@@ -1775,7 +2118,12 @@ pub fn render_sensors_setup(
     let connected_count = state
         .sensors
         .iter()
-        .filter(|s| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+        .filter(|s| {
+            s.present
+                && (!s.is_3d_hall()
+                    || s.mag_xyz_mt.is_some()
+                    || s.scan_health_flags != registers::SCAN_FLAG_LIVE)
+        })
         .count();
     let subtitle = format!(
         "{connected_count} connected sensor{} · Rotor encoders, external joint sensors & bus discovery.",
@@ -1857,7 +2205,12 @@ pub fn render_sensors_setup(
                     .sensors
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+                    .filter(|(_, s)| {
+                        s.present
+                            && (!s.is_3d_hall()
+                                || s.mag_xyz_mt.is_some()
+                                || s.scan_health_flags != registers::SCAN_FLAG_LIVE)
+                    })
                     .map(|(i, _)| i)
                     .collect();
 
@@ -1869,6 +2222,7 @@ pub fn render_sensors_setup(
                     );
                 }
 
+                let mut plane_req: Option<(usize, usize, u8)> = None;
                 for chunk in connected_indices.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
@@ -1880,12 +2234,10 @@ pub fn render_sensors_setup(
                                 }
                                 SensorRole::ExternalJoint => "Joint Output".to_string(),
                             };
-                            let status_col = if s.present && s.crc_errors == 0 {
-                                success
-                            } else if s.present {
-                                warning
-                            } else {
-                                text_muted
+                            let status_col = match s.health_status() {
+                                SensorHealthStatus::Live => success,
+                                SensorHealthStatus::ZeroFieldFault => warning,
+                                SensorHealthStatus::Unresponsive => theme.error(),
                             };
                             Frame::new()
                                 .fill(theme.base_100())
@@ -1937,6 +2289,7 @@ pub fn render_sensors_setup(
                                                                 .strong()
                                                                 .color(accent),
                                                         );
+                                                        render_sensor_health_badge(ui, theme, s);
                                                     },
                                                 );
                                             },
@@ -1985,6 +2338,24 @@ pub fn render_sensors_setup(
                                                         egui::Color32::from_rgb(230, 175, 85)
                                                     }),
                                                 );
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Plane:")
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                for (p_idx, p_lbl) in
+                                                    [(0u8, "XY"), (1u8, "YZ"), (2u8, "XZ")]
+                                                {
+                                                    let active = s.angle_plane == p_idx;
+                                                    if ui_kit::compact_button(
+                                                        ui, theme, p_lbl, active,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        plane_req = Some((idx, s.slot.min(3), p_idx));
+                                                    }
+                                                }
                                             } else {
                                                 let deg = s.angle_rad.to_degrees();
                                                 ui.label(
@@ -2020,6 +2391,21 @@ pub fn render_sensors_setup(
                     });
                     ui.add_space(ui_kit::COL_GAP);
                 }
+                if let Some((idx, slot, p_idx)) = plane_req {
+                    let node_id = state.active_node_id;
+                    state.sensors[idx].angle_plane = p_idx;
+                    let mut planes = [0u8; 4];
+                    for ch in state.sensors.iter().take(4) {
+                        planes[ch.slot.min(3)] = ch.angle_plane;
+                    }
+                    planes[slot] = p_idx;
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_ANGLE_PLANES,
+                        data: planes.to_vec(),
+                    });
+                    state.dirty = true;
+                }
 
                 // Show sensors physically detected by the board's live I2C scan
                 // that are not yet assigned to any configured slot.
@@ -2033,7 +2419,7 @@ pub fn render_sensors_setup(
                     .scanned_bus_addrs
                     .iter()
                     .copied()
-                    .filter(|a| *a != 0 && !assigned_addrs.contains(a))
+                    .filter(|a| (0x08..=0x7F).contains(a) && !assigned_addrs.contains(a))
                     .collect();
                 if !unassigned.is_empty() {
                     ui.add_space(10.0);
@@ -2248,7 +2634,12 @@ pub fn render_hardware_setup(
                     .sensors
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| s.present && (!s.is_3d_hall() || s.mag_xyz_mt.is_some()))
+                    .filter(|(_, s)| {
+                        s.present
+                            && (!s.is_3d_hall()
+                                || s.mag_xyz_mt.is_some()
+                                || s.scan_health_flags != registers::SCAN_FLAG_LIVE)
+                    })
                     .map(|(i, _)| i)
                     .collect();
 
@@ -2260,6 +2651,7 @@ pub fn render_hardware_setup(
                     );
                 }
 
+                let mut plane_req: Option<(usize, usize, u8)> = None;
                 for chunk in connected_indices.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
@@ -2271,12 +2663,10 @@ pub fn render_hardware_setup(
                                 }
                                 SensorRole::ExternalJoint => "Joint Output".to_string(),
                             };
-                            let status_col = if s.present && s.crc_errors == 0 {
-                                success
-                            } else if s.present {
-                                warning
-                            } else {
-                                text_muted
+                            let status_col = match s.health_status() {
+                                SensorHealthStatus::Live => success,
+                                SensorHealthStatus::ZeroFieldFault => warning,
+                                SensorHealthStatus::Unresponsive => theme.error(),
                             };
                             Frame::new()
                                 .fill(theme.base_100())
@@ -2328,6 +2718,7 @@ pub fn render_hardware_setup(
                                                                 .strong()
                                                                 .color(accent),
                                                         );
+                                                        render_sensor_health_badge(ui, theme, s);
                                                     },
                                                 );
                                             },
@@ -2376,6 +2767,24 @@ pub fn render_hardware_setup(
                                                         egui::Color32::from_rgb(230, 175, 85)
                                                     }),
                                                 );
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Plane:")
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                for (p_idx, p_lbl) in
+                                                    [(0u8, "XY"), (1u8, "YZ"), (2u8, "XZ")]
+                                                {
+                                                    let active = s.angle_plane == p_idx;
+                                                    if ui_kit::compact_button(
+                                                        ui, theme, p_lbl, active,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        plane_req = Some((idx, s.slot.min(3), p_idx));
+                                                    }
+                                                }
                                             } else {
                                                 let deg = s.angle_rad.to_degrees();
                                                 ui.label(
@@ -2411,6 +2820,21 @@ pub fn render_hardware_setup(
                     });
                     ui.add_space(ui_kit::COL_GAP);
                 }
+                if let Some((idx, slot, p_idx)) = plane_req {
+                    let node_id = state.active_node_id;
+                    state.sensors[idx].angle_plane = p_idx;
+                    let mut planes = [0u8; 4];
+                    for ch in state.sensors.iter().take(4) {
+                        planes[ch.slot.min(3)] = ch.angle_plane;
+                    }
+                    planes[slot] = p_idx;
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_ANGLE_PLANES,
+                        data: planes.to_vec(),
+                    });
+                    state.dirty = true;
+                }
 
                 // Show sensors physically detected by the board's live I2C scan
                 // that are not yet assigned to any configured slot.
@@ -2424,7 +2848,7 @@ pub fn render_hardware_setup(
                     .scanned_bus_addrs
                     .iter()
                     .copied()
-                    .filter(|a| *a != 0 && !assigned_addrs.contains(a))
+                    .filter(|a| (0x08..=0x7F).contains(a) && !assigned_addrs.contains(a))
                     .collect();
                 if !unassigned.is_empty() {
                     ui.add_space(10.0);
@@ -2550,7 +2974,7 @@ pub fn render_motors_setup(
     let outer_w = (ui.available_width() - 4.0).max(260.0);
     let (cal_count, enabled_count) = state.aligned_enabled_counts();
     let subtitle = format!(
-        "{enabled_count}/{} motors enabled · {cal_count} aligned · Motor type, pole pairs, alignment, spin test & diagnostics.",
+        "{enabled_count}/{} slots used · {cal_count} aligned",
         state.motors.len()
     );
     let save_label = if state.dirty {
@@ -2625,13 +3049,6 @@ pub fn render_motors_setup(
                 },
             );
 
-            ui.add_space(14.0);
-
-            render_auto_calibrate_section(
-                state, ui, worker, surface, border, text_main, text_muted, accent, success, warning,
-                theme.error(),
-            );
-
             ui.add_space(8.0);
         });
 
@@ -2689,6 +3106,7 @@ pub fn render_calibration(
     let mut do_continue = false;
 
     // Keep header height fixed (2 lines) so status updates never cause layout jump.
+    let _ = (save_label, &mut do_save, &mut do_continue, &mut action);
     ui_kit::workspace_header(
         ui,
         theme,
@@ -2697,14 +3115,7 @@ pub fn render_calibration(
         "Motors & Hardware",
         &subtitle,
         None,
-        |ui| {
-            if ui_kit::primary_button(ui, theme, save_label, true).clicked() {
-                do_save = true;
-            }
-            if ui_kit::accent_button(ui, theme, "Joints & Drive ->", true).clicked() {
-                do_continue = true;
-            }
-        },
+        |_| {},
     );
     if do_save {
         state.save_board_and_profile(worker);
@@ -2738,6 +3149,7 @@ pub fn render_calibration(
                 let inner_surface = theme.base_100();
                 let mut remove_requested_slot: Option<usize> = None;
                 let selected_slot = state.selected_motor_slot.min(state.motors.len() - 1);
+                let selected_phys_slot = state.motors[selected_slot].slot;
                 ui_kit::two_column_split_with(
                     ui,
                     content_w,
@@ -2749,7 +3161,7 @@ pub fn render_calibration(
                                 state, ui, worker, theme, border, text_main, text_muted, accent,
                                 success, warning,
                             ) {
-                                remove_requested_slot = Some(selected_slot);
+                                remove_requested_slot = Some(selected_phys_slot);
                             }
                         });
                     },
@@ -2786,6 +3198,16 @@ pub fn render_calibration(
             render_external_sensors_section(
                 state, ui, worker, theme, surface, border, text_main, text_muted, accent, success, warning,
                 content_w,
+            );
+
+            ui.add_space(14.0);
+
+            // =================================================================
+            // SECTION 2b: 1D SENSOR LINEARIZATION LUT (0x03C0..=0x03CF)
+            // =================================================================
+            render_sensor_lut_section(
+                state, ui, worker, theme, surface, border, text_main, text_muted, accent, success,
+                warning, content_w,
             );
 
             ui.add_space(14.0);
@@ -2892,7 +3314,7 @@ fn render_motor_channel_rail(
     text_main: egui::Color32,
     text_muted: egui::Color32,
     success: egui::Color32,
-    warning: egui::Color32,
+    _warning: egui::Color32,
     avail_w: f32,
 ) {
     let total = state.motors.len();
@@ -2958,12 +3380,11 @@ fn render_motor_channel_rail(
                         ui.spacing_mut().item_spacing.x = slot_gap;
                         for slot in 0..total {
                             let m = &state.motors[slot];
+                            let phys_slot = m.slot;
                             let selected = state.selected_motor_slot == slot;
                             let port_lbl = m.port_label();
                             let type_lbl = motor_type_short_name(m.motor_type);
-                            let sub_line = if !m.enabled {
-                                format!("Disabled · {port_lbl}")
-                            } else if m.motor_type == MotorType::Bldc && m.align_complete {
+                            let sub_line = if m.motor_type == MotorType::Bldc && m.align_complete {
                                 format!("{type_lbl} · {port_lbl} · Aligned")
                             } else {
                                 format!("{type_lbl} · {port_lbl}")
@@ -2980,8 +3401,6 @@ fn render_motor_channel_rail(
                             };
                             let stroke_col = if selected {
                                 theme.primary()
-                            } else if !m.enabled {
-                                border
                             } else if m.align_complete
                                 || (m.motor_type != MotorType::Bldc && m.motor_type != MotorType::None)
                             {
@@ -3001,15 +3420,11 @@ fn render_motor_channel_rail(
 
                             let title_col = if selected {
                                 theme.primary_content()
-                            } else if !m.enabled {
-                                text_muted
                             } else {
                                 text_main
                             };
                             let sub_col = if selected {
                                 theme.primary_content()
-                            } else if !m.enabled {
-                                warning
                             } else if m.align_complete {
                                 success
                             } else {
@@ -3019,7 +3434,7 @@ fn render_motor_channel_rail(
                             painter.text(
                                 Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
                                 egui::Align2::LEFT_TOP,
-                                format!("M{slot} · {}", m.name),
+                                format!("M{phys_slot} · {}", m.name),
                                 egui::FontId::proportional(12.5),
                                 title_col,
                             );
@@ -3034,7 +3449,7 @@ fn render_motor_channel_rail(
                             if resp.clicked() && state.selected_motor_slot != slot {
                                 state.stop_open_loop(worker);
                                 state.selected_motor_slot = slot;
-                                state.assign_motor_slot = slot;
+                                state.assign_motor_slot = phys_slot;
                             }
                         }
                     });
@@ -3152,6 +3567,7 @@ fn render_motor_bringup_pane(
     warning: egui::Color32,
 ) -> bool {
     let slot = state.selected_motor_slot.min(state.motors.len().saturating_sub(1));
+    let phys_slot = state.motors[slot].slot;
     let active_node = state.active_node_id;
     let pane_w = ui.available_width().max(240.0);
     let has_encoder = state.motor_has_physical_encoder(slot);
@@ -3160,7 +3576,7 @@ fn render_motor_bringup_pane(
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("M{slot}"))
+            RichText::new(format!("M{phys_slot}"))
                 .monospace()
                 .size(14.5)
                 .strong()
@@ -3192,29 +3608,6 @@ fn render_motor_bringup_pane(
                 .clicked()
             {
                 remove_requested = true;
-            }
-
-            let enabled = state.motors[slot].enabled;
-            let toggle_lbl = if enabled { "Enabled" } else { "Disabled" };
-            let toggle_col = if enabled { success } else { warning };
-            let toggle_btn = egui::Button::new(
-                RichText::new(toggle_lbl).size(11.5).strong().color(toggle_col),
-            )
-            .fill(theme.base_100())
-            .stroke(Stroke::new(1.0, toggle_col))
-            .corner_radius(CornerRadius::same(5));
-            if ui.add_sized([78.0, 26.0], toggle_btn).clicked() {
-                let next_en = !enabled;
-                state.motors[slot].enabled = next_en;
-                state.dirty = true;
-                if !next_en && state.active_open_loop_motor == Some(slot) {
-                    state.stop_open_loop(worker);
-                }
-                worker.send(WorkerCommand::SetMotorEnabled {
-                    node_id: active_node,
-                    motor_slot: slot,
-                    enabled: next_en,
-                });
             }
         });
     });
@@ -3284,26 +3677,7 @@ fn render_motor_bringup_pane(
     });
     ui.add_space(10.0);
 
-    let motor_enabled = state.motors[slot].enabled;
     let active_motor_type = state.motors[slot].motor_type;
-
-    if !motor_enabled {
-        Frame::new()
-            .fill(theme.base_100())
-            .stroke(Stroke::new(1.0, warning))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Motor output is disabled. Enable it above to run test spins, tune parameters, or assign this motor to a joint.",
-                    )
-                    .size(12.0)
-                    .color(warning),
-                );
-            });
-        ui.add_space(10.0);
-    }
 
     // =========================================================================
     // MOTOR TYPE BRANCHING — STRICTLY HIDE IRRELEVANT BLDC FIELDS ON DC/STEPPER
@@ -3352,7 +3726,7 @@ fn render_motor_bringup_pane(
             }
 
             let mut changed = false;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 egui::Grid::new(format!("m_basic_grid_{slot}"))
                     .num_columns(2)
                     .spacing([14.0, 8.0])
@@ -3389,7 +3763,7 @@ fn render_motor_bringup_pane(
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Align Voltage").size(12.5).color(text_muted));
+                        ui.label(RichText::new("Alignment Voltage").size(12.5).color(text_muted));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = (pane_w - 190.0).clamp(110.0, 220.0);
                             if ui
@@ -3408,9 +3782,9 @@ fn render_motor_bringup_pane(
 
                 ui.add_space(6.0);
                 let adv_lbl = if state.show_advanced_driver {
-                    "Hide electrical specs (R, L, KV, PWM)"
+                    "Hide motor specs (R, L, KV)"
                 } else {
-                    "Show electrical specs (R, L, KV, PWM)"
+                    "Show motor specs (R, L, KV)"
                 };
                 if ui
                     .add(
@@ -3467,18 +3841,6 @@ fn render_motor_bringup_pane(
                             {
                                 changed = true;
                             }
-                            ui.label(RichText::new("PWM Freq").size(12.0).color(text_muted));
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut state.motors[slot].pwm_frequency_hz)
-                                        .range(10_000..=100_000)
-                                        .speed(500.0)
-                                        .suffix(" Hz"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
                             ui.end_row();
                         });
                 }
@@ -3528,7 +3890,7 @@ fn render_motor_bringup_pane(
             ui.add_space(8.0);
 
             let mut desired_dir: i8 = 0;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 egui::Grid::new(format!("m_ol_sliders_{slot}"))
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -3603,7 +3965,7 @@ fn render_motor_bringup_pane(
                 });
             });
 
-            if motor_enabled && desired_dir != 0 {
+            if desired_dir != 0 {
                 if state.active_open_loop_motor != Some(slot) || state.active_open_loop_dir != desired_dir {
                     state.active_open_loop_motor = Some(slot);
                     state.active_open_loop_dir = desired_dir;
@@ -3649,13 +4011,13 @@ fn render_motor_bringup_pane(
             if !has_encoder {
                 ui.label(
                     RichText::new(format!(
-                        "No physical rotor encoder is configured for this motor. Select an encoder in the M{slot} Rotor Sensor panel to enable electrical alignment, or continue in Open-Loop / Sensorless mode."
+                        "No physical rotor encoder is configured for this motor. Select an encoder in the M{phys_slot} Rotor Sensor panel to enable electrical alignment, or continue in Open-Loop / Sensorless mode."
                     ))
                     .size(11.5)
                     .color(text_muted),
                 );
             } else {
-                ui.add_enabled_ui(motor_enabled, |ui| {
+                ui.scope(|ui| {
                     ui.checkbox(
                         &mut state.safety_gate_confirmed,
                         RichText::new("Motor shaft is unobstructed and safe to spin freely")
@@ -3666,7 +4028,7 @@ fn render_motor_bringup_pane(
 
                     ui.horizontal_wrapped(|ui| {
                         let align_enabled =
-                            motor_enabled && state.safety_gate_confirmed && !state.motors[slot].align_in_progress;
+                            state.safety_gate_confirmed && !state.motors[slot].align_in_progress;
                         let align_label = if state.motors[slot].align_in_progress {
                             "Aligning..."
                         } else if state.motors[slot].align_complete {
@@ -3718,54 +4080,31 @@ fn render_motor_bringup_pane(
         MotorType::Dc => {
             // BRUSHED DC H-BRIDGE CONTROLS (NO Pole Pairs / Align Voltage / Auto-Alignment!)
             let mut changed = false;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 egui::Grid::new(format!("m_dc_grid_{slot}"))
                     .num_columns(2)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("PWM Frequency").size(12.5).color(text_muted));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut state.motors[slot].pwm_frequency_hz)
-                                        .range(1_000..=100_000)
-                                        .speed(500.0)
-                                        .suffix(" Hz"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            for (lbl, hz) in [("16 kHz", 16_000u32), ("24 kHz", 24_000), ("40 kHz", 40_000)] {
-                                let act = state.motors[slot].pwm_frequency_hz == hz;
-                                if ui_kit::compact_button(ui, theme, lbl, act).clicked() {
-                                    state.motors[slot].pwm_frequency_hz = hz;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("Output Polarity").size(12.5).color(text_muted));
+                        ui.label(RichText::new("Motor Direction").size(12.5).color(text_muted));
                         ui.horizontal(|ui| {
                             let inv = state.motors[slot].polarity_inverted;
-                            if ui_kit::compact_button(ui, theme, "Normal (+)", !inv).clicked() && inv {
+                            if ui_kit::compact_button(ui, theme, "Forward (CW)", !inv).clicked() && inv {
                                 state.motors[slot].polarity_inverted = false;
                                 state.motors[slot].direction = 1;
                                 changed = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_MOTOR0_SENSOR_DIRECTION,
+                                    address: registers::MB_SENSOR_DIRECTION,
                                     data: vec![1u8],
                                 });
                             }
-                            if ui_kit::compact_button(ui, theme, "Reversed (-)", inv).clicked() && !inv {
+                            if ui_kit::compact_button(ui, theme, "Reverse (CCW)", inv).clicked() && !inv {
                                 state.motors[slot].polarity_inverted = true;
                                 state.motors[slot].direction = -1;
                                 changed = true;
                                 worker.send(WorkerCommand::WriteRegister {
                                     node_id: active_node,
-                                    address: registers::REG_MOTOR0_SENSOR_DIRECTION,
+                                    address: registers::MB_SENSOR_DIRECTION,
                                     data: vec![(-1i8) as u8],
                                 });
                             }
@@ -3775,9 +4114,9 @@ fn render_motor_bringup_pane(
 
                 ui.add_space(6.0);
                 let adv_lbl = if state.show_advanced_driver {
-                    "Hide armature specs (R, L)"
+                    "Hide motor specs (R, L)"
                 } else {
-                    "Show armature specs (R, L)"
+                    "Show motor specs (R, L)"
                 };
                 if ui
                     .add(
@@ -3861,7 +4200,7 @@ fn render_motor_bringup_pane(
             ui.add_space(8.0);
 
             let mut desired_dir: i8 = 0;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Test Voltage").size(12.5).color(text_muted));
                     ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(96.0, 220.0);
@@ -3918,7 +4257,7 @@ fn render_motor_bringup_pane(
                 });
             });
 
-            if motor_enabled && desired_dir != 0 {
+            if desired_dir != 0 {
                 if state.active_open_loop_motor != Some(slot) || state.active_open_loop_dir != desired_dir {
                     let pol = if state.motors[slot].polarity_inverted { -1.0 } else { 1.0 };
                     let v = state.motors[slot].dc_test_voltage;
@@ -3955,7 +4294,7 @@ fn render_motor_bringup_pane(
         MotorType::Stepper => {
             // STEPPER CONTROLS (NO Pole Pairs / Align Voltage / BLDC Auto-Alignment!)
             let mut changed = false;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 egui::Grid::new(format!("m_stepper_grid_{slot}"))
                     .num_columns(2)
                     .spacing([14.0, 8.0])
@@ -4006,9 +4345,9 @@ fn render_motor_bringup_pane(
 
                 ui.add_space(6.0);
                 let adv_lbl = if state.show_advanced_driver {
-                    "Hide coil specs (R, L, PWM)"
+                    "Hide coil specs (R, L)"
                 } else {
-                    "Show coil specs (R, L, PWM)"
+                    "Show coil specs (R, L)"
                 };
                 if ui
                     .add(
@@ -4045,19 +4384,6 @@ fn render_motor_bringup_pane(
                                         .range(0.1..=50.0)
                                         .speed(0.05)
                                         .suffix(" mH"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            ui.end_row();
-                            ui.label(RichText::new("PWM Freq").size(12.0).color(text_muted));
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut state.motors[slot].pwm_frequency_hz)
-                                        .range(10_000..=100_000)
-                                        .speed(500.0)
-                                        .suffix(" Hz"),
                                 )
                                 .changed()
                             {
@@ -4103,7 +4429,7 @@ fn render_motor_bringup_pane(
             ui.add_space(8.0);
 
             let mut desired_dir: i8 = 0;
-            ui.add_enabled_ui(motor_enabled, |ui| {
+            ui.scope(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Step Size:").size(12.0).color(text_muted));
                     for stp in [10i32, 50, 200] {
@@ -4160,7 +4486,7 @@ fn render_motor_bringup_pane(
                 });
             });
 
-            if motor_enabled && desired_dir != 0 {
+            if desired_dir != 0 {
                 if state.active_open_loop_motor != Some(slot) || state.active_open_loop_dir != desired_dir {
                     let stp_per_rev = state.motors[slot].full_steps_per_rev.max(1) as f32;
                     let jog_rad_s = (state.motors[slot].stepper_jog_steps as f32 / stp_per_rev) * TAU;
@@ -4223,6 +4549,23 @@ fn render_motor_bringup_pane(
         let m = &state.motors[slot];
         let alloc = m.allocation.clone();
         let stage_info = alloc.as_ref().and_then(|a| state.driver_pool.stage_for(a));
+        let port_lbl = m.port_label();
+        let driver_ic_lbl = stage_info
+            .map(|s| s.driver_ic.as_str())
+            .unwrap_or(m.driver_ic.as_str())
+            .to_string();
+        let range_txt = alloc
+            .as_ref()
+            .map(|a| a.channel_range_summary())
+            .unwrap_or_else(|| format!("{} half-bridges", m.half_bridge_count));
+        let sense_txt = stage_info
+            .map(|s| s.current_sense_summary())
+            .unwrap_or(if m.has_per_phase_shunts {
+                "Per-phase current shunts"
+            } else {
+                "Total-current / voltage mode"
+            });
+        let stage_cfg_name = stage_info.map(|s| s.cfg_name.clone());
         Frame::new()
             .fill(theme.base_100())
             .stroke(Stroke::new(1.0, border))
@@ -4234,54 +4577,69 @@ fn render_motor_bringup_pane(
                     .spacing([14.0, 5.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Wiring Port").size(11.5).color(text_muted));
-                        ui.label(RichText::new(m.port_label()).monospace().size(11.5).color(text_main));
+                        ui.label(RichText::new(&port_lbl).monospace().size(11.5).color(text_main));
                         ui.end_row();
 
                         ui.label(RichText::new("Driver IC").size(11.5).color(text_muted));
                         ui.label(
-                            RichText::new(
-                                stage_info
-                                    .map(|s| s.driver_ic.as_str())
-                                    .unwrap_or(m.driver_ic.as_str()),
-                            )
-                            .monospace()
-                            .size(11.5)
-                            .color(text_main),
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Power Stage").size(11.5).color(text_muted));
-                        let range_txt = alloc
-                            .as_ref()
-                            .map(|a| a.channel_range_summary())
-                            .unwrap_or_else(|| format!("{} half-bridges", m.half_bridge_count));
-                        ui.label(RichText::new(range_txt).monospace().size(11.5).color(text_main));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Current Sense").size(11.5).color(text_muted));
-                        let sense_txt = stage_info
-                            .map(|s| s.current_sense_summary())
-                            .unwrap_or(if m.has_per_phase_shunts {
-                                "Per-phase current shunts"
-                            } else {
-                                "Total-current / voltage mode"
-                            });
-                        ui.label(RichText::new(sense_txt).size(11.5).color(text_muted));
-                        ui.end_row();
-
-                        ui.label(RichText::new("PWM Carrier").size(11.5).color(text_muted));
-                        ui.label(
-                            RichText::new(format!("{} Hz", m.pwm_frequency_hz))
+                            RichText::new(&driver_ic_lbl)
                                 .monospace()
                                 .size(11.5)
                                 .color(text_main),
                         );
                         ui.end_row();
 
-                        if let Some(s) = stage_info {
+                        ui.label(RichText::new("Power Stage").size(11.5).color(text_muted));
+                        ui.label(RichText::new(&range_txt).monospace().size(11.5).color(text_main));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Current Sense").size(11.5).color(text_muted));
+                        ui.label(RichText::new(sense_txt).size(11.5).color(text_muted));
+                        ui.end_row();
+
+                        ui.label(RichText::new("PWM Frequency").size(11.5).color(text_muted));
+                        let mut pwm_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut state.motors[slot].pwm_frequency_hz)
+                                        .range(1_000..=100_000)
+                                        .speed(500.0)
+                                        .suffix(" Hz"),
+                                )
+                                .changed()
+                            {
+                                pwm_changed = true;
+                            }
+                            for (lbl, hz) in [("16k", 16_000u32), ("24k", 24_000), ("40k", 40_000)] {
+                                let act = state.motors[slot].pwm_frequency_hz == hz;
+                                if ui_kit::compact_button(ui, theme, lbl, act).clicked() {
+                                    state.motors[slot].pwm_frequency_hz = hz;
+                                    pwm_changed = true;
+                                }
+                            }
+                        });
+                        if pwm_changed {
+                            state.dirty = true;
+                            let mv = &state.motors[slot];
+                            worker.send(WorkerCommand::WriteMotorSlotConfig {
+                                node_id: state.active_node_id,
+                                motor_slot: mv.slot,
+                                pole_pairs: mv.pole_pairs,
+                                phase_resistance: mv.phase_resistance,
+                                phase_inductance: mv.phase_inductance_mh * 1e-3,
+                                kv_rating: mv.kv_rating,
+                                voltage_align: mv.voltage_align,
+                                pwm_frequency_hz: mv.pwm_frequency_hz,
+                            });
+                        }
+                        ui.end_row();
+
+                        if let Some(cfg_name) = &stage_cfg_name {
                             ui.label(RichText::new("Board Stage").size(11.5).color(text_muted));
                             ui.label(
-                                RichText::new(format!("[motor_driver {}]", s.cfg_name))
+                                RichText::new(format!("[motor_driver {cfg_name}]"))
                                     .monospace()
                                     .size(11.5)
                                     .color(text_muted),
@@ -4630,6 +4988,450 @@ fn render_motor_rotor_sensor_pane(
     }
 }
 
+/// Section 2b: 1D Sensor Linearization LUT (`0x03C0..=0x03CF`).
+/// Operates on the active motor selected via `MB_MOTOR_SELECT` (`0x0158`).
+#[allow(clippy::too_many_arguments)]
+fn render_sensor_lut_section(
+    state: &mut CalibrationState,
+    ui: &mut Ui,
+    worker: &WorkerHandles,
+    theme: &ThemeMode,
+    surface: egui::Color32,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    success: egui::Color32,
+    warning: egui::Color32,
+    content_w: f32,
+) {
+    let node_id = state.active_node_id;
+    let motor_slot = state.selected_motor_slot.min(3) as u8;
+
+    Frame::new()
+        .fill(surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            let sec_inner_w = (content_w - 34.0).max(220.0);
+            ui.set_width(sec_inner_w);
+            ui.set_max_width(sec_inner_w);
+
+            // Header row with title and status badges
+            ui.horizontal_wrapped(|ui| {
+                icons::render_icon(ui, "sliders", 15.0, accent);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("1D Sensor Linearization LUT")
+                        .size(14.5)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.label(
+                    RichText::new(format!("M{motor_slot} · 0x03C0..0x03CF"))
+                        .monospace()
+                        .size(10.5)
+                        .color(text_muted),
+                );
+
+                ui.add_space(8.0);
+
+                let badge = |ui: &mut Ui, text: &str, col: egui::Color32| {
+                    Frame::new()
+                        .fill(col.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0, col.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(text).size(10.5).strong().color(col));
+                        });
+                };
+                let (en_txt, en_col) = if state.lut_enabled {
+                    ("Enabled", success)
+                } else {
+                    ("Disabled", text_muted)
+                };
+                badge(ui, en_txt, en_col);
+                badge(ui, &format!("{}/16 knots", state.lut_len), accent);
+                badge(
+                    ui,
+                    if state.lut_wrap_2pi { "2π Wrap" } else { "Bounded" },
+                    if state.lut_wrap_2pi { accent } else { warning },
+                );
+            });
+
+            ui.add_space(8.0);
+
+            // Live Raw vs Linearized Angle readout
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Raw Angle:").size(11.5).color(text_muted));
+                ui.label(
+                    RichText::new(format!("{:.2}°", state.lut_live_raw_rad.to_degrees()))
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(text_main),
+                );
+                ui.add_space(12.0);
+                ui.label(RichText::new("Linearized Angle:").size(11.5).color(text_muted));
+                ui.label(
+                    RichText::new(format!("{:.2}°", state.lut_live_lin_rad.to_degrees()))
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.add_space(12.0);
+                if ui_kit::compact_button(ui, theme, "Capture Raw", false)
+                    .on_hover_text("Copy latest raw sensor angle (MB_RAW_ANGLE) into Raw (°)")
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::ReadRegister {
+                        node_id,
+                        address: registers::MB_RAW_ANGLE,
+                        len: 4,
+                    });
+                    state.lut_raw_deg = state.lut_live_raw_rad.to_degrees();
+                    state.lut_status = format!("Captured raw {:.2}°", state.lut_raw_deg);
+                }
+                if ui_kit::compact_button(ui, theme, "Read LUT", false)
+                    .on_hover_text("Refresh flags, knot count, angles, and knots from device")
+                    .clicked()
+                {
+                    state.request_lut_refresh(worker);
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Interactive knot editor + action controls
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let mut idx_i = state.lut_index.min(15) as i32;
+                ui.label(RichText::new("Index").size(11.5).color(text_muted));
+                if ui
+                    .add(egui::DragValue::new(&mut idx_i).range(0..=15).speed(0.2))
+                    .changed()
+                {
+                    state.lut_index = idx_i.clamp(0, 15) as u8;
+                    if state.lut_knot_valid[state.lut_index as usize] {
+                        let (r, m) = state.lut_knots_deg[state.lut_index as usize];
+                        state.lut_raw_deg = r;
+                        state.lut_mech_deg = m;
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Raw (°)").size(11.5).color(text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut state.lut_raw_deg)
+                        .range(-360.0..=720.0)
+                        .speed(0.25)
+                        .fixed_decimals(2),
+                );
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Mech (°)").size(11.5).color(text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut state.lut_mech_deg)
+                        .range(-360.0..=720.0)
+                        .speed(0.25)
+                        .fixed_decimals(2),
+                );
+
+                if ui_kit::compact_button(ui, theme, "Commit Knot", true)
+                    .on_hover_text("Write INDEX, RAW, MECH and trigger CTRL = 0x02")
+                    .clicked()
+                {
+                    let idx = state.lut_index.min(15);
+                    let raw_rad = state.lut_raw_deg.to_radians();
+                    let mech_rad = state.lut_mech_deg.to_radians();
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_INDEX,
+                        data: vec![idx],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_RAW,
+                        data: raw_rad.to_le_bytes().to_vec(),
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_MECH,
+                        data: mech_rad.to_le_bytes().to_vec(),
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_CTRL,
+                        data: vec![0x02],
+                    });
+                    state.lut_knots_deg[idx as usize] = (state.lut_raw_deg, state.lut_mech_deg);
+                    state.lut_knot_valid[idx as usize] = true;
+                    state.lut_len = state.lut_knot_valid.iter().filter(|&&v| v).count() as u8;
+                    state.lut_status = format!(
+                        "Committed knot {idx}: ({:.2}°, {:.2}°)",
+                        state.lut_raw_deg, state.lut_mech_deg
+                    );
+                    state.dirty = true;
+                    worker.send(WorkerCommand::ReadRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_LEN,
+                        len: 1,
+                    });
+                }
+
+                let toggle_lbl = if state.lut_enabled { "Disable" } else { "Enable" };
+                let toggle_cmd = if state.lut_enabled { 0x04u8 } else { 0x03u8 };
+                if ui_kit::compact_button(ui, theme, toggle_lbl, state.lut_enabled).clicked() {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_CTRL,
+                        data: vec![toggle_cmd],
+                    });
+                    state.lut_enabled = !state.lut_enabled;
+                    state.lut_status = format!(
+                        "LUT {} on M{motor_slot}.",
+                        if state.lut_enabled { "enabled" } else { "disabled" }
+                    );
+                    state.dirty = true;
+                    worker.send(WorkerCommand::ReadRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_FLAGS,
+                        len: 1,
+                    });
+                }
+
+                let wrap_lbl = if state.lut_wrap_2pi { "Set Bounded" } else { "Set 2π Wrap" };
+                let wrap_cmd = if state.lut_wrap_2pi { 0x06u8 } else { 0x05u8 };
+                if ui_kit::compact_button(ui, theme, wrap_lbl, false).clicked() {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_CTRL,
+                        data: vec![wrap_cmd],
+                    });
+                    state.lut_wrap_2pi = !state.lut_wrap_2pi;
+                    state.dirty = true;
+                    worker.send(WorkerCommand::ReadRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_FLAGS,
+                        len: 1,
+                    });
+                }
+
+                if ui_kit::compact_button(ui, theme, "Clear LUT", false)
+                    .on_hover_text("Clear all knots and disable LUT (CTRL = 0x01)")
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_LUT_CTRL,
+                        data: vec![0x01],
+                    });
+                    state.lut_enabled = false;
+                    state.lut_len = 0;
+                    state.lut_knots_deg = [(0.0, 0.0); 16];
+                    state.lut_knot_valid = [false; 16];
+                    state.lut_status = format!("Cleared LUT on M{motor_slot}.");
+                    state.dirty = true;
+                }
+
+                if ui_kit::compact_button(ui, theme, "Save NVM", false)
+                    .on_hover_text("Persist LUT & config to Flash (MB_SAVE_CONFIG = 0x55)")
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SAVE_CONFIG,
+                        data: vec![0x55],
+                    });
+                    state.lut_status = "Sent MB_SAVE_CONFIG (0x55) to persist LUT in Flash.".to_string();
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Zero Position:").size(11.0).color(text_muted));
+                if ui_kit::compact_button(ui, theme, "Set Zero Here", false)
+                    .on_hover_text("Capture current linearized angle into zero_offset and shift valid soft limits (MB_SET_ZERO_CMD = 1)")
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SET_ZERO_CMD,
+                        data: vec![registers::CMD_SET_ZERO_MANUAL],
+                    });
+                    state.lut_status = format!("Sent Set Zero Here (manual) on M{motor_slot}.");
+                    state.dirty = true;
+                }
+                if ui_kit::compact_button(ui, theme, "Center Between Limits", false)
+                    .on_hover_text("Set zero_offset to midpoint of valid soft limits and re-center limits symmetrically (MB_SET_ZERO_CMD = 2)")
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_MOTOR_SELECT,
+                        data: vec![motor_slot],
+                    });
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SET_ZERO_CMD,
+                        data: vec![registers::CMD_SET_ZERO_MIDPOINT],
+                    });
+                    state.lut_status = format!("Sent Center Between Limits (midpoint) on M{motor_slot}.");
+                    state.dirty = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(RichText::new(&state.lut_status).size(10.5).color(text_muted));
+            ui.add_space(8.0);
+
+            // Compact 2D egui painter curve: (raw_deg, mech_deg) vs identity y = x
+            let plot_h = 152.0;
+            let (rect, _resp) =
+                ui.allocate_exact_size(Vec2::new(sec_inner_w, plot_h), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(6), theme.base_100());
+            painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+            let mut pts: Vec<(usize, f32, f32)> = (0..16)
+                .filter(|&i| state.lut_knot_valid[i])
+                .map(|i| (i, state.lut_knots_deg[i].0, state.lut_knots_deg[i].1))
+                .collect();
+            pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+            if pts.len() < 2 {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Commit ≥ 2 knots or click Read LUT to plot (Raw°, Mech°) vs y = x",
+                    egui::FontId::proportional(11.5),
+                    text_muted,
+                );
+            } else {
+                let pad_l = 42.0;
+                let pad_r = 16.0;
+                let pad_t = 14.0;
+                let pad_b = 24.0;
+                let inner = Rect::from_min_max(
+                    Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+                    Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+                );
+
+                let (mut lo, mut hi) = if state.lut_wrap_2pi {
+                    (0.0f32, 360.0f32)
+                } else {
+                    (f32::INFINITY, f32::NEG_INFINITY)
+                };
+                for &(_, rx, my) in &pts {
+                    lo = lo.min(rx).min(my);
+                    hi = hi.max(rx).max(my);
+                }
+                if !lo.is_finite() || !hi.is_finite() || (hi - lo) < 1e-3 {
+                    lo = 0.0;
+                    hi = 360.0;
+                } else {
+                    let margin = (hi - lo) * 0.05;
+                    if !state.lut_wrap_2pi {
+                        lo -= margin;
+                        hi += margin;
+                    }
+                }
+                let span = (hi - lo).max(1.0);
+                let map_pt = |rx: f32, my: f32| -> Pos2 {
+                    let tx = ((rx - lo) / span).clamp(0.0, 1.0);
+                    let ty = ((my - lo) / span).clamp(0.0, 1.0);
+                    Pos2::new(inner.left() + tx * inner.width(), inner.bottom() - ty * inner.height())
+                };
+
+                // Subtle 4-division grid
+                let grid_col = border.gamma_multiply(0.45);
+                for k in 0..=4 {
+                    let frac = k as f32 / 4.0;
+                    let v = lo + frac * span;
+                    let gx = inner.left() + frac * inner.width();
+                    let gy = inner.bottom() - frac * inner.height();
+                    painter.line_segment(
+                        [Pos2::new(gx, inner.top()), Pos2::new(gx, inner.bottom())],
+                        Stroke::new(0.8, grid_col),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(inner.left(), gy), Pos2::new(inner.right(), gy)],
+                        Stroke::new(0.8, grid_col),
+                    );
+                    if k == 0 || k == 2 || k == 4 {
+                        painter.text(
+                            Pos2::new(gx, inner.bottom() + 4.0),
+                            egui::Align2::CENTER_TOP,
+                            format!("{v:.0}°"),
+                            egui::FontId::monospace(9.5),
+                            text_muted,
+                        );
+                        painter.text(
+                            Pos2::new(inner.left() - 4.0, gy),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{v:.0}°"),
+                            egui::FontId::monospace(9.5),
+                            text_muted,
+                        );
+                    }
+                }
+
+                // Identity reference line y = x
+                painter.line_segment(
+                    [map_pt(lo, lo), map_pt(hi, hi)],
+                    Stroke::new(1.2, text_muted.gamma_multiply(0.65)),
+                );
+
+                // LUT polyline
+                let screen_pts: Vec<Pos2> = pts.iter().map(|&(_, rx, my)| map_pt(rx, my)).collect();
+                painter.add(egui::Shape::line(screen_pts.clone(), Stroke::new(2.0, accent)));
+
+                // Knot markers
+                for (&(orig_idx, _, _), &sp) in pts.iter().zip(screen_pts.iter()) {
+                    let is_sel = orig_idx == state.lut_index as usize;
+                    painter.circle_filled(sp, if is_sel { 4.5 } else { 3.0 }, if is_sel { warning } else { accent });
+                }
+
+                // Tiny legend
+                painter.text(
+                    Pos2::new(inner.left() + 6.0, inner.top() + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    "LUT curve vs y=x reference",
+                    egui::FontId::proportional(10.0),
+                    text_muted,
+                );
+            }
+        });
+}
+
 /// Section 2 (stacked directly below `Motors & Hardware`): External & Joint Sensors.
 /// Houses all non-motor sensors (joint output encoders, auxiliary bus sensors, user-added external ICs).
 #[allow(clippy::too_many_arguments)]
@@ -4762,7 +5564,7 @@ fn render_external_sensors_section(
                         ui.set_width(tuning_w);
                         ui.set_max_width(tuning_w);
                         ui.label(
-                            RichText::new("Sensor Bus & Hardware Filtering (0x54..0x5A)")
+                            RichText::new("Sensor Filtering")
                                 .size(12.5)
                                 .strong()
                                 .color(text_main),
@@ -4770,35 +5572,6 @@ fn render_external_sensors_section(
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-
-                            // Bus Frequency (Hz)
-                            ui.label(RichText::new("Bus Freq:").size(11.5).color(text_muted));
-                            let mut freq_changed = false;
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut state.sensor_bus_freq_hz)
-                                        .range(100_000..=16_000_000)
-                                        .speed(50_000.0)
-                                        .suffix(" Hz"),
-                                )
-                                .changed()
-                            {
-                                freq_changed = true;
-                            }
-                            for (lbl, hz) in [("100k", 100_000u32), ("400k", 400_000), ("1M", 1_000_000), ("4M", 4_000_000)] {
-                                if ui_kit::compact_button(ui, theme, lbl, state.sensor_bus_freq_hz == hz).clicked() {
-                                    state.sensor_bus_freq_hz = hz;
-                                    freq_changed = true;
-                                }
-                            }
-                            if freq_changed {
-                                state.dirty = true;
-                                worker.send(WorkerCommand::WriteRegister {
-                                    node_id: active_node,
-                                    address: registers::MB_SENSOR_BUS_FREQ_HZ,
-                                    data: state.sensor_bus_freq_hz.to_le_bytes().to_vec(),
-                                });
-                            }
 
                             // Magnetic / Full-Scale Range
                             ui.label(RichText::new("Range:").size(11.5).color(text_muted));
@@ -5354,7 +6127,7 @@ fn render_motor_diagnostics_pane(
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
-                            "V_out: {:+.2} V  ·  Duty: {:+.1}%  ·  PWM: {} Hz  ·  Polarity: {}",
+                            "V_out: {:+.2} V  ·  Duty: {:+.1}%  ·  PWM: {} Hz  ·  Direction: {}",
                             v_out,
                             duty_pct,
                             m.pwm_frequency_hz,
@@ -5416,7 +6189,7 @@ fn render_motor_diagnostics_pane(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_auto_calibrate_section(
+pub(crate) fn render_auto_calibrate_section(
     state: &mut CalibrationState,
     ui: &mut Ui,
     worker: &WorkerHandles,
@@ -5429,6 +6202,18 @@ fn render_auto_calibrate_section(
     warning: egui::Color32,
     danger: egui::Color32,
 ) {
+    let has_tmag5273 = state.sensors.iter().any(|s| {
+        s.short_chip.to_ascii_lowercase().contains("tmag")
+            || s.name.to_ascii_lowercase().contains("tmag")
+    });
+    let has_2dof_hardware = state.motors.len() >= 2;
+    if !has_2dof_hardware {
+        state.auto_calib_is_2dof = false;
+    }
+    if !has_tmag5273 {
+        state.auto_calib_tmag_ellipse = false;
+    }
+
     Frame::new()
         .fill(surface)
         .stroke(Stroke::new(1.0, border))
@@ -5437,32 +6222,81 @@ fn render_auto_calibrate_section(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("1-CLICK AUTO-CALIBRATE (6-STAGE)")
+                    RichText::new("2-DOF WORKSPACE & AUTO-CALIBRATION")
                         .size(12.0)
                         .strong()
                         .color(text_main),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let abort_btn = ui.add_enabled(
-                        state.auto_calib_running,
-                        egui::Button::new(RichText::new("Abort / E-Stop").size(11.0).color(egui::Color32::WHITE))
-                            .fill(danger),
+                        state.calib_2d_running || state.auto_calib_running,
+                        egui::Button::new(
+                            RichText::new("Abort / E-Stop")
+                                .size(11.0)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(danger),
                     );
                     if abort_btn.clicked() {
-                        worker.send(WorkerCommand::AbortAutoCalibrate {
+                        if state.calib_2d_running {
+                            worker.send(WorkerCommand::Abort2DWorkspaceCalib {
+                                node_id: state.active_node_id,
+                            });
+                        }
+                        if state.auto_calib_running {
+                            worker.send(WorkerCommand::AbortAutoCalibrate {
+                                node_id: state.active_node_id,
+                            });
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.calib_2d_running,
+                            egui::Button::new(RichText::new("Read Boundary").size(11.0)),
+                        )
+                        .clicked()
+                    {
+                        worker.send(WorkerCommand::ReadBoundaryLut2D {
                             node_id: state.active_node_id,
                         });
                     }
-                    let start_btn = ui.add_enabled(
-                        !state.auto_calib_running,
-                        egui::Button::new(RichText::new("Auto-Calibrate").size(11.0).color(egui::Color32::WHITE))
+                });
+            });
+
+            if !has_2dof_hardware {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Single-axis configuration detected. 2-DOF workspace calibration requires at least 2 motors.")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut state.auto_calib_scan_sensors, "Scan Sensors");
+                    if has_tmag5273 {
+                        ui.checkbox(&mut state.auto_calib_tmag_ellipse, "TMAG5273 Ellipse");
+                    }
+                    ui.checkbox(&mut state.auto_calib_use_adrc, "ADRC Outer-Loop");
+                    ui.checkbox(&mut state.auto_calib_commit_flash, "Commit Flash + .cfg");
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !state.auto_calib_running,
+                            egui::Button::new(
+                                RichText::new("Run 1-DOF Auto-Calibrate")
+                                    .size(11.0)
+                                    .color(egui::Color32::WHITE),
+                            )
                             .fill(accent),
-                    );
-                    if start_btn.clicked() {
+                        )
+                        .clicked()
+                    {
                         state.auto_calib_running = true;
                         state.auto_calib_progress = 0.0;
                         state.auto_calib_stage_label = "1. Pre-Flight".to_string();
-                        state.auto_calib_status = "Starting 6-stage wizard...".to_string();
+                        state.auto_calib_status = "Starting auto-calibration...".to_string();
                         worker.send(WorkerCommand::StartAutoCalibrate {
                             options: bareconfig_core::engine::auto_calib::AutoCalibOptions {
                                 node_id: state.active_node_id,
@@ -5472,43 +6306,341 @@ fn render_auto_calibrate_section(
                                 ini_path: None,
                                 scan_sensors: state.auto_calib_scan_sensors,
                                 tmag_ellipse_calib: state.auto_calib_tmag_ellipse,
-                                is_2dof: state.auto_calib_is_2dof,
+                                is_2dof: false,
                                 use_adrc: state.auto_calib_use_adrc,
                                 commit_flash: state.auto_calib_commit_flash,
                             },
                         });
                     }
+                    ui.label(RichText::new(&state.auto_calib_status).size(11.0).color(text_muted));
                 });
-            });
+                return;
+            }
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut state.auto_calib_scan_sensors, "Scan Sensors");
-                ui.checkbox(&mut state.auto_calib_tmag_ellipse, "TMAG5273 Ellipse");
-                ui.checkbox(&mut state.auto_calib_is_2dof, "2-DOF Workspace");
-                ui.checkbox(&mut state.auto_calib_use_adrc, "ADRC Outer-Loop");
-                ui.checkbox(&mut state.auto_calib_commit_flash, "Commit Flash + .cfg");
-            });
-
-            ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new(state.auto_calib_progress.clamp(0.0, 1.0))
-                    .show_percentage()
-                    .text(format!("{}", state.auto_calib_stage_label)),
+            // Step 1: Configure (Safety First)
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("1. CONFIGURE (SAFETY FIRST)")
+                    .size(10.5)
+                    .strong()
+                    .color(text_muted),
             );
             ui.add_space(4.0);
-            let status_color = if let Some(r) = &state.auto_calib_last_report {
-                if r.succeeded {
-                    success
-                } else if r.aborted {
-                    warning
-                } else {
-                    danger
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut state.calib_2d_freedrive_mode, false, "Auto Sweep (16-ray)");
+                ui.selectable_value(&mut state.calib_2d_freedrive_mode, true, "Freedrive Trace");
+                ui.separator();
+                ui.checkbox(&mut state.auto_calib_scan_sensors, "Scan Sensors");
+                if has_tmag5273 {
+                    ui.checkbox(&mut state.auto_calib_tmag_ellipse, "TMAG5273 Ellipse");
                 }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("calib_2d_params_grid")
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Probe Limit (A)").size(11.0).color(text_muted));
+                    ui.add(
+                        egui::DragValue::new(&mut state.calib_2d_probe_limit_a)
+                            .speed(0.02)
+                            .range(0.05..=5.0)
+                            .fixed_decimals(2),
+                    );
+                    ui.label(RichText::new("Sweep Speed (rad/s)").size(11.0).color(text_muted));
+                    ui.add(
+                        egui::DragValue::new(&mut state.calib_2d_sweep_vel_rad_s)
+                            .speed(0.05)
+                            .range(0.1..=10.0)
+                            .fixed_decimals(2),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Stall Threshold").size(11.0).color(text_muted));
+                    ui.add(
+                        egui::DragValue::new(&mut state.calib_2d_stall_thresh)
+                            .speed(0.01)
+                            .range(0.005..=2.0)
+                            .fixed_decimals(3),
+                    );
+                    ui.label(RichText::new("Safety Margin (°)").size(11.0).color(text_muted));
+                    ui.add(
+                        egui::DragValue::new(&mut state.calib_2d_margin_deg)
+                            .speed(0.5)
+                            .range(0.0..=30.0)
+                            .fixed_decimals(1),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !state.calib_2d_running {
+                    let start_label = if state.calib_2d_freedrive_mode {
+                        "Start Freedrive Trace"
+                    } else {
+                        "Start 16-Ray Sweep"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(start_label)
+                                    .size(11.0)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(accent),
+                        )
+                        .clicked()
+                    {
+                        state.calib_2d_running = true;
+                        state.calib_2d_progress = 0.0;
+                        state.calib_2d_rays_done = 0;
+                        state.calib_2d_trail_deg.clear();
+                        state.calib_2d_radii_rad = [0.0; 16];
+                        state.calib_2d_has_result = false;
+                        state.calib_2d_status = if state.calib_2d_freedrive_mode {
+                            "Freedrive active — move joint slowly to trace limits, then click Finish.".to_string()
+                        } else {
+                            "Starting 16-ray autonomous perimeter sweep...".to_string()
+                        };
+                        worker.send(WorkerCommand::Start2DWorkspaceCalib {
+                            node_id: state.active_node_id,
+                            freedrive: state.calib_2d_freedrive_mode,
+                            probe_limit: state.calib_2d_probe_limit_a,
+                            sweep_vel: state.calib_2d_sweep_vel_rad_s,
+                            stall_thresh: state.calib_2d_stall_thresh,
+                            margin_deg: state.calib_2d_margin_deg,
+                        });
+                    }
+                } else if state.calib_2d_freedrive_mode {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Finish Freedrive Trace")
+                                    .size(11.0)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(success),
+                        )
+                        .clicked()
+                    {
+                        worker.send(WorkerCommand::Finish2DFreedrive {
+                            node_id: state.active_node_id,
+                        });
+                    }
+                }
+                ui.label(
+                    RichText::new(&state.calib_2d_status)
+                        .size(11.0)
+                        .color(if state.calib_2d_running {
+                            warning
+                        } else if state.calib_2d_has_result {
+                            success
+                        } else {
+                            text_muted
+                        }),
+                );
+            });
+
+            // Step 2: Live Run & Polar Workspace Plot (degrees)
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("2. LIVE RUN & POLAR WORKSPACE PLOT (DEG)")
+                    .size(10.5)
+                    .strong()
+                    .color(text_muted),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::ProgressBar::new(state.calib_2d_progress.clamp(0.0, 1.0))
+                    .show_percentage()
+                    .text(format!(
+                        "State {} · Ray {}/16",
+                        state.calib_2d_state, state.calib_2d_rays_done
+                    )),
+            );
+            ui.add_space(6.0);
+
+            let cx_deg = state.calib_2d_center_rad[0].to_degrees() as f64;
+            let cy_deg = state.calib_2d_center_rad[1].to_degrees() as f64;
+            let margin_deg = state.calib_2d_margin_deg.max(0.0) as f64;
+            let mut boundary_pts: Vec<[f64; 2]> = Vec::with_capacity(17);
+            let mut safe_pts: Vec<[f64; 2]> = Vec::with_capacity(17);
+            let mut min_r_deg = f64::INFINITY;
+            let mut max_r_deg = 0.0f64;
+            let mut zero_rays = 0usize;
+
+            for i in 0..16usize {
+                let r_deg = state.calib_2d_radii_rad[i].to_degrees().max(0.0) as f64;
+                if r_deg <= 0.01 {
+                    zero_rays += 1;
+                } else {
+                    if r_deg < min_r_deg {
+                        min_r_deg = r_deg;
+                    }
+                    if r_deg > max_r_deg {
+                        max_r_deg = r_deg;
+                    }
+                    let theta = (i as f64) * std::f64::consts::TAU / 16.0;
+                    let (st, ct) = theta.sin_cos();
+                    boundary_pts.push([cx_deg + r_deg * ct, cy_deg + r_deg * st]);
+                    let sr = (r_deg - margin_deg).max(0.0);
+                    safe_pts.push([cx_deg + sr * ct, cy_deg + sr * st]);
+                }
+            }
+            let completed_rays = 16usize.saturating_sub(zero_rays);
+            if completed_rays >= 2 {
+                if let Some(&first) = boundary_pts.first() {
+                    boundary_pts.push(first);
+                }
+                if let Some(&first) = safe_pts.first() {
+                    safe_pts.push(first);
+                }
+            }
+            let live_a_deg = state.calib_2d_live_alpha_rad.to_degrees() as f64;
+            let live_b_deg = state.calib_2d_live_beta_rad.to_degrees() as f64;
+            let show_live_cursor = state.calib_2d_running
+                || state.calib_2d_live_alpha_rad.abs() > 1e-4
+                || state.calib_2d_live_beta_rad.abs() > 1e-4;
+
+            egui_plot::Plot::new("calib_2d_polar_plot")
+                .height(220.0)
+                .data_aspect(1.0)
+                .x_axis_label("Alpha (°)")
+                .y_axis_label("Beta (°)")
+                .legend(egui_plot::Legend::default())
+                .show(ui, |plot_ui| {
+                    if !state.calib_2d_trail_deg.is_empty() {
+                        plot_ui.line(
+                            egui_plot::Line::new("Swept Trail (°)", state.calib_2d_trail_deg.clone())
+                                .color(text_muted)
+                                .width(1.5),
+                        );
+                    }
+                    if completed_rays >= 2 && max_r_deg > 0.01 {
+                        plot_ui.line(
+                            egui_plot::Line::new("Boundary (°)", boundary_pts.clone())
+                                .color(accent)
+                                .width(2.0),
+                        );
+                        plot_ui.line(
+                            egui_plot::Line::new("Safe Envelope (°)", safe_pts)
+                                .color(success)
+                                .style(egui_plot::LineStyle::Dashed { length: 6.0 }),
+                        );
+                    }
+                    if completed_rays > 0 && max_r_deg > 0.01 {
+                        plot_ui.points(
+                            egui_plot::Points::new("Ray Hits", boundary_pts)
+                                .color(accent)
+                                .radius(3.0),
+                        );
+                    }
+                    plot_ui.points(
+                        egui_plot::Points::new("Center (α₀, β₀)", vec![[cx_deg, cy_deg]])
+                            .color(warning)
+                            .radius(4.5),
+                    );
+                    if show_live_cursor {
+                        plot_ui.line(
+                            egui_plot::Line::new(
+                                "Cursor Spoke",
+                                vec![[cx_deg, cy_deg], [live_a_deg, live_b_deg]],
+                            )
+                            .color(danger.linear_multiply(0.75))
+                            .width(1.2),
+                        );
+                        plot_ui.points(
+                            egui_plot::Points::new("Live (α, β)", vec![[live_a_deg, live_b_deg]])
+                                .color(danger)
+                                .radius(5.0),
+                        );
+                    }
+                });
+
+            // Step 3: Review & Commit (No Blind Flash Write)
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("3. REVIEW & COMMIT")
+                    .size(10.5)
+                    .strong()
+                    .color(text_muted),
+            );
+            ui.add_space(4.0);
+            if state.calib_2d_has_result {
+                let min_disp = if min_r_deg.is_finite() { min_r_deg } else { 0.0 };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Center: ({cx_deg:.1}°, {cy_deg:.1}°)"))
+                            .size(11.0)
+                            .color(text_main),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Radius: {min_disp:.1}°–{max_r_deg:.1}°"))
+                            .size(11.0)
+                            .color(text_main),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Margin: {:.1}°", state.calib_2d_margin_deg))
+                            .size(11.0)
+                            .color(text_main),
+                    );
+                    if zero_rays > 0 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{zero_rays} unvisited ray(s)"))
+                                .size(11.0)
+                                .color(warning),
+                        );
+                    }
+                });
             } else {
-                text_muted
-            };
-            ui.label(RichText::new(&state.auto_calib_status).size(11.0).color(status_color));
+                ui.label(
+                    RichText::new("No BoundaryLut2D loaded yet. Run a sweep/freedrive or click Read Boundary.")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut state.calib_2d_boundary_enabled, "Enable Boundary Guard");
+                let can_commit = state.calib_2d_has_result && !state.calib_2d_running;
+                if ui
+                    .add_enabled(
+                        can_commit,
+                        egui::Button::new(RichText::new("Apply to RAM").size(11.0)),
+                    )
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::ApplyBoundaryLut2D {
+                        node_id: state.active_node_id,
+                        enabled: state.calib_2d_boundary_enabled,
+                        margin_deg: state.calib_2d_margin_deg,
+                        save_to_flash: false,
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        can_commit,
+                        egui::Button::new(
+                            RichText::new("Save to Flash")
+                                .size(11.0)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(success),
+                    )
+                    .clicked()
+                {
+                    worker.send(WorkerCommand::ApplyBoundaryLut2D {
+                        node_id: state.active_node_id,
+                        enabled: state.calib_2d_boundary_enabled,
+                        margin_deg: state.calib_2d_margin_deg,
+                        save_to_flash: true,
+                    });
+                }
+            });
         });
 }
 
@@ -5691,5 +6823,71 @@ mod tests {
         assert_eq!(sensor_type_from_cfg_str("tmag5273"), SensorType::Tmag5273);
         assert_eq!(sensor_type_from_cfg_str("hall"), SensorType::Hall);
         assert_eq!(sensor_type_from_cfg_str("none"), SensorType::None);
+    }
+
+    #[test]
+    fn remove_motor_preserves_physical_slots_and_add_reclaims_lowest_free_slot() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let worker = WorkerHandles::from_sender(cmd_tx);
+
+        let mut cal = CalibrationState::default();
+        cal.driver_pool = DriverResourcePool {
+            stages: (0..3)
+                .map(|i| bareconfig_core::bsp::driver_pool::DriverStageResource {
+                    stage_idx: i,
+                    cfg_name: format!("m{i}"),
+                    driver_ic: "DRV8311".to_string(),
+                    capable_motor_mask: 0x02,
+                    total_half_bridges: 3,
+                    is_indexed_stepper: false,
+                    has_per_phase_shunts: false,
+                    runtime_configurable: false,
+                    pwm_frequency_hz: 24_000,
+                    preferred_motor_type: MotorType::Bldc,
+                })
+                .collect(),
+        };
+        cal.motors = (0..3)
+            .map(|slot| {
+                let mut m = MotorSlotConfig::default_for(slot);
+                m.name = format!("Motor {}", slot + 1);
+                m.motor_type = MotorType::Bldc;
+                m.allocation = Some(MotorHardwareAllocation {
+                    stage_idx: slot,
+                    hb_start: 0,
+                    hb_count: 3,
+                    port_label: format!("U{slot}/V{slot}/W{slot}"),
+                    motor_type: MotorType::Bldc,
+                });
+                m
+            })
+            .collect();
+
+        // Remove M0: M1 and M2 must keep physical slots 1 and 2.
+        assert!(cal.remove_motor(0, &worker));
+        let slots: Vec<usize> = cal.motors.iter().map(|m| m.slot).collect();
+        assert_eq!(slots, vec![1, 2]);
+        assert!(!cal.remove_motor(0, &worker));
+
+        let cmds: Vec<WorkerCommand> = cmd_rx.try_iter().collect();
+        assert!(
+            !cmds.iter().any(|c| matches!(c, WorkerCommand::SetMotorEnabled { .. })),
+            "remove_motor must not send unsupported SetMotorEnabled commands"
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            WorkerCommand::WriteRegister { address, data, .. }
+                if *address == registers::REG_MOTOR0_TYPE && data == &[MotorType::None as u8]
+        )));
+
+        // Re-adding must reclaim freed physical slot 0.
+        assert!(cal.add_motor(MotorType::Bldc, &worker));
+        let slots: Vec<usize> = cal.motors.iter().map(|m| m.slot).collect();
+        assert_eq!(slots, vec![0, 1, 2]);
+        let add_cmds: Vec<WorkerCommand> = cmd_rx.try_iter().collect();
+        assert!(
+            !add_cmds.iter().any(|c| matches!(c, WorkerCommand::SetMotorEnabled { .. })),
+            "add_motor must not send unsupported SetMotorEnabled commands"
+        );
     }
 }

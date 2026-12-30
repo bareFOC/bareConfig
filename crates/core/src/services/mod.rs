@@ -13,17 +13,22 @@ pub use cfg::{
 };
 pub use flash::{execute_flash, FlashBackend, FlashReport, FlashRequest};
 pub use health::{
-    decode_active_faults, decode_board_health, decode_fault_history, decode_safety_limits,
-    encode_safety_limits_patch, BoardHealthSnapshot, DecodedFault, FaultHistoryEntry,
-    HardwareCapabilitiesView, SafetyLimitsConfig, SafetyLimitsPatch,
+    decode_active_faults, decode_board_health, decode_board_health_multibus, decode_fault_history,
+    decode_safety_limits, encode_safety_limits_patch, BoardHealthSnapshot, DecodedFault,
+    FaultHistoryEntry, HardwareCapabilitiesView, SafetyLimitsConfig, SafetyLimitsPatch,
 };
-pub use joints::{JointConfigInput, JointDefinition, JointKind, JointService};
+pub use joints::{
+    coupling_mask_for_pair, first_coupled_motor_slot, JointConfigInput, JointDefinition, JointKind,
+    JointService, COUPLING_PAIRS,
+};
 pub use motors::{
     parse_motor_type, LogicalMotorView, MotorBankSnapshot, MotorService, MotorUpdatePatch,
     SensorBusConfig, SensorPortView,
 };
 pub use session::{
-    analyze_step_samples, AlignmentReport, ConnectionSnapshot, DiscoveredNodeView, LoopTuningPatch,
-    MotionCommandInput, RegisterViewEntry, SensorBusPatch, SessionConfig, SessionEvent,
-    SessionStatusSnapshot, StepBenchmarkReport, TelemetrySnapshot, WorkbenchSession,
+    analyze_step_samples, i2c_proxy_status_label, AlignmentReport, BoundaryLut2DRay,
+    BoundaryLut2DSnapshot, Calib2DCommandResult, ConnectionSnapshot, DiscoveredNodeView,
+    I2cProxyResult, LoopTuningPatch, MotionCommandInput, RegisterViewEntry, SensorBusPatch,
+    SessionConfig, SessionEvent, SessionStatusSnapshot, StepBenchmarkReport, TelemetrySnapshot,
+    WorkbenchSession,
 };

@@ -1,21 +1,42 @@
-//! Host Communication Setup View.
+//! Communication Setup View.
 //!
-//! Strictly config-driven view displaying ONLY the host communication interfaces
-//! defined in the active board configuration (`[communication.*]`). Transport,
-//! protocol, peripheral, pins, and line rates are **compile-time fixed in `.cfg`**
-//! (single-owner pin rule); the UI only permits enabling/disabling each bus.
+//! Strictly config-driven view organized into three sections:
+//! - **Host Bus**: buses assigned to host communication (`target` / `both`).
+//! - **Sensor Bus**: buses assigned to sensor/slave communication (`master`).
+//! - **Available Buses**: unconfigured buses ready to assign to Host, Sensor, or leave unconfigured.
 
 use egui::{RichText, Ui, Vec2};
-use crate::icons;
 use crate::theme::ThemeMode;
 use crate::ui_kit;
 
-/// A single host communication bus loaded from the active board's `.cfg`.
+/// Assignment role for a board communication bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BusRole {
+    /// Assigned to the board's host communication link.
+    Host,
+    /// Assigned to a sensor / slave peripheral bus.
+    Sensor,
+    /// Unconfigured / available bus.
+    #[default]
+    Unconfigured,
+}
+
+impl BusRole {
+    pub const fn label(self) -> &'static str {
+        match self {
+            BusRole::Host => "Host Bus",
+            BusRole::Sensor => "Sensor Bus",
+            BusRole::Unconfigured => "Unconfigured",
+        }
+    }
+}
+
+/// A single communication bus loaded from the active board's `.cfg`.
 /// All transport and pin fields are immutable at runtime (compile-time fixed).
 #[derive(Debug, Clone)]
 pub struct ConfiguredHostBus {
     pub name: String,
-    /// Lowercase protocol identifier: `uart`, `uart-multibus`, `i2c`, `i3c`, `can`, `usb`.
+    /// Lowercase protocol identifier: `uart`, `uart-multibus`, `uart-single-wire`, `rs485`, `i2c`, `i3c`, `spi`, `can`, `usb`.
     pub protocol: String,
     pub peripheral: String,
     pub bootloader: bool,
@@ -27,23 +48,24 @@ pub struct ConfiguredHostBus {
     pub speed_khz: u32,
     /// Runtime UI enable/disable toggle for this configured bus.
     pub enabled: bool,
+    /// Current assignment: Host Bus, Sensor Bus, or Unconfigured.
+    pub role: BusRole,
 }
 
 impl ConfiguredHostBus {
     pub fn display_label(&self) -> String {
-        let proto = self.protocol.to_ascii_uppercase();
-        if self.name.is_empty() {
-            proto
+        let periph = self.peripheral.trim();
+        if !periph.is_empty() {
+            periph.to_string()
         } else {
-            format!("{} ({proto})", self.name)
+            self.protocol.to_ascii_uppercase()
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct HostCommSettings {
-    /// All host communication buses defined in the active board config.
-    /// Empty when no `[communication.*]` section is present in the config.
+    /// All communication buses defined in the active board config.
     pub configured_buses: Vec<ConfiguredHostBus>,
     /// Index into `configured_buses` currently selected for `Apply Bus & Connect`.
     pub selected_bus_idx: usize,
@@ -92,20 +114,26 @@ impl Default for HostCommSettings {
 }
 
 impl HostCommSettings {
-    /// Returns `true` if at least one configured bus is currently enabled.
+    /// Returns `true` if at least one Host Bus is currently enabled.
     pub fn has_enabled_bus(&self) -> bool {
-        self.configured_buses.iter().any(|b| b.enabled)
+        self.configured_buses
+            .iter()
+            .any(|b| b.role == BusRole::Host && b.enabled)
     }
 
-    /// Synchronize the flat active-bus fields from `configured_buses[selected_bus_idx]`
-    /// (falling back to the first enabled bus if the selected one is disabled).
+    /// Synchronize the flat active-bus fields from the selected enabled Host Bus
+    /// (falling back to the first enabled Host Bus if needed).
     pub fn sync_active_from_selected(&mut self) {
         let target_idx = self
             .configured_buses
             .get(self.selected_bus_idx)
-            .filter(|b| b.enabled)
+            .filter(|b| b.role == BusRole::Host && b.enabled)
             .map(|_| self.selected_bus_idx)
-            .or_else(|| self.configured_buses.iter().position(|b| b.enabled));
+            .or_else(|| {
+                self.configured_buses
+                    .iter()
+                    .position(|b| b.role == BusRole::Host && b.enabled)
+            });
 
         let Some(idx) = target_idx else {
             return;
@@ -149,65 +177,127 @@ pub fn render_host_comm(
     settings: &mut HostCommSettings,
     theme: &ThemeMode,
     col_w: f32,
-) {
-    let text_main = theme.base_content();
-    let text_muted = theme.text_muted();
-    let info_color = theme.info();
-
-    if settings.configured_buses.is_empty() {
-        ui_kit::section_card_titled(
-            ui,
-            theme,
-            col_w,
-            "Host Bus Parameters",
-            "Only communication interfaces defined in the board configuration are shown here.",
-            |_| {},
-            |ui, _inner_w| {
-                ui.label(
-                    RichText::new(
-                        "No host communication interfaces are defined in this board's configuration.",
-                    )
-                    .size(12.5)
-                    .strong()
-                    .color(text_main),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Add one or more [communication <name>] sections (UART, I2C, I3C, CAN, or USB) \
-                         with non-overlapping pins to the board's barefoc.cfg under Boot & Flash -> Config (.cfg). \
-                         Slave buses (such as sensors) stay under their respective Hardware Setup sections.",
-                    )
-                    .size(11.5)
-                    .color(text_muted),
-                );
-            },
-        );
-        return;
-    }
-
+) -> Option<u32> {
     if settings.selected_bus_idx >= settings.configured_buses.len() {
         settings.selected_bus_idx = 0;
     }
 
     let mut changed = false;
-    let bus_count = settings.configured_buses.len();
-    let subtitle = if bus_count == 1 {
-        "Transport, peripheral, and pins are compile-time fixed in .cfg (read-only). Toggle Enabled to activate or deactivate this bus."
-    } else {
-        "Each configured bus owns distinct pins (compile-time fixed in .cfg). Toggle Enabled independently per bus."
-    };
+    let mut new_sensor_freq_hz: Option<u32> = None;
+    let host_indices: Vec<usize> = settings
+        .configured_buses
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == BusRole::Host)
+        .map(|(i, _)| i)
+        .collect();
+    let sensor_indices: Vec<usize> = settings
+        .configured_buses
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == BusRole::Sensor)
+        .map(|(i, _)| i)
+        .collect();
+    let avail_indices: Vec<usize> = settings
+        .configured_buses
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == BusRole::Unconfigured)
+        .map(|(i, _)| i)
+        .collect();
+
+    // 1. Host Bus section
+    render_bus_section(
+        ui,
+        settings,
+        theme,
+        col_w,
+        "Host Bus",
+        "Read-only — initialized from board .cfg at boot.",
+        "No host bus assigned. Assign one from Available Buses below or add a [communication <name>] section in .cfg.",
+        &host_indices,
+        false,
+        &mut changed,
+        &mut new_sensor_freq_hz,
+    );
+
+    ui.add_space(ui_kit::COL_GAP);
+
+    // 2. Sensor Bus section
+    render_bus_section(
+        ui,
+        settings,
+        theme,
+        col_w,
+        "Sensor Bus",
+        "Clock speed is live-configurable via SensorBusFreqHz.",
+        "No sensor bus assigned. Assign one from Available Buses below or define a master bus in .cfg.",
+        &sensor_indices,
+        false,
+        &mut changed,
+        &mut new_sensor_freq_hz,
+    );
+
+    ui.add_space(ui_kit::COL_GAP);
+
+    // 3. Available (unconfigured) Buses section
+    render_bus_section(
+        ui,
+        settings,
+        theme,
+        col_w,
+        "Available Buses",
+        "Unconfigured buses. Assign any bus to Host Bus, Sensor Bus, or leave it unconfigured.",
+        "No unconfigured buses available.",
+        &avail_indices,
+        false,
+        &mut changed,
+        &mut new_sensor_freq_hz,
+    );
+
+    if changed {
+        settings.sync_active_from_selected();
+    }
+    new_sensor_freq_hz
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bus_section(
+    ui: &mut Ui,
+    settings: &mut HostCommSettings,
+    theme: &ThemeMode,
+    col_w: f32,
+    title: &str,
+    subtitle: &str,
+    empty_msg: &str,
+    indices: &[usize],
+    allow_host_select: bool,
+    changed: &mut bool,
+    new_sensor_freq_hz: &mut Option<u32>,
+) {
+    let text_main = theme.base_content();
+    let text_muted = theme.text_muted();
+    let info_color = theme.info();
+    let enabled_count = indices
+        .iter()
+        .filter(|&&i| settings.configured_buses[i].enabled)
+        .count();
 
     ui_kit::section_card_titled(
         ui,
         theme,
         col_w,
-        "Host Bus Parameters",
+        title,
         subtitle,
         |_| {},
         |ui, inner_w| {
-            for idx in 0..bus_count {
-                let is_selected = idx == settings.selected_bus_idx;
+            if indices.is_empty() {
+                ui.label(RichText::new(empty_msg).size(11.5).color(text_muted));
+                return;
+            }
+
+            for (pos, &idx) in indices.iter().enumerate() {
+                let is_selected = allow_host_select && idx == settings.selected_bus_idx;
                 let bus = &mut settings.configured_buses[idx];
                 let border = if is_selected && bus.enabled {
                     theme.primary()
@@ -227,7 +317,36 @@ pub fn render_host_comm(
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let bus_label = bus.display_label();
                             let label_color = if bus.enabled { text_main } else { text_muted };
-                            if ui
+                            if bus.bootloader {
+                                bus.enabled = true;
+                                bus.role = BusRole::Host;
+                                ui.add_enabled(
+                                    false,
+                                    egui::Checkbox::new(
+                                        &mut bus.enabled,
+                                        RichText::new(bus_label)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(text_main),
+                                    ),
+                                )
+                                .on_disabled_hover_text(
+                                    "Bootloader transport is fixed and cannot be disabled at runtime.",
+                                );
+                                ui.label(
+                                    RichText::new("Bootloader")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(info_color),
+                                );
+                            } else if bus.role == BusRole::Unconfigured {
+                                ui.label(
+                                    RichText::new(bus_label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_main),
+                                );
+                            } else if ui
                                 .checkbox(
                                     &mut bus.enabled,
                                     RichText::new(bus_label)
@@ -237,23 +356,43 @@ pub fn render_host_comm(
                                 )
                                 .changed()
                             {
-                                changed = true;
+                                *changed = true;
                             }
-                            if bus.bootloader {
-                                ui.label(
-                                    RichText::new("Bootloader")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(info_color),
-                                );
-                            }
-                            ui.label(
-                                RichText::new("Locked (.cfg)")
-                                    .size(10.5)
-                                    .color(text_muted),
-                            );
-                            if bus_count > 1 && bus.enabled {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if !bus.bootloader {
+                                    egui::ComboBox::from_id_salt(("bus_role_cb", idx))
+                                        .selected_text(match bus.role {
+                                            BusRole::Host => "Host",
+                                            BusRole::Sensor => "Sensor",
+                                            BusRole::Unconfigured => "Assign…",
+                                        })
+                                        .width(88.0)
+                                        .show_ui(ui, |ui| {
+                                            for role in [
+                                                BusRole::Host,
+                                                BusRole::Sensor,
+                                                BusRole::Unconfigured,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut bus.role,
+                                                        role,
+                                                        role.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    if role != BusRole::Unconfigured {
+                                                        bus.enabled = true;
+                                                    }
+                                                    *changed = true;
+                                                }
+                                            }
+                                        });
+                                }
+
+                                if allow_host_select && enabled_count > 1 && bus.enabled {
                                     if ui_kit::compact_button(
                                         ui,
                                         theme,
@@ -263,18 +402,22 @@ pub fn render_host_comm(
                                     .clicked()
                                     {
                                         settings.selected_bus_idx = idx;
-                                        changed = true;
+                                        *changed = true;
                                     }
-                                });
-                            }
+                                }
+                            });
                         });
 
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
 
-                        let val_color = if bus.enabled { text_main } else { text_muted };
-                        egui::Grid::new(("host_bus_ro_grid", idx))
+                        let val_color = if bus.enabled || bus.role == BusRole::Unconfigured {
+                            text_main
+                        } else {
+                            text_muted
+                        };
+                        egui::Grid::new(("bus_ro_grid", title, idx))
                             .num_columns(2)
                             .spacing(Vec2::new(16.0, 4.0))
                             .show(ui, |ui| {
@@ -282,8 +425,11 @@ pub fn render_host_comm(
                                 let proto_label = match bus.protocol.as_str() {
                                     "i2c" => "I2C (static address)",
                                     "i3c" => "I3C (dynamic address)",
-                                    "uart-multibus" => "UART MultiBus",
-                                    "uart" => "UART Serial",
+                                    "spi" => "SPI",
+                                    "uart-multibus" => "UART MultiBus (2-wire split)",
+                                    "uart-single-wire" => "UART Single-Wire (half-duplex)",
+                                    "rs485" => "RS-485 (half-duplex DE)",
+                                    "uart" => "UART Serial (full-duplex)",
                                     "can" => "CAN Bus",
                                     "usb" => "USB Native",
                                     other => other,
@@ -299,16 +445,45 @@ pub fn render_host_comm(
 
                                 match bus.protocol.as_str() {
                                     "i2c" | "i3c" => {
-                                        ui.label(RichText::new("7-bit Address:").size(11.5).color(text_muted));
-                                        ui.label(
-                                            RichText::new(format!("0x{:02X} (dec: {})", bus.address, bus.address))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(val_color),
-                                        );
-                                        ui.end_row();
+                                        if bus.role == BusRole::Host {
+                                            ui.label(RichText::new("7-bit Address:").size(11.5).color(text_muted));
+                                            if bus.bootloader {
+                                                ui.label(
+                                                    RichText::new(format!("0x{:02X} (dec: {})", bus.address, bus.address))
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(val_color),
+                                                );
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    let mut addr_hex = format!("0x{:02X}", bus.address);
+                                                    if ui
+                                                        .add(egui::TextEdit::singleline(&mut addr_hex).desired_width(68.0))
+                                                        .changed()
+                                                    {
+                                                        if let Ok(v) = u8::from_str_radix(
+                                                            addr_hex.trim_start_matches("0x").trim_start_matches("0X"),
+                                                            16,
+                                                        ) {
+                                                            bus.address = if bus.protocol == "i2c" {
+                                                                v.clamp(0x08, 0x77)
+                                                            } else {
+                                                                v
+                                                            };
+                                                            *changed = true;
+                                                        }
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("(dec: {})", bus.address))
+                                                            .size(11.0)
+                                                            .color(text_muted),
+                                                    );
+                                                });
+                                            }
+                                            ui.end_row();
+                                        }
 
-                                        ui.label(RichText::new("Clock / Data Pins:").size(11.5).color(text_muted));
+                                        ui.label(RichText::new("Pins:").size(11.5).color(text_muted));
                                         ui.label(
                                             RichText::new(format!(
                                                 "SCL {}  ·  SDA {}",
@@ -322,12 +497,70 @@ pub fn render_host_comm(
                                         ui.end_row();
 
                                         ui.label(RichText::new("Clock Speed:").size(11.5).color(text_muted));
+                                        if bus.role == BusRole::Sensor {
+                                            egui::ComboBox::from_id_salt(("bus_i2c_spd", title, idx))
+                                                .selected_text(format!("{} kHz", bus.speed_khz))
+                                                .width(104.0)
+                                                .show_ui(ui, |ui| {
+                                                    for spd in [100u32, 400, 1000] {
+                                                        if ui
+                                                            .selectable_value(&mut bus.speed_khz, spd, format!("{spd} kHz"))
+                                                            .changed()
+                                                        {
+                                                            bus.bitrate = spd * 1000;
+                                                            *new_sensor_freq_hz = Some(bus.bitrate);
+                                                            *changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!("{} kHz", bus.speed_khz))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(val_color),
+                                            );
+                                        }
+                                        ui.end_row();
+                                    }
+                                    "spi" => {
+                                        ui.label(RichText::new("Pins:").size(11.5).color(text_muted));
                                         ui.label(
-                                            RichText::new(format!("{} kHz", bus.speed_khz))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(val_color),
+                                            RichText::new(format!(
+                                                "{}  ·  {}",
+                                                pin_or_dash(&bus.tx_scl_pin),
+                                                pin_or_dash(&bus.rx_sda_pin),
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(val_color),
                                         );
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Clock Speed:").size(11.5).color(text_muted));
+                                        if bus.role == BusRole::Sensor {
+                                            egui::ComboBox::from_id_salt(("bus_spi_spd", title, idx))
+                                                .selected_text(format_spi_hz(bus.bitrate))
+                                                .width(104.0)
+                                                .show_ui(ui, |ui| {
+                                                    for hz in [500_000u32, 1_000_000, 2_000_000, 4_000_000, 8_000_000, 10_000_000] {
+                                                        if ui
+                                                            .selectable_value(&mut bus.bitrate, hz, format_spi_hz(hz))
+                                                            .changed()
+                                                        {
+                                                            *new_sensor_freq_hz = Some(hz);
+                                                            *changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format_spi_hz(bus.bitrate))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(val_color),
+                                            );
+                                        }
                                         ui.end_row();
                                     }
                                     "can" => {
@@ -349,7 +582,7 @@ pub fn render_host_comm(
                                         );
                                         ui.end_row();
 
-                                        ui.label(RichText::new("TX / RX Pins:").size(11.5).color(text_muted));
+                                        ui.label(RichText::new("Pins:").size(11.5).color(text_muted));
                                         ui.label(
                                             RichText::new(format!(
                                                 "TX {}  ·  RX {}",
@@ -365,7 +598,7 @@ pub fn render_host_comm(
                                     "usb" => {
                                         ui.label(RichText::new("Interface:").size(11.5).color(text_muted));
                                         ui.label(
-                                            RichText::new("CDC serial / DFU / RP2350 Picoboot UF2")
+                                            RichText::new("Native USB")
                                                 .size(11.5)
                                                 .color(val_color),
                                         );
@@ -381,18 +614,18 @@ pub fn render_host_comm(
                                         );
                                         ui.end_row();
 
-                                        let (a_lbl, b_lbl) = if bus.protocol == "uart-multibus" {
-                                            ("DOWN", "UP")
-                                        } else {
-                                            ("TX", "RX")
-                                        };
                                         ui.label(RichText::new("Pins:").size(11.5).color(text_muted));
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{a_lbl} {}  ·  {b_lbl} {}",
+                                        let pins_text = if bus.protocol == "uart-single-wire" && bus.rx_sda_pin.is_empty() {
+                                            format!("{}", pin_or_dash(&bus.tx_scl_pin))
+                                        } else {
+                                            format!(
+                                                "TX {}  ·  RX {}",
                                                 pin_or_dash(&bus.tx_scl_pin),
                                                 pin_or_dash(&bus.rx_sda_pin),
-                                            ))
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(pins_text)
                                             .monospace()
                                             .size(11.5)
                                             .color(val_color),
@@ -403,44 +636,12 @@ pub fn render_host_comm(
                             });
                     });
 
-                if idx + 1 < bus_count {
+                if pos + 1 < indices.len() {
                     ui.add_space(8.0);
                 }
             }
         },
     );
-
-    if changed {
-        settings.sync_active_from_selected();
-    }
-
-    ui.add_space(ui_kit::COL_GAP);
-
-    // Compile-time single-owner pin policy notice
-    ui_kit::section_card(ui, theme, col_w, |ui, _inner_w| {
-        ui.horizontal_top(|ui| {
-            icons::render_icon(ui, "shield-check", 18.0, info_color);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Compile-Time Pin Ownership (.cfg)")
-                        .size(12.5)
-                        .strong()
-                        .color(text_main),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "Each physical pin belongs to exactly one [communication <name>] transport \
-                         at compile time (validated by bare-bsp and bareBoot). To change protocol, \
-                         peripheral, or pins, edit Boot & Flash -> Config (.cfg) and rebuild.",
-                    )
-                    .size(11.5)
-                    .color(text_muted),
-                );
-            });
-        });
-    });
 }
 
 fn pin_or_dash(pin: &str) -> &str {
@@ -449,5 +650,15 @@ fn pin_or_dash(pin: &str) -> &str {
         "—"
     } else {
         trimmed
+    }
+}
+
+fn format_spi_hz(hz: u32) -> String {
+    if hz >= 1_000_000 && hz % 1_000_000 == 0 {
+        format!("{} MHz", hz / 1_000_000)
+    } else if hz >= 1_000 {
+        format!("{} kHz", hz / 1_000)
+    } else {
+        format!("{hz} Hz")
     }
 }

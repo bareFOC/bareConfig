@@ -159,9 +159,6 @@ pub fn render_board_health(
             if ui_kit::primary_button(ui, theme, "Refresh Diagnostics", true).clicked() {
                 do_refresh = true;
             }
-            if ui_kit::secondary_button(ui, theme, "Save NVM", true).clicked() {
-                do_save_nvm = true;
-            }
         },
     );
 

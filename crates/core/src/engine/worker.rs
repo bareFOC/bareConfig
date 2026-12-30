@@ -105,6 +105,11 @@ pub enum WorkerCommand {
     WriteRegister { node_id: u8, address: u16, data: Vec<u8> },
     ReadControlTable { node_id: u8 },
     SetTorqueEnable { node_id: u8, enable: bool },
+    /// Hardened synchronous emergency stop across one or more nodes: clears
+    /// active calibration/homing/open-loop state, writes `MB_ENABLE_ALL=0`,
+    /// `MB_CALIB_COMMAND=2`, disables and zeroes slots `0..4`, and writes a
+    /// final `MB_ENABLE_ALL=0`.
+    EmergencyStopAll { node_ids: Vec<u8> },
     SetGoalVelocity { node_id: u8, velocity: f32 },
     SetGoalPosition { node_id: u8, position: f32 },
     SetGoalCurrent { node_id: u8, current: f32 },
@@ -239,6 +244,39 @@ pub enum WorkerCommand {
     AbortAutoCalibrate {
         node_id: u8,
     },
+    /// Starts a 2-DOF autonomous workspace calibration sweep (`cmd=9`) or freedrive trace (`cmd=10`).
+    Start2DWorkspaceCalib {
+        node_id: u8,
+        freedrive: bool,
+        probe_limit: f32,
+        sweep_vel: f32,
+        stall_thresh: f32,
+        margin_deg: f32,
+    },
+    /// Finishes an active 2-DOF freedrive teach-and-trace recording (`cmd=7`).
+    Finish2DFreedrive {
+        node_id: u8,
+    },
+    /// Aborts any active 2-DOF calibration routine (`cmd=2`) and disarms torque (`MB_ENABLE=0`).
+    Abort2DWorkspaceCalib {
+        node_id: u8,
+    },
+    /// Reads the live joint configuration (`MB_COUPLING_MASK`, `MB_SENSOR_MAP`,
+    /// `MB_NUM_MOTORS`, and `MB_JOINT0_NAME..MB_JOINT3_NAME`) from a MultiBus node.
+    ReadJointConfig {
+        node_id: u8,
+    },
+    /// Reads the 16-ray `BoundaryLut2D` table (center, margin, enabled, 16 radii) from the device.
+    ReadBoundaryLut2D {
+        node_id: u8,
+    },
+    /// Enables/disables the discovered 2-DOF boundary in RAM and optionally saves to flash (`0x0370 = 0x55`).
+    ApplyBoundaryLut2D {
+        node_id: u8,
+        enabled: bool,
+        margin_deg: f32,
+        save_to_flash: bool,
+    },
     /// Switches the active node address targeted by the live `ControlTableClient`
     /// so `tick_telemetry()` immediately polls the selected node (e.g. `0x20` vs `0x21`).
     SetActiveNode {
@@ -311,7 +349,12 @@ pub struct TelemetryData {
     pub dyn_sensor_mag_fields: Vec<f32>,
     pub dyn_sensor_mag_xyz: Vec<Option<[f32; 3]>>,
     pub dyn_sensor_bus_addrs: Vec<u8>,
+    pub dyn_sensor_types: Vec<u8>,
+    /// Live sensor bus clock frequency in Hz from `MB_SENSOR_BUS_FREQ_HZ` (`0x021C`).
+    pub sensor_bus_freq_hz: Option<u32>,
     pub scanned_sensor_addrs: Option<Vec<u8>>,
+    /// Per-address `(bus_addr_or_cs, SCAN_FLAG_*)` health flags from the latest scan registers.
+    pub scanned_sensor_health: Option<Vec<(u8, u8)>>,
     pub dyn_sensor_crc_errors: Vec<u16>,
     pub dyn_motor_positions: Vec<f32>,
     pub dyn_motor_velocities: Vec<f32>,
@@ -376,6 +419,9 @@ pub struct DiscoveredSensorInfo {
     pub sensor_type_id: u8,
     pub bus_addr_or_cs: u8,
     pub max_freq_hz: u32,
+    /// 2-bit health flag decoded from scan record byte 2 (`SCAN_FLAG_LIVE`, `SCAN_FLAG_ZERO_FIELD`, `SCAN_FLAG_UNRESPONSIVE`).
+    #[serde(default)]
+    pub health_flags: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -387,7 +433,14 @@ pub enum UiEvent {
     Error(String),
     Progress(u8),
     NodeDiscovered(DiscoveredNode),
+    BoardNameUpdated {
+        node_id: u8,
+        board_name: String,
+    },
     BusScanComplete { found_count: usize },
+    /// Lightweight result of a periodic background multi-drop bridge scan.
+    /// Does not clear tabs, overwrite live board names, or reset active selection.
+    BridgeNodesRefreshed { nodes: Vec<DiscoveredNode> },
     Telemetry(TelemetryData),
     ControlTableData { node_id: u8, table: Vec<u8> },
     RegisterValue { node_id: u8, address: u16, data: Vec<u8> },
@@ -451,6 +504,29 @@ pub enum UiEvent {
     },
     AutoCalibProgress(crate::engine::auto_calib::AutoCalibProgress),
     AutoCalibFinished(crate::engine::auto_calib::AutoCalibReport),
+    Calib2DStatus {
+        node_id: u8,
+        state: u8,
+        progress: f32,
+        rays_done: u8,
+        alpha_rad: f32,
+        beta_rad: f32,
+    },
+    BoundaryLut2DData {
+        node_id: u8,
+        enabled: bool,
+        center_alpha_rad: f32,
+        center_beta_rad: f32,
+        margin_rad: f32,
+        radii_rad: [f32; 16],
+    },
+    JointConfigLoaded {
+        node_id: u8,
+        coupling_mask: u8,
+        sensor_map: [u8; 4],
+        joint_names: [String; 4],
+        num_motors: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,6 +973,11 @@ struct WasmSimWorker {
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
     active_homing: Option<ActiveHomingJob>,
+    calib_2d_poll_node: Option<u8>,
+    armed_nodes: std::collections::BTreeSet<u8>,
+    flash_in_progress: bool,
+    known_bridge_nodes: Vec<u8>,
+    last_calib_2d_poll_s: f64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1005,6 +1086,11 @@ impl WasmSimWorker {
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
             active_homing: None,
+            calib_2d_poll_node: None,
+            armed_nodes: std::collections::BTreeSet::new(),
+            flash_in_progress: false,
+            known_bridge_nodes: Vec::new(),
+            last_calib_2d_poll_s: -1.0,
         }
     }
 
@@ -1178,6 +1264,45 @@ impl WasmSimWorker {
                     node_id,
                     masks: self.sim_sensor_masks,
                 });
+            }
+            WorkerCommand::EmergencyStopAll { node_ids } => {
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                self.calib_2d_poll_node = None;
+                self.sim_target_vel = 0.0;
+                for v in &mut self.sim_motor_target_vel {
+                    *v = 0.0;
+                }
+                for ol in &mut self.sim_motor_open_loop {
+                    *ol = false;
+                }
+                if let Some(job) = self.active_homing.take() {
+                    let _ = self.event_tx.send(UiEvent::HomingComplete {
+                        joint_index: job.joint_index,
+                        success: false,
+                        homing_offset_rad: 0.0,
+                        min_limit_deg: -180.0,
+                        max_limit_deg: 180.0,
+                        message: "Homing aborted by E-STOP.".to_string(),
+                    });
+                }
+                for node_id in node_ids {
+                    let _ = self.event_tx.send(UiEvent::Calib2DStatus {
+                        node_id,
+                        state: 0,
+                        progress: 0.0,
+                        rays_done: 0,
+                        alpha_rad: 0.0,
+                        beta_rad: 0.0,
+                    });
+                }
+                let msg = "E-STOP executed (all motors disarmed, calibration aborted)";
+                let _ = self.event_tx.send(UiEvent::Status(msg.to_string()));
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[0x00, 0x08, 0x00],
+                    msg,
+                );
             }
             WorkerCommand::SetTorqueEnable { enable, .. } => {
                 self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
@@ -1390,24 +1515,28 @@ impl WasmSimWorker {
                         sensor_type_id: registers::SensorType::Mt6701 as u8,
                         bus_addr_or_cs: 0x00,
                         max_freq_hz: 1_000_000,
+                        health_flags: registers::SCAN_FLAG_LIVE,
                     },
                     DiscoveredSensorInfo {
                         sensor_type: "AS5600 (I2C)".to_string(),
                         sensor_type_id: registers::SensorType::As5600 as u8,
                         bus_addr_or_cs: 0x36,
                         max_freq_hz: 400_000,
+                        health_flags: registers::SCAN_FLAG_LIVE,
                     },
                     DiscoveredSensorInfo {
                         sensor_type: "TMAG5273 (I2C)".to_string(),
                         sensor_type_id: registers::SensorType::Tmag5273 as u8,
                         bus_addr_or_cs: 0x35,
                         max_freq_hz: 1_000_000,
+                        health_flags: registers::SCAN_FLAG_LIVE,
                     },
                     DiscoveredSensorInfo {
                         sensor_type: "MT6701 (SSI/SPI)".to_string(),
                         sensor_type_id: registers::SensorType::Mt6701 as u8,
                         bus_addr_or_cs: 0x01,
                         max_freq_hz: 1_000_000,
+                        health_flags: registers::SCAN_FLAG_LIVE,
                     },
                 ];
                 let _ = self.event_tx.send(UiEvent::SensorSlotMasks {
@@ -1803,6 +1932,16 @@ impl WasmSimWorker {
                     .event_tx
                     .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 1, 7, false)));
             }
+            WorkerCommand::ReadJointConfig { .. } => {}
+            WorkerCommand::Start2DWorkspaceCalib { .. }
+            | WorkerCommand::Finish2DFreedrive { .. }
+            | WorkerCommand::Abort2DWorkspaceCalib { .. }
+            | WorkerCommand::ReadBoundaryLut2D { .. }
+            | WorkerCommand::ApplyBoundaryLut2D { .. } => {
+                let _ = self.event_tx.send(UiEvent::Error(
+                    "2-DOF workspace calibration requires a live hardware connection.".to_string(),
+                ));
+            }
             WorkerCommand::Shutdown => {}
         }
     }
@@ -2040,7 +2179,10 @@ impl WasmSimWorker {
             dyn_sensor_mag_fields,
             dyn_sensor_mag_xyz: Vec::new(),
             dyn_sensor_bus_addrs: Vec::new(),
+            dyn_sensor_types: Vec::new(),
+            sensor_bus_freq_hz: None,
             scanned_sensor_addrs: None,
+            scanned_sensor_health: None,
             dyn_sensor_crc_errors,
             dyn_motor_positions,
             dyn_motor_velocities,
@@ -2066,7 +2208,11 @@ struct WorkerState {
     last_mag_poll_s: f64,
     cached_slot_mags: [(Option<[f32; 3]>, f32); 4],
     cached_slot_addrs: [u8; 4],
+    cached_slot_types: [u8; 4],
+    cached_sensor_bus_freq_hz: Option<u32>,
+    cached_bus_voltage_v: Option<f32>,
     cached_scan_addrs: Option<Vec<u8>>,
+    cached_scan_health: Option<Vec<(u8, u8)>>,
     cached_mag_node: u8,
     sim_vel: f32,
     sim_target_pos: f32,
@@ -2085,6 +2231,16 @@ struct WorkerState {
     #[allow(dead_code)]
     sim_sensor_map: [u8; 4],
     active_homing: Option<ActiveHomingJob>,
+    calib_2d_poll_node: Option<u8>,
+    armed_nodes: std::collections::BTreeSet<u8>,
+    flash_in_progress: bool,
+    known_bridge_nodes: Vec<u8>,
+    last_calib_2d_poll_s: f64,
+    calib_2d_last_ray_progress: u8,
+    calib_2d_live_center_loaded: bool,
+    calib_2d_live_center_rad: [f32; 2],
+    calib_2d_live_margin_rad: f32,
+    calib_2d_live_radii_rad: [f32; 16],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2166,7 +2322,11 @@ impl WorkerState {
             last_mag_poll_s: -1.0,
             cached_slot_mags: [(None, 0.0); 4],
             cached_slot_addrs: [0; 4],
+            cached_slot_types: [0; 4],
+            cached_sensor_bus_freq_hz: None,
+            cached_bus_voltage_v: None,
             cached_scan_addrs: None,
+            cached_scan_health: None,
             cached_mag_node: 0,
             sim_vel: 0.0,
             sim_target_pos: 0.0,
@@ -2184,6 +2344,16 @@ impl WorkerState {
             sim_active_slot: 0,
             sim_sensor_map: [0, 1, 2, 3],
             active_homing: None,
+            calib_2d_poll_node: None,
+            armed_nodes: std::collections::BTreeSet::new(),
+            flash_in_progress: false,
+            known_bridge_nodes: Vec::new(),
+            last_calib_2d_poll_s: -1.0,
+            calib_2d_last_ray_progress: 0,
+            calib_2d_live_center_loaded: false,
+            calib_2d_live_center_rad: [0.0; 2],
+            calib_2d_live_margin_rad: 0.0,
+            calib_2d_live_radii_rad: [0.0; 16],
         }
     }
 
@@ -2211,6 +2381,8 @@ impl WorkerState {
     fn run(&mut self, command_rx: Receiver<WorkerCommand>) {
         let mut last_telemetry_poll = Instant::now();
         let telemetry_interval = std::time::Duration::from_millis(50);
+        let mut last_bridge_scan = Instant::now();
+        let bridge_scan_interval = std::time::Duration::from_secs(3);
 
         loop {
             if self.active_transport.is_some() {
@@ -2236,6 +2408,11 @@ impl WorkerState {
             if self.active_transport.is_some() && last_telemetry_poll.elapsed() >= telemetry_interval {
                 last_telemetry_poll = Instant::now();
                 self.tick_telemetry();
+            }
+
+            if self.client.is_some() && last_bridge_scan.elapsed() >= bridge_scan_interval {
+                last_bridge_scan = Instant::now();
+                self.auto_scan_bridge_nodes();
             }
 
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2342,12 +2519,24 @@ impl WorkerState {
             WorkerCommand::Disconnect => {
                 self.client = None;
                 self.active_transport = None;
+                self.armed_nodes.clear();
+                self.known_bridge_nodes.clear();
+                self.flash_in_progress = false;
                 let _ = self.event_tx.send(UiEvent::Disconnected);
                 let _ = self.event_tx.send(UiEvent::Status("Disconnected".to_string()));
             }
             WorkerCommand::SetActiveNode { node_id } => {
+                let mut should_read_joint_cfg = false;
                 if let Some(client) = &mut self.client {
                     client.set_node(node_id);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let HardwareTransport::Passthrough(pt) = client.transport_mut() {
+                        pt.set_default_addr(node_id);
+                    }
+                    should_read_joint_cfg = is_multibus_transport(client.transport_mut());
+                }
+                if should_read_joint_cfg {
+                    self.read_joint_config(node_id);
                 }
             }
             WorkerCommand::SetBoardName {
@@ -2396,6 +2585,10 @@ impl WorkerState {
                                     name.trim()
                                 )));
                             }
+                            let _ = self.event_tx.send(UiEvent::BoardNameUpdated {
+                                node_id,
+                                board_name: name.trim().to_string(),
+                            });
                         }
                         Err(e) => {
                             let _ = self
@@ -2436,17 +2629,69 @@ impl WorkerState {
                             let _ = self.event_tx.send(UiEvent::Error(format!("ReadRegister 0x{address:04X} failed: {e}")));
                         }
                     }
-                } else {
+                } else if matches!(
+                    self.active_transport.as_ref(),
+                    Some(TransportConfig::Simulated { .. })
+                ) {
                     let addr = address as usize;
                     if addr + len <= self.sim_table.len() {
                         let data = self.sim_table[addr..addr + len].to_vec();
                         let _ = self.event_tx.send(UiEvent::RegisterValue { node_id, address, data });
+                    } else {
+                        let _ = self.event_tx.send(UiEvent::Error(format!(
+                            "ReadRegister 0x{address:04X} (len {len}) out of simulated table range ({} bytes)",
+                            self.sim_table.len()
+                        )));
                     }
+                } else {
+                    let _ = self.event_tx.send(UiEvent::Error(format!(
+                        "ReadRegister 0x{address:04X} failed: not connected to an active transport"
+                    )));
                 }
             }
             WorkerCommand::WriteRegister { node_id, address, data } => {
                 if let Some(client) = &mut self.client {
-                    match client.transport_mut().write(node_id, address, &data) {
+                    let write_res = client.transport_mut().write(node_id, address, &data);
+                    let updated_board_name = if write_res.is_ok() {
+                        let use_mb = is_multibus_transport(client.transport_mut());
+                        let is_enable_reg = if use_mb {
+                            address == registers::MB_ENABLE || address == registers::MB_ENABLE_ALL
+                        } else {
+                            address == registers::REG_TORQUE_ENABLE
+                        };
+                        if is_enable_reg {
+                            if data.first().copied().unwrap_or(0) != 0 {
+                                self.armed_nodes.insert(node_id);
+                            } else {
+                                self.armed_nodes.remove(&node_id);
+                            }
+                        }
+                        let (base, span) = if use_mb {
+                            (registers::MB_BOARD_NAME, 16u16)
+                        } else {
+                            (registers::REG_BOARD_NAME, 15u16)
+                        };
+                        let write_end = address.saturating_add(data.len() as u16);
+                        if address < base + span && write_end > base {
+                            let mut full_buf = vec![0u8; span as usize];
+                            if client
+                                .transport_mut()
+                                .read(node_id, base, &mut full_buf)
+                                .is_ok()
+                            {
+                                registers::decode_ascii_board_name(&full_buf)
+                            } else if address == base {
+                                registers::decode_ascii_board_name(&data)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match write_res {
                         Ok(()) => {
                             self.record_sniffer(
                                 PacketDirection::HostToNode,
@@ -2454,6 +2699,12 @@ impl WorkerState {
                                 &data,
                                 &format!("WRITE node={node_id} addr=0x{address:04X} len={}", data.len()),
                             );
+                            if let Some(board_name) = updated_board_name {
+                                let _ = self.event_tx.send(UiEvent::BoardNameUpdated {
+                                    node_id,
+                                    board_name,
+                                });
+                            }
                         }
                         Err(e) => {
                             let _ = self.event_tx.send(UiEvent::Error(format!("WriteRegister 0x{address:04X} failed: {e}")));
@@ -2509,20 +2760,134 @@ impl WorkerState {
                     });
                 }
             }
+            WorkerCommand::EmergencyStopAll { node_ids } => {
+                self.calib_2d_poll_node = None;
+                self.last_calib_2d_poll_s = -1.0;
+                self.armed_nodes.clear();
+                self.sim_table[registers::REG_TORQUE_ENABLE as usize] = 0;
+                self.sim_target_vel = 0.0;
+                for v in &mut self.sim_motor_target_vel {
+                    *v = 0.0;
+                }
+                for ol in &mut self.sim_motor_open_loop {
+                    *ol = false;
+                }
+                if let Some(job) = self.active_homing.take() {
+                    let _ = self.event_tx.send(UiEvent::HomingComplete {
+                        joint_index: job.joint_index,
+                        success: false,
+                        homing_offset_rad: 0.0,
+                        min_limit_deg: -180.0,
+                        max_limit_deg: 180.0,
+                        message: "Homing aborted by E-STOP.".to_string(),
+                    });
+                }
+                let mut targets: Vec<u8> = Vec::new();
+                for nid in node_ids {
+                    if !targets.contains(&nid) {
+                        targets.push(nid);
+                    }
+                }
+                let mut errors: Vec<String> = Vec::new();
+                for nid in &targets {
+                    if let Some(client) = &mut self.client {
+                        let use_mb = is_multibus_transport(client.transport_mut());
+                        if use_mb {
+                            let errs = execute_multibus_estop(*nid, |n, addr, data| {
+                                client
+                                    .transport_mut()
+                                    .write(n, addr, data)
+                                    .map_err(|e| e.to_string())
+                            });
+                            for (addr, e) in errs {
+                                errors.push(format!("0x{nid:02X}@0x{addr:04X}: {e}"));
+                            }
+                        } else if let Err(e) = client
+                            .transport_mut()
+                            .write(*nid, registers::REG_TORQUE_ENABLE, &[0])
+                        {
+                            errors.push(format!("0x{nid:02X}@REG_TORQUE_ENABLE: {e}"));
+                        }
+                    }
+                    let _ = self.event_tx.send(UiEvent::Calib2DStatus {
+                        node_id: *nid,
+                        state: 0,
+                        progress: 0.0,
+                        rays_done: 0,
+                        alpha_rad: 0.0,
+                        beta_rad: 0.0,
+                    });
+                }
+                let msg = if errors.is_empty() {
+                    format!(
+                        "E-STOP executed across {} node(s) (all motors disarmed, calib aborted)",
+                        targets.len()
+                    )
+                } else {
+                    format!(
+                        "E-STOP completed with {} write error(s): {}",
+                        errors.len(),
+                        errors.join(", ")
+                    )
+                };
+                if errors.is_empty() {
+                    let _ = self.event_tx.send(UiEvent::Status(msg.clone()));
+                } else {
+                    let _ = self.event_tx.send(UiEvent::Error(msg.clone()));
+                }
+                self.record_sniffer(
+                    PacketDirection::HostToNode,
+                    SnifferProtocol::MultiBus,
+                    &[0x00, 0x08, 0x00],
+                    &msg,
+                );
+            }
             WorkerCommand::SetTorqueEnable { node_id, enable } => {
+                if !enable {
+                    if self.calib_2d_poll_node == Some(node_id) {
+                        self.calib_2d_poll_node = None;
+                        self.last_calib_2d_poll_s = -1.0;
+                    }
+                    for ol in &mut self.sim_motor_open_loop {
+                        *ol = false;
+                    }
+                    for v in &mut self.sim_motor_target_vel {
+                        *v = 0.0;
+                    }
+                    self.sim_target_vel = 0.0;
+                }
                 if let Some(client) = &mut self.client {
                     let use_mb = is_multibus_transport(client.transport_mut());
-                    let addr = if use_mb {
-                        registers::MB_ENABLE
+                    if use_mb && !enable {
+                        let errs = execute_multibus_estop(node_id, |n, addr, data| {
+                            client
+                                .transport_mut()
+                                .write(n, addr, data)
+                                .map_err(|e| e.to_string())
+                        });
+                        if let Some((addr, e)) = errs.first() {
+                            let _ = self.event_tx.send(UiEvent::Error(format!(
+                                "SetTorqueEnable(false) partial error at 0x{addr:04X}: {e}"
+                            )));
+                        }
                     } else {
-                        registers::REG_TORQUE_ENABLE
-                    };
-                    if let Err(e) = client.transport_mut().write(node_id, addr, &[u8::from(enable)]) {
-                        let _ = self.event_tx.send(UiEvent::Error(format!("SetTorqueEnable failed: {e}")));
-                        return;
+                        let addr = if use_mb {
+                            registers::MB_ENABLE
+                        } else {
+                            registers::REG_TORQUE_ENABLE
+                        };
+                        if let Err(e) = client.transport_mut().write(node_id, addr, &[u8::from(enable)]) {
+                            let _ = self.event_tx.send(UiEvent::Error(format!("SetTorqueEnable failed: {e}")));
+                            return;
+                        }
                     }
                 } else {
                     self.sim_table[registers::REG_TORQUE_ENABLE as usize] = u8::from(enable);
+                }
+                if enable {
+                    self.armed_nodes.insert(node_id);
+                } else {
+                    self.armed_nodes.remove(&node_id);
                 }
                 if !enable {
                     if let Some(job) = self.active_homing.take() {
@@ -2644,21 +3009,43 @@ impl WorkerState {
             WorkerCommand::SetGoalVoltage { node_id, voltage } => {
                 if let Some(client) = &mut self.client {
                     let use_mb = is_multibus_transport(client.transport_mut());
-                    let (mode_reg, target_reg) = if use_mb {
-                        (registers::MB_CONTROL_MODE, registers::MB_TARGET)
+                    let res = if use_mb {
+                        // MultiBus encodes voltage mode as MB_CONTROL_MODE = 0 (torque)
+                        // and MB_TORQUE_MODE = 0 (voltage), NOT OperatingMode::OpenLoopVoltage (5).
+                        client
+                            .transport_mut()
+                            .write(node_id, registers::MB_CONTROL_MODE, &[0x00])
+                            .and_then(|()| {
+                                client.transport_mut().write(
+                                    node_id,
+                                    registers::MB_TORQUE_MODE,
+                                    &[0x00],
+                                )
+                            })
+                            .and_then(|()| {
+                                client.transport_mut().write(
+                                    node_id,
+                                    registers::MB_TARGET,
+                                    &voltage.to_le_bytes(),
+                                )
+                            })
                     } else {
-                        (registers::REG_OPERATING_MODE, registers::REG_GOAL_VOLTAGE)
+                        client
+                            .transport_mut()
+                            .write(
+                                node_id,
+                                registers::REG_OPERATING_MODE,
+                                &[OperatingMode::OpenLoopVoltage as u8],
+                            )
+                            .and_then(|()| {
+                                client.transport_mut().write(
+                                    node_id,
+                                    registers::REG_GOAL_VOLTAGE,
+                                    &voltage.to_le_bytes(),
+                                )
+                            })
                     };
-                    let _ = client.transport_mut().write(
-                        node_id,
-                        mode_reg,
-                        &[OperatingMode::OpenLoopVoltage as u8],
-                    );
-                    if let Err(e) = client.transport_mut().write(
-                        node_id,
-                        target_reg,
-                        &voltage.to_le_bytes(),
-                    ) {
+                    if let Err(e) = res {
                         let _ = self.event_tx.send(UiEvent::Error(format!("SetGoalVoltage failed: {e}")));
                         return;
                     }
@@ -2821,10 +3208,14 @@ impl WorkerState {
                 )));
             }
             WorkerCommand::MakeFlash { manifest_path, target_bin, preserve_nvm, chip_name } => {
+                self.flash_in_progress = true;
                 self.execute_make_flash(&manifest_path, target_bin.as_deref(), preserve_nvm, &chip_name);
+                self.flash_in_progress = false;
             }
             WorkerCommand::FlashFirmwareViaBareboot { node_id, firmware_path } => {
+                self.flash_in_progress = true;
                 self.execute_bareboot_handoff_flash(node_id, &firmware_path);
+                self.flash_in_progress = false;
             }
             WorkerCommand::BringupBoard { bsp_name } => {
                 self.execute_bringup(&bsp_name);
@@ -3291,11 +3682,36 @@ impl WorkerState {
                 if sensor_slot >= self.sim_sensor_count {
                     self.ensure_sim_capacity(self.sim_motor_count, sensor_slot + 1);
                 }
-                if let Some(off) = registers::reg_sensor_type(sensor_slot) {
-                    let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[sensor_type]);
-                }
-                if let Some(off) = registers::reg_sensor_bus_addr(sensor_slot) {
-                    let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[bus_addr_or_cs]);
+                let is_mb = self
+                    .client
+                    .as_mut()
+                    .map(|c| is_multibus_transport(c.transport_mut()))
+                    .unwrap_or(false);
+                if is_mb {
+                    let slot = sensor_slot.min(3);
+                    let mb_type_addr = 0x0248u16 + (slot as u16) * 4;
+                    let mb_addr_addr = 0x0258u16 + (slot as u16) * 4;
+                    let _ = write_bytes_to_target(
+                        &mut self.client,
+                        &mut self.sim_table,
+                        node_id,
+                        mb_type_addr,
+                        &[sensor_type],
+                    );
+                    let _ = write_bytes_to_target(
+                        &mut self.client,
+                        &mut self.sim_table,
+                        node_id,
+                        mb_addr_addr,
+                        &[bus_addr_or_cs],
+                    );
+                } else {
+                    if let Some(off) = registers::reg_sensor_type(sensor_slot) {
+                        let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[sensor_type]);
+                    }
+                    if let Some(off) = registers::reg_sensor_bus_addr(sensor_slot) {
+                        let _ = write_bytes_to_target(&mut self.client, &mut self.sim_table, node_id, off as u16, &[bus_addr_or_cs]);
+                    }
                 }
                 let ty_name = registers::SensorType::try_from(sensor_type)
                     .map(|t| format!("{t:?}"))
@@ -3568,6 +3984,241 @@ impl WorkerState {
                     .event_tx
                     .send(UiEvent::AutoCalibFinished(sm.build_report(0.0, 0, 0, false)));
             }
+            WorkerCommand::Start2DWorkspaceCalib {
+                node_id,
+                freedrive,
+                probe_limit,
+                sweep_vel,
+                stall_thresh,
+                margin_deg,
+            } => {
+                if let Some(client) = &mut self.client {
+                    if !is_multibus_transport(client.transport_mut()) {
+                        let _ = self.event_tx.send(UiEvent::Error(
+                            "2-DOF workspace calibration requires a MultiBus (I2C/I3C/Passthrough) connection.".to_string(),
+                        ));
+                        return;
+                    }
+                    let margin_rad = margin_deg.max(0.0).to_radians();
+                    let cmd: u8 = if freedrive { 10 } else { 9 };
+                    let mut preflight_warnings: Vec<String> = Vec::new();
+                    let mut selected_coupled_slot: Option<usize> = None;
+                    if !freedrive {
+                        let mut mask_buf = [0u8; 1];
+                        selected_coupled_slot = if client
+                            .transport_mut()
+                            .read(node_id, registers::MB_COUPLING_MASK, &mut mask_buf)
+                            .is_ok()
+                        {
+                            let mask = mask_buf[0];
+                            if let Some(slot) = crate::services::joints::first_coupled_motor_slot(mask) {
+                                let _ = client.transport_mut().write(
+                                    node_id,
+                                    registers::MB_MOTOR_SELECT,
+                                    &[slot as u8],
+                                );
+                                // Let the MCU latch the selected slot before reading limits / dispatching cmd=9.
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let motor_lbl = selected_coupled_slot
+                            .map(|s| format!("M{s}"))
+                            .unwrap_or_else(|| "selected motor".to_string());
+
+                        let mut clim_buf = [0u8; 4];
+                        if client
+                            .transport_mut()
+                            .read(node_id, registers::MB_CURRENT_LIMIT, &mut clim_buf)
+                            .is_ok()
+                            && clim_buf != [0xFF; 4]
+                        {
+                            let clim = f32::from_le_bytes(clim_buf);
+                            if clim.is_finite() && clim < 0.5 {
+                                let warn_msg = format!(
+                                    "Warning: {motor_lbl} current limit is {clim:.2} A (< 0.50 A); 2-DOF sweep may not move."
+                                );
+                                let _ = self.event_tx.send(UiEvent::Status(warn_msg.clone()));
+                                preflight_warnings.push(warn_msg);
+                            }
+                        }
+
+                        let mut vlim_buf = [0u8; 4];
+                        if client
+                            .transport_mut()
+                            .read(node_id, registers::MB_VOLTAGE_LIMIT, &mut vlim_buf)
+                            .is_ok()
+                            && vlim_buf != [0xFF; 4]
+                        {
+                            let vlim = f32::from_le_bytes(vlim_buf);
+                            if vlim.is_finite() && vlim < 3.0 {
+                                let warn_msg = format!(
+                                    "Warning: {motor_lbl} voltage limit is {vlim:.2} V (< 3.0 V); 2-DOF sweep may stall early."
+                                );
+                                let _ = self.event_tx.send(UiEvent::Status(warn_msg.clone()));
+                                preflight_warnings.push(warn_msg);
+                            }
+                        }
+                    }
+                    let mut writes: Vec<(u16, Vec<u8>)> = Vec::new();
+                    if probe_limit.is_finite() && probe_limit > 0.0 {
+                        writes.push((registers::MB_CALIB_PROBE_LIMIT, probe_limit.to_le_bytes().to_vec()));
+                    }
+                    if sweep_vel.is_finite() && sweep_vel > 0.0 {
+                        writes.push((registers::MB_CALIB_SWEEP_VEL, sweep_vel.to_le_bytes().to_vec()));
+                    }
+                    if stall_thresh.is_finite() && stall_thresh > 0.0 {
+                        writes.push((registers::MB_CALIB_STALL_THRESH, stall_thresh.to_le_bytes().to_vec()));
+                    }
+                    if margin_rad.is_finite() && margin_rad > 0.0 {
+                        writes.push((registers::MB_BOUNDARY_MARGIN, margin_rad.to_le_bytes().to_vec()));
+                    }
+                    if let Some(slot) = selected_coupled_slot {
+                        // Re-assert the coupled motor slot immediately before MB_CALIB_COMMAND=9
+                        // so no interleaved read/write can redirect the command to M0.
+                        writes.push((registers::MB_MOTOR_SELECT, vec![slot as u8]));
+                    }
+                    writes.push((registers::MB_CALIB_COMMAND, vec![cmd]));
+                    let mut err = None;
+                    for (addr, data) in &writes {
+                        if let Err(e) = client.transport_mut().write(node_id, *addr, data) {
+                            err = Some(format!("write 0x{addr:04X}: {e}"));
+                            break;
+                        }
+                    }
+                    if let Some(e) = err {
+                        let _ = self.event_tx.send(UiEvent::Error(format!(
+                            "Start 2-DOF calibration failed ({e})"
+                        )));
+                    } else {
+                        self.calib_2d_poll_node = Some(node_id);
+                        self.last_calib_2d_poll_s = -1.0;
+                        self.calib_2d_last_ray_progress = 0;
+                        self.calib_2d_live_center_loaded = false;
+                        self.calib_2d_live_center_rad = [0.0; 2];
+                        self.calib_2d_live_margin_rad = margin_deg.max(0.0).to_radians();
+                        self.calib_2d_live_radii_rad = [0.0; 16];
+                        let mode_label = if freedrive { "freedrive trace" } else { "perimeter sweep" };
+                        let status_msg = if !preflight_warnings.is_empty() {
+                            format!(
+                                "Started 2-DOF {mode_label} on 0x{node_id:02X} · {}",
+                                preflight_warnings.join(" | ")
+                            )
+                        } else {
+                            format!("Started 2-DOF {mode_label} on 0x{node_id:02X}")
+                        };
+                        let _ = self.event_tx.send(UiEvent::Status(status_msg));
+                    }
+                } else {
+                    let _ = self.event_tx.send(UiEvent::Error(
+                        "Not connected to hardware; 2-DOF calibration requires a live device.".to_string(),
+                    ));
+                }
+            }
+            WorkerCommand::Finish2DFreedrive { node_id } => {
+                if let Some(client) = &mut self.client {
+                    if !is_multibus_transport(client.transport_mut()) {
+                        let _ = self.event_tx.send(UiEvent::Error(
+                            "Finish 2-DOF freedrive requires a MultiBus connection.".to_string(),
+                        ));
+                        return;
+                    }
+                    match client.transport_mut().write(node_id, registers::MB_CALIB_COMMAND, &[7]) {
+                        Ok(()) => {
+                            let _ = self.event_tx.send(UiEvent::Status(format!(
+                                "Finished 2-DOF freedrive trace on 0x{node_id:02X}"
+                            )));
+                            self.calib_2d_poll_node = None;
+                            self.read_boundary_lut_2d(node_id);
+                        }
+                        Err(e) => {
+                            let _ = self.event_tx.send(UiEvent::Error(format!(
+                                "Finish 2-DOF freedrive failed: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            WorkerCommand::Abort2DWorkspaceCalib { node_id } => {
+                self.calib_2d_poll_node = None;
+                if let Some(client) = &mut self.client {
+                    if is_multibus_transport(client.transport_mut()) {
+                        let _ = client.transport_mut().write(node_id, registers::MB_CALIB_COMMAND, &[2]);
+                        let _ = client.transport_mut().write(node_id, registers::MB_ENABLE, &[0]);
+                    } else {
+                        let _ = client.transport_mut().write(node_id, registers::REG_TORQUE_ENABLE, &[0]);
+                    }
+                }
+                let _ = self.event_tx.send(UiEvent::Calib2DStatus {
+                    node_id,
+                    state: 0,
+                    progress: 0.0,
+                    rays_done: 0,
+                    alpha_rad: 0.0,
+                    beta_rad: 0.0,
+                });
+                let _ = self.event_tx.send(UiEvent::Status(format!(
+                    "Aborted 2-DOF calibration on 0x{node_id:02X} (torque disarmed)"
+                )));
+            }
+            WorkerCommand::ReadJointConfig { node_id } => {
+                self.read_joint_config(node_id);
+            }
+            WorkerCommand::ReadBoundaryLut2D { node_id } => {
+                self.read_boundary_lut_2d(node_id);
+            }
+            WorkerCommand::ApplyBoundaryLut2D {
+                node_id,
+                enabled,
+                margin_deg,
+                save_to_flash,
+            } => {
+                if let Some(client) = &mut self.client {
+                    if !is_multibus_transport(client.transport_mut()) {
+                        let _ = self.event_tx.send(UiEvent::Error(
+                            "ApplyBoundaryLut2D requires a MultiBus connection.".to_string(),
+                        ));
+                        return;
+                    }
+                    let margin_rad = margin_deg.max(0.0).to_radians();
+                    let en_byte: u8 = if enabled { 1 } else { 0 };
+                    let mut err = client
+                        .transport_mut()
+                        .write(node_id, registers::MB_BOUNDARY_MARGIN, &margin_rad.to_le_bytes())
+                        .err()
+                        .map(|e| format!("margin: {e}"));
+                    if err.is_none() {
+                        err = client
+                            .transport_mut()
+                            .write(node_id, registers::MB_BOUNDARY_ENABLED, &[en_byte])
+                            .err()
+                            .map(|e| format!("enabled: {e}"));
+                    }
+                    if err.is_none() && save_to_flash {
+                        err = client
+                            .transport_mut()
+                            .write(node_id, registers::MB_SAVE_CONFIG, &[registers::CMD_SAVE_CONFIG])
+                            .err()
+                            .map(|e| format!("save: {e}"));
+                    }
+                    if let Some(e) = err {
+                        let _ = self.event_tx.send(UiEvent::Error(format!(
+                            "Apply 2-DOF boundary failed ({e})"
+                        )));
+                    } else {
+                        let dest = if save_to_flash { "RAM + Flash" } else { "RAM" };
+                        let state_str = if enabled { "enabled" } else { "disabled" };
+                        let _ = self.event_tx.send(UiEvent::Status(format!(
+                            "2-DOF boundary {state_str} (margin {margin_deg:.1}°) in {dest} on 0x{node_id:02X}"
+                        )));
+                    }
+                }
+            }
             WorkerCommand::Shutdown => {}
         }
     }
@@ -3578,6 +4229,215 @@ impl WorkerState {
     /// handle (`SharedHostTransport`), then rebuild the client on the same
     /// handle and poll `REG_MODEL_NUMBER` as the reconnect proof. The
     /// device path is never re-opened and the bus is never re-enumerated.
+    fn read_joint_config(&mut self, node_id: u8) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        if !is_multibus_transport(client.transport_mut()) {
+            return;
+        }
+
+        let mut mask_buf = [0u8; 1];
+        if client
+            .transport_mut()
+            .read(node_id, registers::MB_COUPLING_MASK, &mut mask_buf)
+            .is_err()
+        {
+            return;
+        }
+        let coupling_mask = if (mask_buf[0] & !0x3F) != 0 {
+            0
+        } else {
+            mask_buf[0]
+        };
+
+        let mut sensor_map = [0u8; 4];
+        if client
+            .transport_mut()
+            .read(node_id, registers::MB_SENSOR_MAP, &mut sensor_map)
+            .is_err()
+        {
+            return;
+        }
+
+        let mut num_motors_buf = [0u8; 1];
+        if client
+            .transport_mut()
+            .read(node_id, registers::MB_NUM_MOTORS, &mut num_motors_buf)
+            .is_err()
+        {
+            return;
+        }
+        let num_motors = num_motors_buf[0].clamp(1, 4);
+
+        let name_regs = [
+            registers::MB_JOINT0_NAME,
+            registers::MB_JOINT1_NAME,
+            registers::MB_JOINT2_NAME,
+            registers::MB_JOINT3_NAME,
+        ];
+        let mut joint_names: [String; 4] = Default::default();
+        for (slot, &addr) in name_regs.iter().enumerate() {
+            let mut buf = [0u8; 12];
+            if client.transport_mut().read(node_id, addr, &mut buf).is_err() {
+                return;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let parsed = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            joint_names[slot] = parsed
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect::<String>()
+                .trim()
+                .to_string();
+        }
+
+        let _ = self.event_tx.send(UiEvent::JointConfigLoaded {
+            node_id,
+            coupling_mask,
+            sensor_map,
+            joint_names,
+            num_motors,
+        });
+    }
+
+    fn read_boundary_lut_2d(&mut self, node_id: u8) {
+        let Some(client) = &mut self.client else {
+            let _ = self.event_tx.send(UiEvent::Error(
+                "Not connected to hardware; cannot read BoundaryLut2D.".to_string(),
+            ));
+            return;
+        };
+        if !is_multibus_transport(client.transport_mut()) {
+            let _ = self.event_tx.send(UiEvent::Error(
+                "ReadBoundaryLut2D requires a MultiBus connection.".to_string(),
+            ));
+            return;
+        }
+        const MAX_RETRIES: usize = 4;
+        let retry_pause = std::time::Duration::from_millis(50);
+        let ray_settle = std::time::Duration::from_millis(50);
+
+        let write_u8_retry = |c: &mut ControlTableClient<HardwareTransport>, addr: u16, val: u8| -> Result<(), String> {
+            let mut last_err = String::new();
+            for attempt in 0..MAX_RETRIES {
+                match c.transport_mut().write(node_id, addr, &[val]) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = format!("write 0x{addr:04X}: {e}");
+                        if attempt + 1 < MAX_RETRIES {
+                            std::thread::sleep(retry_pause);
+                        }
+                    }
+                }
+            }
+            Err(last_err)
+        };
+        let read_bool_retry = |c: &mut ControlTableClient<HardwareTransport>, addr: u16| -> Result<bool, String> {
+            let mut last_err = String::new();
+            for attempt in 0..MAX_RETRIES {
+                let mut buf = [0u8; 1];
+                match c.transport_mut().read(node_id, addr, &mut buf) {
+                    Ok(()) if buf[0] <= 1 => return Ok(buf[0] != 0),
+                    Ok(()) => {
+                        last_err = format!("read 0x{addr:04X}: transient invalid byte 0x{:02X}", buf[0]);
+                    }
+                    Err(e) => {
+                        last_err = format!("read 0x{addr:04X}: {e}");
+                    }
+                }
+                if attempt + 1 < MAX_RETRIES {
+                    std::thread::sleep(retry_pause);
+                }
+            }
+            Err(last_err)
+        };
+        let read_f32_retry = |c: &mut ControlTableClient<HardwareTransport>, addr: u16| -> Result<f32, String> {
+            let mut last_err = String::new();
+            for attempt in 0..MAX_RETRIES {
+                let mut buf = [0u8; 4];
+                match c.transport_mut().read(node_id, addr, &mut buf) {
+                    Ok(()) if buf != [0xFF; 4] => {
+                        let v = f32::from_le_bytes(buf);
+                        if v.is_finite() {
+                            return Ok(v);
+                        }
+                        last_err = format!("read 0x{addr:04X}: non-finite f32");
+                    }
+                    Ok(()) => {
+                        last_err = format!("read 0x{addr:04X}: transient 0xFFFFFFFF");
+                    }
+                    Err(e) => {
+                        last_err = format!("read 0x{addr:04X}: {e}");
+                    }
+                }
+                if attempt + 1 < MAX_RETRIES {
+                    std::thread::sleep(retry_pause);
+                }
+            }
+            Err(last_err)
+        };
+
+        let enabled = match read_bool_retry(client, registers::MB_BOUNDARY_ENABLED) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.event_tx.send(UiEvent::Error(format!(
+                    "ReadBoundaryLut2D failed (enabled): {e}"
+                )));
+                return;
+            }
+        };
+        let center_alpha_rad = match read_f32_retry(client, registers::MB_BOUNDARY_CENTER_ALPHA) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.event_tx.send(UiEvent::Error(format!("ReadBoundaryLut2D failed: {e}")));
+                return;
+            }
+        };
+        let center_beta_rad = match read_f32_retry(client, registers::MB_BOUNDARY_CENTER_BETA) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.event_tx.send(UiEvent::Error(format!("ReadBoundaryLut2D failed: {e}")));
+                return;
+            }
+        };
+        let margin_rad = match read_f32_retry(client, registers::MB_BOUNDARY_MARGIN) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.event_tx.send(UiEvent::Error(format!("ReadBoundaryLut2D failed: {e}")));
+                return;
+            }
+        };
+        let mut radii_rad = [0.0f32; 16];
+        for (i, slot) in radii_rad.iter_mut().enumerate() {
+            if let Err(e) = write_u8_retry(client, registers::MB_BOUNDARY_RAY_INDEX, i as u8) {
+                let _ = self.event_tx.send(UiEvent::Error(format!(
+                    "ReadBoundaryLut2D failed (ray index {i}): {e}"
+                )));
+                return;
+            }
+            // Allow firmware to latch the multiplexed ray radius before reading.
+            std::thread::sleep(ray_settle);
+            match read_f32_retry(client, registers::MB_BOUNDARY_RAY_RADIUS) {
+                Ok(r) => *slot = r.max(0.0),
+                Err(e) => {
+                    let _ = self.event_tx.send(UiEvent::Error(format!(
+                        "ReadBoundaryLut2D failed (ray {i}): {e}"
+                    )));
+                    return;
+                }
+            }
+        }
+        let _ = self.event_tx.send(UiEvent::BoundaryLut2DData {
+            node_id,
+            enabled,
+            center_alpha_rad,
+            center_beta_rad,
+            margin_rad,
+            radii_rad,
+        });
+    }
+
     fn execute_bareboot_handoff_flash(&mut self, _node_id: u8, firmware_path: &str) {
         let firmware = match std::fs::read(firmware_path) {
             Ok(bytes) => bytes,
@@ -3845,6 +4705,7 @@ impl WorkerState {
                     | HardwareTransport::I2c(_)
                     | HardwareTransport::I3c(_)
             );
+            let mut discovered_ids = Vec::new();
             for node_id in candidate_ids {
                 if use_mb {
                     let mut nm = [0u8; 1];
@@ -3861,17 +4722,10 @@ impl WorkerState {
                                 .read(node_id, registers::MB_BOARD_NAME, &mut name_buf)
                                 .is_ok()
                             {
-                                let end =
-                                    name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
-                                let raw =
-                                    String::from_utf8_lossy(&name_buf[..end]).trim().to_string();
-                                if !raw.is_empty()
-                                    && raw.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-                                {
-                                    board_name = raw;
-                                    break;
-                                }
-                                if end == 0 {
+                                if let Some(raw) = registers::decode_ascii_board_name(&name_buf) {
+                                    if !raw.is_empty() {
+                                        board_name = raw;
+                                    }
                                     break;
                                 }
                             }
@@ -3883,6 +4737,7 @@ impl WorkerState {
                             uid: [0u8; 12],
                             board_name,
                         }));
+                        discovered_ids.push(node_id);
                         found += 1;
                     }
                     continue;
@@ -3916,9 +4771,11 @@ impl WorkerState {
                         uid,
                         board_name,
                     }));
+                    discovered_ids.push(node_id);
                     found += 1;
                 }
             }
+            self.known_bridge_nodes = discovered_ids;
             let _ = self.event_tx.send(UiEvent::BusScanComplete { found_count: found });
             let _ = self.event_tx.send(UiEvent::Status(format!("Bus scan complete: found {found} node(s)")));
         } else if matches!(self.active_transport, Some(TransportConfig::ProbeRs { .. })) {
@@ -3947,11 +4804,186 @@ impl WorkerState {
         }
     }
 
+    fn should_pause_bridge_scan(&self) -> bool {
+        self.flash_in_progress
+            || self.calib_2d_poll_node.is_some()
+            || self.active_homing.is_some()
+            || !self.armed_nodes.is_empty()
+    }
+
+    /// Lightweight periodic multi-drop bridge scan reusing the existing open
+    /// transport handle. Automatically pauses when armed, calibrating, homing,
+    /// or flashing, and ignores transient read errors without incrementing
+    /// `consecutive_read_errors`.
+    fn auto_scan_bridge_nodes(&mut self) {
+        if self.should_pause_bridge_scan() {
+            return;
+        }
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        let is_multidrop = matches!(
+            client.transport_mut(),
+            HardwareTransport::Passthrough(_)
+                | HardwareTransport::I2c(_)
+                | HardwareTransport::I3c(_)
+                | HardwareTransport::Can(_)
+        );
+        if !is_multidrop {
+            return;
+        }
+        let use_mb = matches!(
+            client.transport_mut(),
+            HardwareTransport::Passthrough(_)
+                | HardwareTransport::I2c(_)
+                | HardwareTransport::I3c(_)
+        );
+
+        // Extra hardware safety check: if the active node reports MB_ENABLE != 0,
+        // pause background scanning even if armed externally.
+        if use_mb {
+            let active = client.node();
+            let mut en_buf = [0u8; 1];
+            if client
+                .transport_mut()
+                .read(active, registers::MB_ENABLE, &mut en_buf)
+                .is_ok()
+                && en_buf[0] != 0
+            {
+                return;
+            }
+        }
+
+        let mut candidate_ids: Vec<u8> = match client.transport_mut() {
+            #[cfg(not(target_arch = "wasm32"))]
+            HardwareTransport::Passthrough(pt) => {
+                let bus_id = pt.bus_id();
+                match pt.scan_bus(bus_id) {
+                    Ok(addrs) => addrs.into_iter().filter(|a| (0x08..=0x77).contains(a)).collect(),
+                    Err(_) => return,
+                }
+            }
+            _ => {
+                let mut ids = vec![1u8, 2, 3, 4, 0x20, 0x21, 0x30, 0x40];
+                for &known in &self.known_bridge_nodes {
+                    if !ids.contains(&known) {
+                        ids.push(known);
+                    }
+                }
+                if use_mb {
+                    ids.retain(|a| (0x08..=0x77).contains(a));
+                } else {
+                    ids.retain(|a| *a != 0 && *a <= 0x7F);
+                }
+                ids
+            }
+        };
+        candidate_ids.sort_unstable();
+        candidate_ids.dedup();
+
+        let mut nodes = Vec::new();
+        let mut seen_ids = Vec::new();
+        for node_id in candidate_ids {
+            let already_known = self.known_bridge_nodes.contains(&node_id);
+            if use_mb {
+                let mut nm = [0u8; 1];
+                let mut addr_b = [0u8; 1];
+                let nm_ok = client
+                    .transport_mut()
+                    .read(node_id, registers::MB_NUM_MOTORS, &mut nm)
+                    .is_ok();
+                let addr_ok = client
+                    .transport_mut()
+                    .read(node_id, registers::MB_MOTOR_ADDRESS, &mut addr_b)
+                    .is_ok();
+                if nm_ok || addr_ok {
+                    let model = if nm[0] == 4 { 0x0004 } else { 0x0503 };
+                    let mut board_name = String::new();
+                    if !already_known {
+                        let mut name_buf = [0u8; 16];
+                        if client
+                            .transport_mut()
+                            .read(node_id, registers::MB_BOARD_NAME, &mut name_buf)
+                            .is_ok()
+                        {
+                            if let Some(raw) = registers::decode_ascii_board_name(&name_buf) {
+                                board_name = raw;
+                            }
+                        }
+                    }
+                    seen_ids.push(node_id);
+                    nodes.push(DiscoveredNode {
+                        node_id,
+                        model_number: model,
+                        fw_version: 1,
+                        uid: [0u8; 12],
+                        board_name,
+                    });
+                }
+            } else {
+                let mut model_buf = [0u8; 2];
+                if client
+                    .transport_mut()
+                    .read(node_id, registers::REG_MODEL_NUMBER, &mut model_buf)
+                    .is_ok()
+                {
+                    let model = u16::from_le_bytes(model_buf);
+                    let mut fw_version = 1u8;
+                    let mut uid = [0u8; 12];
+                    let mut board_name = String::new();
+                    if !already_known {
+                        let mut fw_buf = [0u8; 1];
+                        if client
+                            .transport_mut()
+                            .read(node_id, registers::REG_FIRMWARE_VERSION, &mut fw_buf)
+                            .is_ok()
+                        {
+                            fw_version = fw_buf[0];
+                        }
+                        let _ = client
+                            .transport_mut()
+                            .read(node_id, registers::REG_HARDWARE_UID, &mut uid);
+                        let mut name_buf = [0u8; 15];
+                        if client
+                            .transport_mut()
+                            .read(node_id, registers::REG_BOARD_NAME, &mut name_buf)
+                            .is_ok()
+                        {
+                            let end = name_buf
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(name_buf.len());
+                            board_name = String::from_utf8_lossy(&name_buf[..end]).trim().to_string();
+                        }
+                    }
+                    seen_ids.push(node_id);
+                    nodes.push(DiscoveredNode {
+                        node_id,
+                        model_number: model,
+                        fw_version,
+                        uid,
+                        board_name,
+                    });
+                }
+            }
+        }
+
+        // Preserve previously known IDs that are still tracked by the UI's 3-strike logic
+        for &known in &self.known_bridge_nodes {
+            if !seen_ids.contains(&known) {
+                seen_ids.push(known);
+            }
+        }
+        self.known_bridge_nodes = seen_ids;
+        let _ = self.event_tx.send(UiEvent::BridgeNodesRefreshed { nodes });
+    }
+
     fn tick_telemetry(&mut self) {
         let elapsed = self.start_time.elapsed().as_secs_f64();
+        let mut finished_calib_2d_node: Option<u8> = None;
 
         if let Some(client) = &mut self.client {
-            let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let finite = |v: f32| if !v.is_finite() || v.abs() < 1e-6 { 0.0 } else { v };
             let use_multibus_map = matches!(
                 client.transport_mut(),
                 HardwareTransport::Passthrough(_)
@@ -3964,12 +4996,6 @@ impl WorkerState {
                     if pos_res.is_err() {
                         (pos_res, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u16, self.sim_motor_count.clamp(1, 4), None, 0.0, [(None, 0.0f32); 4])
                     } else {
-                        let vel = finite(client.read_f32(registers::MB_VELOCITY).unwrap_or(0.0));
-                        let iq = finite(client.read_f32(registers::MB_CURRENT_Q).unwrap_or(0.0));
-                        let id = finite(client.read_f32(registers::MB_CURRENT_D).unwrap_or(0.0));
-                        let bus_v = finite(client.read_f32(registers::MB_PRESENT_BUS_VOLTAGE).unwrap_or(0.0));
-                        let temp = finite(client.read_f32(registers::MB_PRESENT_TEMPERATURE).unwrap_or(0.0));
-                        let n_mot = client.read_u8(registers::MB_NUM_MOTORS).unwrap_or(1) as usize;
                         let active_node = client.node();
                         // Throttle 3D Hall MB_MAG_SLOT0..3 reads to 5 Hz (200 ms) so
                         // passthrough I2C isn't hammered and Sensors UI stays rock-steady.
@@ -3977,25 +5003,55 @@ impl WorkerState {
                             self.cached_mag_node = active_node;
                             self.cached_slot_mags = [(None, 0.0); 4];
                             self.cached_slot_addrs = [0; 4];
+                            self.cached_slot_types = [0; 4];
+                            self.cached_sensor_bus_freq_hz = None;
+                            self.cached_bus_voltage_v = None;
                             self.cached_scan_addrs = None;
+                            self.cached_scan_health = None;
                             self.last_mag_poll_s = -1.0;
                         }
+                        let vel = finite(client.read_f32(registers::MB_VELOCITY).unwrap_or(0.0));
+                        let iq = finite(client.read_f32(registers::MB_CURRENT_Q).unwrap_or(0.0));
+                        let id = finite(client.read_f32(registers::MB_CURRENT_D).unwrap_or(0.0));
+                        let bus_v = match client.read_f32(registers::MB_PRESENT_BUS_VOLTAGE) {
+                            Ok(v) => {
+                                let v = finite(v);
+                                if v > 0.1 {
+                                    self.cached_bus_voltage_v = Some(v);
+                                }
+                                v
+                            }
+                            Err(_) => self.cached_bus_voltage_v.unwrap_or(0.0),
+                        };
+                        let temp = finite(client.read_f32(registers::MB_PRESENT_TEMPERATURE).unwrap_or(0.0));
+                        let n_mot = client.read_u8(registers::MB_NUM_MOTORS).unwrap_or(1) as usize;
                         if self.last_mag_poll_s < 0.0 || (elapsed - self.last_mag_poll_s) >= 0.20 {
                             self.last_mag_poll_s = elapsed;
+                            let mut freq_raw = [0u8; 4];
+                            if client.transport_mut().read(active_node, registers::MB_SENSOR_BUS_FREQ_HZ, &mut freq_raw).is_ok() {
+                                let hz = u32::from_le_bytes(freq_raw);
+                                if (10_000..=1_000_000).contains(&hz) {
+                                    self.cached_sensor_bus_freq_hz = Some(hz);
+                                }
+                            }
                             let mut cnt_raw = [0u8; 4];
                             if client.transport_mut().read(active_node, registers::MB_SCAN_SENSOR_COUNT, &mut cnt_raw).is_ok() {
                                 let cnt = cnt_raw[0] as usize;
                                 if cnt <= 4 {
                                     let mut found = Vec::with_capacity(cnt);
+                                    let mut health = Vec::with_capacity(cnt);
                                     for i in 0..cnt {
                                         let mut rec = [0u8; 4];
                                         if client.transport_mut().read(active_node, registers::MB_SCAN_SENSOR0 + (i as u16) * 4, &mut rec).is_ok() {
-                                            if rec[1] != 0 && rec[1] <= 0x77 {
+                                            if (1..=10).contains(&rec[0]) && (0x08..=0x7F).contains(&rec[1]) {
+                                                let (_, flags) = registers::unpack_scan_byte2(rec[2]);
                                                 found.push(rec[1]);
+                                                health.push((rec[1], flags));
                                             }
                                         }
                                     }
                                     self.cached_scan_addrs = Some(found);
+                                    self.cached_scan_health = Some(health);
                                 }
                             }
                             let slot_offs = [
@@ -4005,10 +5061,17 @@ impl WorkerState {
                                 registers::MB_MAG_SLOT3,
                             ];
                             for (idx, &off) in slot_offs.iter().enumerate() {
+                                let mut type_raw = [0u8; 4];
+                                if client.transport_mut().read(active_node, registers::MB_SENSOR0_TYPE + (idx as u16) * 4, &mut type_raw).is_ok() {
+                                    let t = type_raw[0];
+                                    if t <= 10 {
+                                        self.cached_slot_types[idx] = t;
+                                    }
+                                }
                                 let mut addr_raw = [0u8; 4];
                                 if client.transport_mut().read(active_node, registers::MB_SENSOR0_BUS_ADDR + (idx as u16) * 4, &mut addr_raw).is_ok() {
                                     let a = addr_raw[0];
-                                    if a <= 0x77 {
+                                    if a == 0 || (0x08..=0x7F).contains(&a) {
                                         self.cached_slot_addrs[idx] = a;
                                     }
                                 }
@@ -4037,6 +5100,111 @@ impl WorkerState {
                             .copied()
                             .find(|(xyz, _)| xyz.is_some())
                             .unwrap_or((None, 0.0));
+                        // Poll active 2-DOF calibration progress at ~5 Hz.
+                        if let Some(calib_node) = self.calib_2d_poll_node {
+                            if self.last_calib_2d_poll_s < 0.0 || (elapsed - self.last_calib_2d_poll_s) >= 0.20 {
+                                self.last_calib_2d_poll_s = elapsed;
+                                let mut st_buf = [0u8; 1];
+                                let mut prog_buf = [0u8; 4];
+                                let mut rays_buf = [0u8; 1];
+                                let mut a_buf = [0u8; 4];
+                                let mut b_buf = [0u8; 4];
+                                let state = client
+                                    .transport_mut()
+                                    .read(calib_node, registers::MB_CALIB_STATE, &mut st_buf)
+                                    .map(|_| st_buf[0])
+                                    .unwrap_or(0);
+                                let progress = client
+                                    .transport_mut()
+                                    .read(calib_node, registers::MB_CALIB_PROGRESS, &mut prog_buf)
+                                    .map(|_| finite(f32::from_le_bytes(prog_buf)))
+                                    .unwrap_or(0.0);
+                                let rays_done = client
+                                    .transport_mut()
+                                    .read(calib_node, registers::MB_CALIB_2D_RAY_PROGRESS, &mut rays_buf)
+                                    .map(|_| rays_buf[0])
+                                    .unwrap_or(0);
+                                let alpha_rad = client
+                                    .transport_mut()
+                                    .read(calib_node, registers::MB_JOINT_ANGLE_ALPHA, &mut a_buf)
+                                    .map(|_| finite(f32::from_le_bytes(a_buf)))
+                                    .unwrap_or(0.0);
+                                let beta_rad = client
+                                    .transport_mut()
+                                    .read(calib_node, registers::MB_JOINT_ANGLE_BETA, &mut b_buf)
+                                    .map(|_| finite(f32::from_le_bytes(b_buf)))
+                                    .unwrap_or(0.0);
+                                let _ = self.event_tx.send(UiEvent::Calib2DStatus {
+                                    node_id: calib_node,
+                                    state,
+                                    progress,
+                                    rays_done,
+                                    alpha_rad,
+                                    beta_rad,
+                                });
+                                if rays_done != self.calib_2d_last_ray_progress && rays_done > 0 {
+                                    self.calib_2d_last_ray_progress = rays_done;
+                                    if !self.calib_2d_live_center_loaded {
+                                        let mut ca_buf = [0u8; 4];
+                                        let mut cb_buf = [0u8; 4];
+                                        let ca_ok = client
+                                            .transport_mut()
+                                            .read(calib_node, registers::MB_BOUNDARY_CENTER_ALPHA, &mut ca_buf)
+                                            .ok()
+                                            .filter(|_| ca_buf != [0xFF; 4])
+                                            .map(|_| finite(f32::from_le_bytes(ca_buf)));
+                                        let cb_ok = client
+                                            .transport_mut()
+                                            .read(calib_node, registers::MB_BOUNDARY_CENTER_BETA, &mut cb_buf)
+                                            .ok()
+                                            .filter(|_| cb_buf != [0xFF; 4])
+                                            .map(|_| finite(f32::from_le_bytes(cb_buf)));
+                                        if let (Some(ca), Some(cb)) = (ca_ok, cb_ok) {
+                                            self.calib_2d_live_center_rad = [ca, cb];
+                                            self.calib_2d_live_center_loaded = true;
+                                        }
+                                    }
+                                    let mut updated_any = false;
+                                    for i in 0..16usize {
+                                        if client
+                                            .transport_mut()
+                                            .write(calib_node, registers::MB_BOUNDARY_RAY_INDEX, &[i as u8])
+                                            .is_ok()
+                                        {
+                                            // Match read_boundary_lut_2d settle delay so live rays read distinctly.
+                                            std::thread::sleep(std::time::Duration::from_millis(50));
+                                            let mut r_buf = [0u8; 4];
+                                            if client
+                                                .transport_mut()
+                                                .read(calib_node, registers::MB_BOUNDARY_RAY_RADIUS, &mut r_buf)
+                                                .is_ok()
+                                                && r_buf != [0xFF; 4]
+                                            {
+                                                let r = finite(f32::from_le_bytes(r_buf)).max(0.0);
+                                                if (r - self.calib_2d_live_radii_rad[i]).abs() > 1e-4 {
+                                                    self.calib_2d_live_radii_rad[i] = r;
+                                                    updated_any = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if updated_any {
+                                        let _ = self.event_tx.send(UiEvent::BoundaryLut2DData {
+                                            node_id: calib_node,
+                                            enabled: false,
+                                            center_alpha_rad: self.calib_2d_live_center_rad[0],
+                                            center_beta_rad: self.calib_2d_live_center_rad[1],
+                                            margin_rad: self.calib_2d_live_margin_rad,
+                                            radii_rad: self.calib_2d_live_radii_rad,
+                                        });
+                                    }
+                                }
+                                if state == 0 && (progress >= 0.99 || rays_done >= 16) {
+                                    self.calib_2d_poll_node = None;
+                                    finished_calib_2d_node = Some(calib_node);
+                                }
+                            }
+                        }
                         (pos_res, vel, iq, iq, id, bus_v, 0.0, temp, temp, 0u16, n_mot.clamp(1, 4), first_mag.0, first_mag.1, slot_mags)
                     }
                 } else {
@@ -4048,7 +5216,16 @@ impl WorkerState {
                         let cur = finite(client.read_f32(registers::REG_PRESENT_CURRENT).unwrap_or(0.0));
                         let iq = finite(client.read_f32(registers::REG_FOC_IQ_MEASURED).unwrap_or(cur));
                         let id = finite(client.read_f32(registers::REG_FOC_ID_MEASURED).unwrap_or(0.0));
-                        let bus_v = finite(client.read_f32(registers::REG_PRESENT_BUS_VOLTAGE).unwrap_or(0.0));
+                        let bus_v = match client.read_f32(registers::REG_PRESENT_BUS_VOLTAGE) {
+                            Ok(v) => {
+                                let v = finite(v);
+                                if v > 0.1 {
+                                    self.cached_bus_voltage_v = Some(v);
+                                }
+                                v
+                            }
+                            Err(_) => self.cached_bus_voltage_v.unwrap_or(0.0),
+                        };
                         let bus_i = finite(client.read_f32(registers::REG_PRESENT_BUS_CURRENT).unwrap_or(0.0));
                         let temp_mos = client.read_u16(registers::REG_PRESENT_TEMPERATURE).unwrap_or(0) as f32;
                         let temp_mcu = client
@@ -4065,16 +5242,16 @@ impl WorkerState {
                     self.consecutive_read_errors = 0;
                     finite(v)
                 }
-                Err(_) => {
+                Err(e) => {
                     self.consecutive_read_errors = self.consecutive_read_errors.saturating_add(1);
-                    if self.consecutive_read_errors >= 3 {
-                        self.consecutive_read_errors = 0;
-                        self.client = None;
-                        self.active_transport = None;
-                        let _ = self.event_tx.send(UiEvent::Disconnected);
-                        let _ = self.event_tx.send(UiEvent::Status(
-                            "Device disconnected (link lost)".to_string(),
-                        ));
+                    if self.consecutive_read_errors == 3 {
+                        let _ = self.event_tx.send(UiEvent::Error(format!(
+                            "Telemetry read failed 3x consecutively (keeping link open): {e}"
+                        )));
+                    } else if self.consecutive_read_errors == 10 {
+                        let _ = self.event_tx.send(UiEvent::Status(format!(
+                            "Telemetry link degraded (10 consecutive read errors): {e}"
+                        )));
                     }
                     return;
                 }
@@ -4096,6 +5273,7 @@ impl WorkerState {
             let mut dyn_sensor_mag_fields = vec![0.0f32; s_count];
             let mut dyn_sensor_mag_xyz = vec![None; s_count];
             let mut dyn_sensor_bus_addrs = vec![0u8; s_count];
+            let mut dyn_sensor_types = vec![0u8; s_count];
             let mut sensor_mag_fields = [0.0f32; 4];
             for idx in 0..4usize {
                 sensor_mag_fields[idx] = slot_mags[idx].1;
@@ -4103,6 +5281,7 @@ impl WorkerState {
                     dyn_sensor_mag_fields[idx] = slot_mags[idx].1;
                     dyn_sensor_mag_xyz[idx] = slot_mags[idx].0;
                     dyn_sensor_bus_addrs[idx] = self.cached_slot_addrs[idx];
+                    dyn_sensor_types[idx] = self.cached_slot_types[idx];
                 }
             }
             let mut dyn_sensor_crc_errors = vec![0u16; s_count];
@@ -4146,7 +5325,10 @@ impl WorkerState {
                 dyn_sensor_mag_fields,
                 dyn_sensor_mag_xyz,
                 dyn_sensor_bus_addrs,
+                dyn_sensor_types,
+                sensor_bus_freq_hz: self.cached_sensor_bus_freq_hz,
                 scanned_sensor_addrs: self.cached_scan_addrs.clone(),
+                scanned_sensor_health: self.cached_scan_health.clone(),
                 dyn_sensor_crc_errors,
                 dyn_motor_positions,
                 dyn_motor_velocities,
@@ -4156,6 +5338,14 @@ impl WorkerState {
                 active_sensor_count: s_count,
             };
             let _ = self.event_tx.send(UiEvent::Telemetry(sample));
+            // Exit client borrow before invoking read_boundary_lut_2d.
+            let _ = finished_calib_2d_node;
+        }
+        if let Some(node) = finished_calib_2d_node {
+            self.read_boundary_lut_2d(node);
+            return;
+        }
+        if self.client.is_some() {
             return;
         }
 
@@ -4317,7 +5507,10 @@ impl WorkerState {
             dyn_sensor_mag_fields,
             dyn_sensor_mag_xyz: Vec::new(),
             dyn_sensor_bus_addrs: Vec::new(),
+            dyn_sensor_types: Vec::new(),
+            sensor_bus_freq_hz: None,
             scanned_sensor_addrs: None,
+            scanned_sensor_health: None,
             dyn_sensor_crc_errors,
             dyn_motor_positions,
             dyn_motor_velocities,
@@ -4344,6 +5537,44 @@ impl WorkerState {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
+/// Executes the hardened MultiBus emergency-stop write sequence on a single node:
+/// 1. `MB_ENABLE_ALL = 0` (`0x0008`)
+/// 2. `MB_CALIB_COMMAND = 2` (abort) (`0x0208`)
+/// 3. For each slot `0..4`: `MB_MOTOR_SELECT = slot`, `MB_ENABLE = 0`, `MB_TARGET = 0.0`
+/// 4. Final `MB_ENABLE_ALL = 0` (`0x0008`)
+///
+/// Continues executing all remaining writes even if an individual write fails,
+/// returning every `(register_addr, error_message)` encountered.
+pub fn execute_multibus_estop<F>(node_id: u8, mut write: F) -> Vec<(u16, String)>
+where
+    F: FnMut(u8, u16, &[u8]) -> Result<(), String>,
+{
+    let mut errors = Vec::new();
+    let zero_target = 0.0f32.to_le_bytes();
+
+    if let Err(e) = write(node_id, registers::MB_ENABLE_ALL, &[0]) {
+        errors.push((registers::MB_ENABLE_ALL, e));
+    }
+    if let Err(e) = write(node_id, registers::MB_CALIB_COMMAND, &[2]) {
+        errors.push((registers::MB_CALIB_COMMAND, e));
+    }
+    for slot in 0u8..4 {
+        if let Err(e) = write(node_id, registers::MB_MOTOR_SELECT, &[slot]) {
+            errors.push((registers::MB_MOTOR_SELECT, e));
+        }
+        if let Err(e) = write(node_id, registers::MB_ENABLE, &[0]) {
+            errors.push((registers::MB_ENABLE, e));
+        }
+        if let Err(e) = write(node_id, registers::MB_TARGET, &zero_target) {
+            errors.push((registers::MB_TARGET, e));
+        }
+    }
+    if let Err(e) = write(node_id, registers::MB_ENABLE_ALL, &[0]) {
+        errors.push((registers::MB_ENABLE_ALL, e));
+    }
+    errors
+}
+
 fn is_multibus_transport(transport: &HardwareTransport) -> bool {
     matches!(
         transport,
@@ -5062,11 +6293,13 @@ pub fn scan_sensors(
             }
             let ty = registers::SensorType::try_from(buf[0])
                 .unwrap_or(registers::SensorType::None);
+            let (max_freq_hz, health_flags) = registers::unpack_scan_byte2(buf[2]);
             out.push(DiscoveredSensorInfo {
                 sensor_type: ty.as_str().to_string(),
                 sensor_type_id: buf[0],
                 bus_addr_or_cs: buf[1],
-                max_freq_hz: registers::decode_scan_freq_hz(buf[2]),
+                max_freq_hz,
+                health_flags,
             });
         }
     }
@@ -5370,5 +6603,81 @@ mod tests {
         assert_eq!(parsed.sensors[1].addr_or_cs, 0x36);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn multibus_estop_writes_full_safety_sequence() {
+        let mut writes: Vec<(u8, u16, Vec<u8>)> = Vec::new();
+        let errs = execute_multibus_estop(0x30, |node_id, addr, data| {
+            writes.push((node_id, addr, data.to_vec()));
+            Ok(())
+        });
+        assert!(errs.is_empty());
+
+        let zero_f32 = 0.0f32.to_le_bytes().to_vec();
+        let mut expected: Vec<(u8, u16, Vec<u8>)> = vec![
+            (0x30, registers::MB_ENABLE_ALL, vec![0]),
+            (0x30, registers::MB_CALIB_COMMAND, vec![2]),
+        ];
+        for slot in 0u8..4 {
+            expected.push((0x30, registers::MB_MOTOR_SELECT, vec![slot]));
+            expected.push((0x30, registers::MB_ENABLE, vec![0]));
+            expected.push((0x30, registers::MB_TARGET, zero_f32.clone()));
+        }
+        expected.push((0x30, registers::MB_ENABLE_ALL, vec![0]));
+        assert_eq!(writes, expected);
+    }
+
+    #[test]
+    fn multibus_estop_continues_after_write_error() {
+        let mut count = 0usize;
+        let errs = execute_multibus_estop(0x31, |_node_id, addr, _data| {
+            count += 1;
+            if addr == registers::MB_CALIB_COMMAND {
+                Err("transient bus error".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, registers::MB_CALIB_COMMAND);
+        // 1 (ENABLE_ALL) + 1 (CALIB_CMD) + 4*3 (per-slot) + 1 (final ENABLE_ALL) = 15 writes
+        assert_eq!(count, 15);
+    }
+
+    #[test]
+    fn worker_state_emergency_stop_all_clears_active_state() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut worker = WorkerState::new(event_tx);
+        worker.sim_table[registers::REG_TORQUE_ENABLE as usize] = 1;
+        worker.calib_2d_poll_node = Some(0x30);
+        worker.sim_target_vel = 5.0;
+        worker.sim_motor_target_vel[0] = 3.5;
+        worker.sim_motor_open_loop[1] = true;
+        worker.active_homing = Some(ActiveHomingJob::new(
+            0,
+            vec![0],
+            1.0,
+            HomingStrategy::BothStopsCenter,
+            0.5,
+            1.0,
+            2.0,
+        ));
+
+        worker.handle_command(WorkerCommand::EmergencyStopAll {
+            node_ids: vec![0x30, 0x31],
+        });
+
+        assert_eq!(worker.sim_table[registers::REG_TORQUE_ENABLE as usize], 0);
+        assert_eq!(worker.calib_2d_poll_node, None);
+        assert_eq!(worker.sim_target_vel, 0.0);
+        assert!(worker.sim_motor_target_vel.iter().all(|&v| v == 0.0));
+        assert!(worker.sim_motor_open_loop.iter().all(|&ol| !ol));
+        assert!(worker.active_homing.is_none());
+
+        let events: Vec<UiEvent> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|e| matches!(e, UiEvent::HomingComplete { success: false, .. })));
+        assert!(events.iter().any(|e| matches!(e, UiEvent::Calib2DStatus { node_id: 0x30, state: 0, .. })));
+        assert!(events.iter().any(|e| matches!(e, UiEvent::Calib2DStatus { node_id: 0x31, state: 0, .. })));
     }
 }

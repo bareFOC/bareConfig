@@ -114,9 +114,9 @@ pub fn danger_button(ui: &mut Ui, theme: &ThemeMode, label: &str, enabled: bool)
     ui.add_enabled(enabled, btn)
 }
 
-/// Unified Workspace Page Header rendered at the top of every non-Home screen.
+/// Unified thin page heading rendered at the top of every non-Home screen.
 ///
-/// - Left zone: icon + 16pt title + 1-line subtitle + optional inline status feedback.
+/// - Left zone: icon + 14.5pt title + optional inline status feedback.
 /// - Right zone: consistent top-right action slot (Primary CTA anchored far-right via RTL on wide viewports;
 ///   wraps cleanly below title on narrow viewports so nothing ever clips).
 #[allow(clippy::too_many_arguments)]
@@ -126,83 +126,57 @@ pub fn workspace_header(
     content_w: f32,
     icon_name: &str,
     title: &str,
-    subtitle: &str,
+    _subtitle: &str,
     status: Option<(&str, Color32)>,
     mut actions_rtl: impl FnMut(&mut Ui),
 ) {
-    let surface = theme.base_200();
     let border = theme.base_300();
     let text_main = theme.base_content();
-    let text_muted = theme.text_muted();
-    let inner_w = (content_w - 34.0).max(200.0);
+    let width = content_w.max(200.0);
 
-    Frame::new()
-        .fill(surface)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
+    ui.set_width(width);
+    ui.set_max_width(width);
 
-            if inner_w >= 680.0 {
-                ui.horizontal(|ui| {
-                    let title_max_w = (inner_w * 0.56).max(200.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(title_max_w, 0.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_max_width(title_max_w);
-                            ui.horizontal(|ui| {
-                                icons::render_icon(ui, icon_name, 17.0, theme.primary());
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(16.0)
-                                        .strong()
-                                        .color(text_main),
-                                );
-                            });
-                            if !subtitle.is_empty() {
-                                ui.add_space(2.0);
-                                ui.label(RichText::new(subtitle).size(12.0).color(text_muted));
-                            }
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        actions_rtl(ui);
-                    });
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    icons::render_icon(ui, icon_name, 16.0, theme.primary());
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(title)
-                            .size(15.5)
-                            .strong()
-                            .color(text_main),
-                    );
-                });
-                if !subtitle.is_empty() {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(subtitle).size(11.5).color(text_muted));
-                }
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    actions_rtl(ui);
-                });
-            }
-
+    if width >= 620.0 {
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            icons::render_icon(ui, icon_name, 15.0, theme.primary());
+            ui.add_space(4.0);
+            ui.label(RichText::new(title).size(14.5).strong().color(text_main));
             if let Some((msg, col)) = status {
                 if !msg.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(msg).size(11.5).strong().color(col));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(msg).size(11.0).strong().color(col));
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                actions_rtl(ui);
+            });
         });
+    } else {
+        ui.horizontal(|ui| {
+            icons::render_icon(ui, icon_name, 15.0, theme.primary());
+            ui.add_space(4.0);
+            ui.label(RichText::new(title).size(14.5).strong().color(text_main));
+        });
+        if let Some((msg, col)) = status {
+            if !msg.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(msg).size(11.0).strong().color(col));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            actions_rtl(ui);
+        });
+    }
+
+    ui.add_space(4.0);
+    let (line_rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
+    ui.painter().hline(line_rect.x_range(), line_rect.center().y, Stroke::new(1.0, border));
+    ui.add_space(4.0);
 }
 
 /// Single-elevation standard section card (`base_200`, 1px `base_300` hairline, 8px radius, 16px pad).

@@ -76,6 +76,32 @@ pub fn tools() -> Vec<McpTool> {
                 "required": ["joint_index", "targets_deg"]
             }),
         },
+        McpTool {
+            name: "bareconfig_run_2dof_calibration".to_string(),
+            description: "Start, finish, or abort 2-DOF workspace boundary calibration on a MultiBus node (auto_sweep -> MB_CALIB_CMD=9, freedrive -> 10, finish_freedrive -> 7, abort -> 2).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "mode": { "type": "string", "enum": ["auto_sweep", "freedrive", "finish_freedrive", "abort"] },
+                    "probe_limit_a": { "type": "number", "description": "Probe current limit in amps (default 0.8)" },
+                    "sweep_vel_rad_s": { "type": "number", "description": "Perimeter sweep velocity in rad/s (default 1.0)" },
+                    "stall_thresh": { "type": "number", "description": "Stall detection velocity threshold (default 0.15)" },
+                    "margin_deg": { "type": "number", "description": "Boundary inset margin in degrees (default 3.0)" }
+                },
+                "required": ["mode"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_read_boundary_lut".to_string(),
+            description: "Read the 16-ray 2-DOF BoundaryLut2D table (enabled, center alpha/beta, margin, ray_progress, and all 16 rays) in both radians and degrees.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" }
+                }
+            }),
+        },
     ]
 }
 
@@ -275,6 +301,54 @@ pub fn dispatch(
                 Err(e) => Some(ToolCallResult::err_json("JOINT_DRIVE_FAILED", e, None)),
             }
         }
+        "bareconfig_run_2dof_calibration" => {
+            let Some(mode) = args.get("mode").and_then(|v| v.as_str()) else {
+                return Some(ToolCallResult::err_json(
+                    "INVALID_ARGUMENT",
+                    "Missing 'mode' ('auto_sweep', 'freedrive', 'finish_freedrive', or 'abort')",
+                    None,
+                ));
+            };
+            let probe_limit_a = args
+                .get("probe_limit_a")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.8) as f32;
+            let sweep_vel_rad_s = args
+                .get("sweep_vel_rad_s")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            let stall_thresh = args
+                .get("stall_thresh")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.15) as f32;
+            let margin_deg = args
+                .get("margin_deg")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(3.0) as f32;
+            match session.run_2dof_calibration(
+                actor,
+                node_id,
+                mode,
+                probe_limit_a,
+                sweep_vel_rad_s,
+                stall_thresh,
+                margin_deg,
+            ) {
+                Ok(result) => Some(ToolCallResult::ok_json(&json!({
+                    "ok": true,
+                    "result": result,
+                    "safety": session.safety_status(),
+                }))),
+                Err(e) => Some(ToolCallResult::err_json("CALIB_2DOF_FAILED", e, None)),
+            }
+        }
+        "bareconfig_read_boundary_lut" => match session.read_boundary_lut(node_id) {
+            Ok(lut) => Some(ToolCallResult::ok_json(&json!({
+                "ok": true,
+                "boundary_lut": lut,
+            }))),
+            Err(e) => Some(ToolCallResult::err_json("BOUNDARY_LUT_READ_FAILED", e, None)),
+        },
         _ => None,
     }
 }

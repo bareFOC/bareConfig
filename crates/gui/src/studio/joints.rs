@@ -12,14 +12,12 @@
 //!   Auto-Home (hard-stop current stall detection) and Manual Teach (Coast / Jog + Set Home/Min/Max).
 
 use std::collections::HashSet;
-use std::f32::consts::TAU;
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
 
 use bareconfig_core::bsp::schema::BarefocBoardConfig;
 use bareconfig_core::engine::registers;
 use bareconfig_core::engine::worker::{HomingStrategy, WorkerCommand, WorkerHandles};
-use crate::icons;
 use crate::studio::calibration::{CalibrationState, SensorRole};
 use crate::theme::ThemeMode;
 use crate::ui_kit;
@@ -255,19 +253,10 @@ impl JointConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum JointBuilderTab {
-    #[default]
-    SetupMotors,
-    KinematicsLimits,
-    HomingTravel,
-}
-
 pub struct JointSetupState {
     pub active_node_id: u8,
     pub joints: Vec<JointConfig>,
     pub selected_joint: usize,
-    pub builder_tab: JointBuilderTab,
     pub show_advanced_kinematics: bool,
     pub active_nudge_motor: Option<usize>,
     pub active_nudge_dir: i8,
@@ -286,7 +275,6 @@ impl Default for JointSetupState {
             active_node_id: 1,
             joints: vec![JointConfig::default_1dof(0)],
             selected_joint: 0,
-            builder_tab: JointBuilderTab::SetupMotors,
             show_advanced_kinematics: false,
             active_nudge_motor: None,
             active_nudge_dir: 0,
@@ -585,6 +573,108 @@ impl JointSetupState {
         self.save_status.clear();
     }
 
+    /// Rebuilds `self.joints` from live MultiBus firmware truth instead of local `.cfg` defaults.
+    ///
+    /// Bit mapping matches `barefoc_core::control_table::table::COUPLING_PAIRS`:
+    /// - `0x01`: `(0, 1)`
+    /// - `0x02`: `(2, 3)`
+    /// - `0x04`: `(1, 2)`
+    /// - `0x08`: `(0, 2)`
+    /// - `0x10`: `(0, 3)`
+    /// - `0x20`: `(1, 3)`
+    pub fn apply_live_joint_config(
+        &mut self,
+        node_id: u8,
+        coupling_mask: u8,
+        sensor_map: [u8; 4],
+        joint_names: [String; 4],
+        num_motors: u8,
+    ) {
+        const COUPLING_PAIRS: [(u8, usize, usize); 6] = [
+            (0x01, 0, 1),
+            (0x02, 2, 3),
+            (0x04, 1, 2),
+            (0x08, 0, 2),
+            (0x10, 0, 3),
+            (0x20, 1, 3),
+        ];
+
+        self.active_node_id = node_id;
+        let mask = if (coupling_mask & !0x3F) != 0 {
+            0
+        } else {
+            coupling_mask
+        };
+        let n_motors = (num_motors as usize).clamp(1, 4);
+
+        let mut used = [false; 4];
+        let mut used_name_slot = [false; 4];
+        let mut rebuilt: Vec<JointConfig> = Vec::new();
+
+        for &(bit, ma, mb) in &COUPLING_PAIRS {
+            if (mask & bit) != 0 && ma < n_motors && mb < n_motors && !used[ma] && !used[mb] {
+                used[ma] = true;
+                used[mb] = true;
+                let mut j = JointConfig::default_2dof_wrist(ma, mb);
+                j.sensor_a = sensor_map[ma] as usize;
+                j.sensor_b = sensor_map[mb] as usize;
+                let pair_idx = rebuilt.len();
+                let picked = [pair_idx, ma, mb].into_iter().find_map(|idx| {
+                    if used_name_slot[idx] {
+                        return None;
+                    }
+                    let s = joint_names.get(idx).map(|s| s.trim()).unwrap_or("");
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some((idx, s))
+                    }
+                });
+                j.name = if let Some((idx, s)) = picked {
+                    used_name_slot[idx] = true;
+                    s.to_string()
+                } else {
+                    "2-DOF Joint".to_string()
+                };
+                rebuilt.push(j);
+            }
+        }
+
+        let has_coupled = !rebuilt.is_empty();
+        for m in 0..n_motors {
+            if used[m] {
+                continue;
+            }
+            let live_name = if used_name_slot[m] {
+                ""
+            } else {
+                joint_names.get(m).map(|s| s.trim()).unwrap_or("")
+            };
+            // When a coupled 2-DOF pair is active, only add uncoupled 1-DOF joints that
+            // have an explicit firmware joint name configured (avoiding phantom defaults).
+            if has_coupled && live_name.is_empty() {
+                continue;
+            }
+            let mut j = JointConfig::default_1dof(m);
+            j.motor_a = m;
+            j.motor_b = m;
+            j.sensor_a = sensor_map[m] as usize;
+            j.sensor_b = j.sensor_a;
+            j.name = if !live_name.is_empty() {
+                live_name.to_string()
+            } else {
+                format!("Joint {m}")
+            };
+            rebuilt.push(j);
+        }
+
+        if !rebuilt.is_empty() {
+            self.joints = rebuilt;
+        }
+        self.selected_joint = self.selected_joint.min(self.joints.len().saturating_sub(1));
+        self.dirty = false;
+    }
+
     pub fn active_joint(&self) -> &JointConfig {
         &self.joints[self.selected_joint.min(self.joints.len().saturating_sub(1))]
     }
@@ -818,6 +908,7 @@ pub fn render_joint_setup(
     // =========================================================================
     // UNIFIED WORKSPACE PAGE HEADER (Primary Save Action TOP-RIGHT)
     // =========================================================================
+    let _ = (save_label, has_conflict, &mut do_save, &mut do_open_drive, &mut action);
     ui_kit::workspace_header(
         ui,
         theme,
@@ -826,14 +917,7 @@ pub fn render_joint_setup(
         "Joints & Kinematics",
         &subtitle,
         status_owned.as_ref().map(|(m, c)| (m.as_str(), *c)),
-        |ui| {
-            if ui_kit::primary_button(ui, theme, save_label, !has_conflict).clicked() {
-                do_save = true;
-            }
-            if ui_kit::accent_button(ui, theme, "Drive & Scope ->", true).clicked() {
-                do_open_drive = true;
-            }
-        },
+        |_| {},
     );
     if do_save {
         state.save_joints_and_profile(cal, worker);
@@ -864,91 +948,76 @@ pub fn render_joint_setup(
     });
 
     // -------------------------------------------------------------------------
-    // 2. MAIN 2-PANE SPLIT (Left 52% Config + Homing | Right 48% Schematic + Nudge)
+    // 2. SINGLE UNIFIED SCROLLABLE PAGE
     // -------------------------------------------------------------------------
-    let two_pane = body_rect.width() >= ui_kit::TWO_COL_BREAKPOINT;
-    if two_pane {
-        let col_gap = ui_kit::COL_GAP;
-        let left_w = ((body_rect.width() - col_gap) * 0.52).floor();
-        let right_w = (body_rect.width() - col_gap - left_w).floor().max(260.0);
-        let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(left_w, body_rect.height()));
-        let right_rect = Rect::from_min_size(
-            Pos2::new(left_rect.right() + col_gap, body_rect.top()),
-            Vec2::new(right_w, body_rect.height()),
-        );
+    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("joints_unified_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let content_w = (ui.available_width() - 4.0).max(240.0);
+                ui.set_max_width(content_w);
 
-        ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
-            Frame::new()
-                .fill(surface)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(ui_kit::CARD_RADIUS))
-                .inner_margin(Margin::same(ui_kit::CARD_PAD))
-                .show(ui, |ui| {
-                    let inner_w = (left_w - 34.0).max(160.0);
-                    ui.set_min_size(Vec2::new(inner_w, (body_rect.height() - 34.0).max(120.0)));
-                    ui.set_max_width(inner_w);
-                    egui::ScrollArea::vertical()
-                        .id_salt("joints_left_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            render_joint_builder_pane(
-                                state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
-                                accent, success, warning,
-                            );
-                        });
+                // Card 1 — Setup (compact)
+                ui_kit::section_card(ui, theme, content_w, |ui, inner_w| {
+                    render_joint_setup_card(
+                        state, cal, inner_w, ui, worker, theme, border, text_main, text_muted,
+                        accent,
+                    );
                 });
-        });
 
-        ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
-            Frame::new()
-                .fill(surface)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(ui_kit::CARD_RADIUS))
-                .inner_margin(Margin::same(ui_kit::CARD_PAD))
-                .show(ui, |ui| {
-                    let inner_w = (right_w - 34.0).max(160.0);
-                    ui.set_min_size(Vec2::new(inner_w, (body_rect.height() - 34.0).max(120.0)));
-                    ui.set_max_width(inner_w);
-                    egui::ScrollArea::vertical()
-                        .id_salt("joints_right_scroll")
-                        .auto_shrink([false, false])
+                ui.add_space(ui_kit::COL_GAP);
+
+                // Card 2 — Kinematics, Limits & Calibration (unified)
+                if !state.joints.is_empty() {
+                    ui_kit::section_card(ui, theme, content_w, |ui, inner_w| {
+                        render_joint_kinematics_card(
+                            state,
+                            cal,
+                            motor_positions,
+                            inner_w,
+                            ui,
+                            worker,
+                            theme,
+                            surface,
+                            border,
+                            text_main,
+                            text_muted,
+                            accent,
+                            success,
+                            warning,
+                        );
+                    });
+                }
+
+                ui.add_space(ui_kit::COL_GAP);
+
+                // Collapsed Detect Kinematics disclosure tucked below Card 2
+                Frame::new()
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(ui_kit::CARD_RADIUS))
+                    .inner_margin(Margin::symmetric(ui_kit::CARD_PAD, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width((content_w - 28.0).max(200.0));
+                        egui::CollapsingHeader::new(
+                            RichText::new("Detect Kinematics")
+                                .size(13.0)
+                                .strong()
+                                .color(text_main),
+                        )
+                        .id_salt("joints_detect_kinematics_disclosure")
+                        .default_open(false)
                         .show(ui, |ui| {
-                            render_kinematics_and_nudge_pane(
-                                state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
-                                accent, success, warning,
-                            );
-                            ui.add_space(14.0);
+                            ui.add_space(6.0);
                             super::calibration::render_kinematics_fit_section(
                                 cal, ui, worker, surface, border, text_main, text_muted, accent,
                                 success, warning,
                             );
                         });
-                });
-        });
-    } else {
-        ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("joints_compact_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let content_w = (ui.available_width() - 4.0).max(240.0);
-                    ui.set_max_width(content_w);
-                    ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
-                        render_joint_builder_pane(
-                            state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
-                            accent, success, warning,
-                        );
                     });
-                    ui.add_space(ui_kit::COL_GAP);
-                    ui_kit::section_card(ui, theme, content_w, |ui, _inner_w| {
-                        render_kinematics_and_nudge_pane(
-                            state, cal, motor_positions, ui, worker, theme, surface, border, text_main, text_muted,
-                            accent, success, warning,
-                        );
-                    });
-                });
-        });
-    }
+            });
+    });
 
     action
 }
@@ -1083,11 +1152,272 @@ fn render_joint_rail(
     });
 }
 
+/// Card 1 — Setup (compact): Name, DOF, assigned Motor(s), read-only Rotor Sensor(s), optional Output Sensor.
 #[allow(clippy::too_many_arguments)]
-fn render_joint_builder_pane(
+fn render_joint_setup_card(
+    state: &mut JointSetupState,
+    cal: &mut CalibrationState,
+    pane_w: f32,
+    ui: &mut Ui,
+    _worker: &WorkerHandles,
+    theme: &ThemeMode,
+    border: egui::Color32,
+    text_main: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+) {
+    let idx = state.selected_joint;
+    let total_joints = state.joints.len();
+    let enabled_motors = cal.enabled_motor_indices();
+    let ext_sensors = cal.external_sensor_indices();
+    let claimed_by_others = state.claimed_motors_except(Some(idx));
+    let can_promote = state.can_promote_to_2dof(idx, cal);
+    let free_motors = state.free_enabled_motors(cal);
+    let mut dirty = false;
+    let mut remove_current = false;
+    let mut add_ext_sensor_now = false;
+
+    ui.set_max_width(pane_w);
+
+    {
+        let j = &mut state.joints[idx];
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Setup").size(14.0).strong().color(text_main));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if total_joints > 1 {
+                    let del = egui::Button::new(RichText::new("Remove").size(11.5).color(theme.error()))
+                        .fill(theme.base_100())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized([66.0, 24.0], del).clicked() {
+                        remove_current = true;
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Name").size(12.0).color(text_muted));
+            if ui
+                .add(egui::TextEdit::singleline(&mut j.name).desired_width((pane_w - 220.0).clamp(110.0, 200.0)))
+                .changed()
+            {
+                dirty = true;
+            }
+
+            ui.add_space(8.0);
+            for (dof, label) in [(JointDof::OneDof, "1-DOF"), (JointDof::TwoDof, "2-DOF")] {
+                let active = j.dof == dof;
+                let allowed = match dof {
+                    JointDof::OneDof => true,
+                    JointDof::TwoDof => active || can_promote,
+                };
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(11.5)
+                        .strong()
+                        .color(if active {
+                            theme.primary_content()
+                        } else if allowed {
+                            text_main
+                        } else {
+                            text_muted
+                        }),
+                )
+                .fill(if active { theme.primary() } else { theme.base_100() })
+                .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
+                .corner_radius(CornerRadius::same(6));
+                let resp = ui.add_enabled(allowed, btn);
+                if !allowed {
+                    resp.clone().on_disabled_hover_text(
+                        "Needs 1 free enabled motor to upgrade to 2-DOF (remove another joint or enable more motors in Board Setup)",
+                    );
+                }
+                if resp.clicked() && !active {
+                    j.dof = dof;
+                    j.preset = match dof {
+                        JointDof::OneDof => TransmissionPreset::DirectDrive,
+                        JointDof::TwoDof => TransmissionPreset::DifferentialWrist,
+                    };
+                    if dof == JointDof::TwoDof {
+                        if let Some(&mb) = free_motors.first() {
+                            j.motor_b = mb;
+                            j.sensor_b = cal.motor_sensor_index(mb).unwrap_or(0);
+                        }
+                    } else {
+                        j.motor_b = j.motor_a;
+                        j.sensor_b = j.sensor_a;
+                    }
+                    dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        let combo_motor_w: f32 = 176.0;
+        let motor_label = |m_idx: usize| -> String {
+            if let Some(m) = cal.motors.get(m_idx) {
+                format!("M{m_idx} · {} ({})", m.name, m.port_label())
+            } else {
+                format!("M{m_idx}")
+            }
+        };
+        let motor_rotor_readonly = |m_idx: usize| -> (String, bool) {
+            if let Some(s) = cal.motor_sensor(m_idx) {
+                (format!("Rotor: {}", s.short_chip), s.has_physical_encoder())
+            } else {
+                ("Rotor: None (Open-Loop)".to_string(), false)
+            }
+        };
+        let ext_sensor_label = |s_idx: usize| -> String {
+            if let Some(s) = cal.sensors.get(s_idx) {
+                format!("S{s_idx} · {} ({})", s.name, s.short_chip)
+            } else {
+                format!("S{s_idx}")
+            }
+        };
+
+        // Axis A / Drive Motor Row
+        ui.horizontal_wrapped(|ui| {
+            let lbl = if j.dof == JointDof::TwoDof { "Axis A" } else { "Motor" };
+            ui.add_sized([48.0, 24.0], egui::Label::new(RichText::new(lbl).size(12.0).color(text_muted)));
+            egui::ComboBox::from_id_salt(format!("j_ma_{idx}"))
+                .selected_text(motor_label(j.motor_a))
+                .width(combo_motor_w.min((pane_w - 76.0).max(120.0)))
+                .show_ui(ui, |ui| {
+                    for &m in &enabled_motors {
+                        let available_for_a = m == j.motor_a
+                            || (!claimed_by_others.contains(&m) && (j.dof == JointDof::OneDof || m != j.motor_b));
+                        if available_for_a && ui.selectable_value(&mut j.motor_a, m, motor_label(m)).changed() {
+                            j.sensor_a = cal.motor_sensor_index(m).unwrap_or(0);
+                            if j.dof == JointDof::OneDof {
+                                j.motor_b = m;
+                                j.sensor_b = j.sensor_a;
+                            }
+                            dirty = true;
+                        }
+                    }
+                });
+            let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_a);
+            ui.label(
+                RichText::new(rotor_txt)
+                    .monospace()
+                    .size(11.0)
+                    .color(if has_enc { accent } else { text_muted }),
+            );
+        });
+
+        // Axis B Row (2-DOF)
+        if j.dof == JointDof::TwoDof {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([48.0, 24.0], egui::Label::new(RichText::new("Axis B").size(12.0).color(text_muted)));
+                egui::ComboBox::from_id_salt(format!("j_mb_{idx}"))
+                    .selected_text(motor_label(j.motor_b))
+                    .width(combo_motor_w.min((pane_w - 76.0).max(120.0)))
+                    .show_ui(ui, |ui| {
+                        for &m in &enabled_motors {
+                            let available_for_b = m == j.motor_b || (!claimed_by_others.contains(&m) && m != j.motor_a);
+                            if available_for_b && ui.selectable_value(&mut j.motor_b, m, motor_label(m)).changed() {
+                                j.sensor_b = cal.motor_sensor_index(m).unwrap_or(0);
+                                dirty = true;
+                            }
+                        }
+                    });
+                let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_b);
+                ui.label(
+                    RichText::new(rotor_txt)
+                        .monospace()
+                        .size(11.0)
+                        .color(if has_enc { accent } else { text_muted }),
+                );
+            });
+        }
+
+        // Optional External Joint Output Sensor
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([48.0, 24.0], egui::Label::new(RichText::new("Output").size(12.0).color(text_muted)));
+            let out_sel_txt = match j.output_sensor {
+                Some(s) => ext_sensor_label(s),
+                None => {
+                    if ext_sensors.is_empty() {
+                        "None (No external sensors)".to_string()
+                    } else {
+                        "None (Motor rotor only)".to_string()
+                    }
+                }
+            };
+            egui::ComboBox::from_id_salt(format!("j_out_sens_{idx}"))
+                .selected_text(out_sel_txt)
+                .width((pane_w - 178.0).clamp(120.0, 240.0))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut j.output_sensor, None, "None (Motor rotor only)")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    for &s in &ext_sensors {
+                        if ui
+                            .selectable_value(
+                                &mut j.output_sensor,
+                                Some(s),
+                                format!("External · {}", ext_sensor_label(s)),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    }
+                });
+
+            let add_ext_btn = egui::Button::new(RichText::new("+ Ext Sensor").size(11.0).color(accent))
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(5));
+            if ui
+                .add_sized([90.0, 24.0], add_ext_btn)
+                .on_hover_text("Adds an external sensor in Board Setup and attaches it as this joint's output sensor")
+                .clicked()
+            {
+                add_ext_sensor_now = true;
+            }
+        });
+    }
+
+    if add_ext_sensor_now {
+        let new_s = cal.add_external_sensor(_worker);
+        state.joints[idx].output_sensor = Some(new_s);
+        state.dirty = true;
+    }
+
+    if remove_current && state.joints.len() > 1 {
+        state.joints.remove(idx);
+        if state.selected_joint >= state.joints.len() {
+            state.selected_joint = state.joints.len().saturating_sub(1);
+        }
+        state.dirty = true;
+    } else if dirty {
+        state.dirty = true;
+    }
+}
+
+/// Card 2 — Kinematics, Limits & Calibration (unified):
+/// - Transmission / Coupling + Gear Ratio + collapsed `Advanced` matrix/link lengths
+/// - Limits: Soft Min/Max (°), Max Vel, Max Cur
+/// - Contextual Calibration:
+///   - 1-DOF: Auto-Home / Abort / Set Zero (plus Manual Teach coast/limits)
+///   - 2-DOF: inline live 16-ray polar workspace plot + Auto Sweep / Freedrive Trace + Review & Save
+#[allow(clippy::too_many_arguments)]
+fn render_joint_kinematics_card(
     state: &mut JointSetupState,
     cal: &mut CalibrationState,
     motor_positions: &[f32],
+    pane_w: f32,
     ui: &mut Ui,
     worker: &WorkerHandles,
     theme: &ThemeMode,
@@ -1101,17 +1431,7 @@ fn render_joint_builder_pane(
 ) {
     let idx = state.selected_joint;
     let active_node = state.active_node_id;
-    let total_joints = state.joints.len();
-    let pane_w = (ui.available_width() - 4.0).max(240.0);
-    ui.set_max_width(pane_w);
-    let enabled_motors = cal.enabled_motor_indices();
-    let ext_sensors = cal.external_sensor_indices();
-    let claimed_by_others = state.claimed_motors_except(Some(idx));
-    let can_promote = state.can_promote_to_2dof(idx, cal);
-    let free_motors = state.free_enabled_motors(cal);
     let mut dirty = false;
-    let mut remove_current = false;
-    let mut add_ext_sensor_now = false;
     let mut start_homing_req: Option<(Vec<usize>, f32, HomingStrategy, f32, f32, f32)> = None;
     let mut abort_homing_req = false;
     let mut homing_write_req = false;
@@ -1120,1105 +1440,561 @@ fn render_joint_builder_pane(
 
     let homing_running_here = state.homing_in_progress_joint == Some(idx);
     let any_homing_running = state.homing_in_progress_joint.is_some();
-
     let is_sensorless = JointSetupState::joint_is_sensorless(&state.joints[idx], cal);
-    let joint_is_homed = state.joints[idx].is_homed;
+    let is_2dof = state.joints[idx].dof == JointDof::TwoDof;
 
-    // Segmented 3-tab bar keeps the Joint Builder focused and scannable
-    {
-        let tab_sp = 6.0;
-        let tab_w = ((pane_w - tab_sp * 2.0 - 2.0) / 3.0).floor().max(84.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = tab_sp;
-            for (tab, full_lbl, short_lbl) in [
-                (JointBuilderTab::SetupMotors, "Setup & Motors", "Setup"),
-                (JointBuilderTab::KinematicsLimits, "Kinematics & Limits", "Kinematics"),
-                (JointBuilderTab::HomingTravel, "Homing & Travel", "Homing"),
-            ] {
-                let active = state.builder_tab == tab;
-                let base_lbl = if pane_w < 380.0 { short_lbl } else { full_lbl };
-                let lbl = if tab == JointBuilderTab::HomingTravel && homing_running_here {
-                    format!("{base_lbl} *")
-                } else {
-                    base_lbl.to_string()
-                };
-                let stroke_col = if active {
-                    accent
-                } else if tab == JointBuilderTab::HomingTravel && homing_running_here {
-                    warning
-                } else if tab == JointBuilderTab::HomingTravel && joint_is_homed && !is_sensorless {
-                    success
-                } else {
-                    border
-                };
-                let txt_col = if active {
-                    accent
-                } else if tab == JointBuilderTab::HomingTravel && homing_running_here {
-                    warning
-                } else {
-                    text_muted
-                };
-                let btn = egui::Button::new(RichText::new(lbl).size(11.5).strong().color(txt_col))
-                    .fill(if active { theme.base_100() } else { egui::Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, stroke_col))
-                    .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([tab_w, 30.0], btn).clicked() {
-                    state.builder_tab = tab;
-                }
-            }
-        });
-        ui.add_space(12.0);
-    }
-
-    let active_tab = state.builder_tab;
+    ui.set_max_width(pane_w);
 
     {
         let j = &mut state.joints[idx];
 
-        match active_tab {
-            JointBuilderTab::SetupMotors => {
-                // Header + Optional Remove
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Joint Identity").size(15.0).strong().color(text_main));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if total_joints > 1 {
-                            let del = egui::Button::new(RichText::new("Remove").size(11.5).color(theme.error()))
-                                .fill(theme.base_100())
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(CornerRadius::same(5));
-                            if ui.add_sized([66.0, 26.0], del).clicked() {
-                                remove_current = true;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Kinematics, Limits & Calibration")
+                    .size(14.0)
+                    .strong()
+                    .color(text_main),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !is_sensorless {
+                    ui.label(
+                        RichText::new(j.preset.schema_name())
+                            .monospace()
+                            .size(11.0)
+                            .color(text_muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Name").size(12.5).color(text_muted));
+        if is_sensorless {
+            Frame::new()
+                .fill(theme.base_100())
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width((pane_w - 24.0).max(160.0));
+                    ui.label(
+                        RichText::new("Sensorless / Open-Loop 1-DOF Joint")
+                            .size(13.0)
+                            .strong()
+                            .color(accent),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "No physical rotor or external joint encoder is active. Configure motion ramps and limits below; position homing is unavailable.",
+                        )
+                        .size(11.5)
+                        .color(text_muted),
+                    );
+                });
+
+            ui.add_space(10.0);
+            egui::Grid::new(format!("j_sensorless_limits_{idx}"))
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Acceleration Ramp").size(12.0).color(text_muted));
+                    ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(110.0, 230.0);
                     if ui
-                        .add(egui::TextEdit::singleline(&mut j.name).desired_width((pane_w - 220.0).clamp(110.0, 190.0)))
+                        .add(egui::Slider::new(&mut j.accel_ramp_rad_s2, 5.0..=1000.0).suffix(" rad/s²"))
                         .changed()
                     {
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id: active_node,
+                            address: registers::REG_PROFILE_ACCELERATION,
+                            data: j.accel_ramp_rad_s2.to_le_bytes().to_vec(),
+                        });
                         dirty = true;
                     }
+                    ui.end_row();
 
-                    ui.add_space(8.0);
-                    for (dof, label) in [(JointDof::OneDof, "1-DOF"), (JointDof::TwoDof, "2-DOF")] {
-                        let active = j.dof == dof;
-                        let allowed = match dof {
-                            JointDof::OneDof => true,
-                            JointDof::TwoDof => active || can_promote,
+                    ui.label(RichText::new("Max Vel").size(12.0).color(text_muted));
+                    if ui
+                        .add(egui::Slider::new(&mut j.velocity_limit_rad_s, 5.0..=300.0).suffix(" rad/s"))
+                        .changed()
+                    {
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id: active_node,
+                            address: registers::REG_VELOCITY_LIMIT,
+                            data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
+                        });
+                        dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(RichText::new("Voltage Limit").size(12.0).color(text_muted));
+                    if ui
+                        .add(egui::Slider::new(&mut j.voltage_limit_v, 1.0..=24.0).suffix(" V"))
+                        .changed()
+                    {
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id: active_node,
+                            address: registers::REG_VOLTAGE_LIMIT,
+                            data: j.voltage_limit_v.to_le_bytes().to_vec(),
+                        });
+                        dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(RichText::new("Max Cur").size(12.0).color(text_muted));
+                    if ui
+                        .add(egui::Slider::new(&mut j.current_limit_a, 0.2..=15.0).suffix(" A"))
+                        .changed()
+                    {
+                        worker.send(WorkerCommand::WriteRegister {
+                            node_id: active_node,
+                            address: registers::REG_CURRENT_LIMIT,
+                            data: j.current_limit_a.to_le_bytes().to_vec(),
+                        });
+                        dirty = true;
+                    }
+                    ui.end_row();
+                });
+        } else {
+            // 1. Transmission / Coupling Presets
+            let presets: &[TransmissionPreset] = match j.dof {
+                JointDof::OneDof => &[
+                    TransmissionPreset::DirectDrive,
+                    TransmissionPreset::LinearGear,
+                    TransmissionPreset::FourBarLinkage,
+                    TransmissionPreset::EccentricCam,
+                ],
+                JointDof::TwoDof => &[
+                    TransmissionPreset::DifferentialWrist,
+                    TransmissionPreset::DualMotorLinkage,
+                ],
+            };
+
+            let card_gap = 8.0;
+            let two_col_cards = pane_w >= 320.0;
+            let card_w = if two_col_cards {
+                ((pane_w - card_gap - 2.0) / 2.0).floor().max(130.0)
+            } else {
+                (pane_w - 2.0).max(160.0)
+            };
+            let card_h = 56.0;
+            let cols = if two_col_cards { 2 } else { 1 };
+
+            for chunk in presets.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = card_gap;
+                    for &preset in chunk {
+                        let selected = j.preset == preset;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                        let fill = if selected {
+                            theme.base_100()
+                        } else if resp.hovered() {
+                            theme.base_300()
+                        } else {
+                            surface
                         };
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .strong()
-                                .color(if active {
-                                    theme.primary_content()
-                                } else if allowed {
-                                    text_main
-                                } else {
-                                    text_muted
-                                }),
-                        )
-                        .fill(if active { theme.primary() } else { theme.base_100() })
-                        .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
-                        .corner_radius(CornerRadius::same(6));
-                        let resp = ui.add_enabled(allowed, btn);
-                        if !allowed {
-                            resp.clone().on_disabled_hover_text(
-                                "Needs 1 free enabled motor to upgrade to 2-DOF (remove another joint or enable more motors in Board Setup)",
-                            );
-                        }
-                        if resp.clicked() && !active {
-                            j.dof = dof;
-                            j.preset = match dof {
-                                JointDof::OneDof => TransmissionPreset::DirectDrive,
-                                JointDof::TwoDof => TransmissionPreset::DifferentialWrist,
-                            };
-                            if dof == JointDof::TwoDof {
-                                if let Some(&mb) = free_motors.first() {
-                                    j.motor_b = mb;
-                                    j.sensor_b = cal.motor_sensor_index(mb).unwrap_or(0);
-                                }
-                            } else {
-                                j.motor_b = j.motor_a;
-                                j.sensor_b = j.sensor_a;
+                        let stroke_col = if selected { accent } else { border };
+                        let painter = ui.painter().with_clip_rect(rect);
+                        painter.rect_filled(rect, CornerRadius::same(7), fill);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(7),
+                            Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 10.0, rect.center().y - 16.0),
+                            Vec2::splat(32.0),
+                        );
+                        draw_preset_glyph(
+                            &painter,
+                            icon_rect,
+                            preset,
+                            if selected { accent } else { text_muted },
+                            border,
+                        );
+
+                        let text_x = icon_rect.right() + 10.0;
+                        painter.text(
+                            Pos2::new(text_x, rect.top() + 11.0),
+                            egui::Align2::LEFT_TOP,
+                            preset.label(),
+                            egui::FontId::proportional(12.0),
+                            if selected { accent } else { text_main },
+                        );
+                        painter.text(
+                            Pos2::new(text_x, rect.top() + 29.0),
+                            egui::Align2::LEFT_TOP,
+                            preset.subtitle(),
+                            egui::FontId::proportional(10.0),
+                            text_muted,
+                        );
+
+                        if resp.clicked() {
+                            j.preset = preset;
+                            if preset == TransmissionPreset::DirectDrive {
+                                j.gear_ratio = 1.0;
+                            } else if preset == TransmissionPreset::LinearGear
+                                && (j.gear_ratio - 1.0).abs() < 0.01
+                            {
+                                j.gear_ratio = 6.0;
                             }
                             dirty = true;
                         }
                     }
                 });
+                ui.add_space(card_gap - 2.0);
+            }
 
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(12.0);
+            ui.add_space(6.0);
 
-                // =============================================================
-                // MOTORS & OPTIONAL EXTERNAL OUTPUT SENSOR (Motor Rotor Sensor is Read-Only!)
-                // =============================================================
-                ui.label(
-                    RichText::new("Assigned Motors & Joint Output Sensor")
-                        .size(14.0)
-                        .strong()
-                        .color(text_main),
-                );
-                ui.add_space(8.0);
-
-                let combo_motor_w: f32 = 176.0;
-                let motor_label = |m_idx: usize| -> String {
-                    if let Some(m) = cal.motors.get(m_idx) {
-                        format!("M{m_idx} · {} ({})", m.name, m.port_label())
-                    } else {
-                        format!("M{m_idx}")
-                    }
-                };
-                let motor_rotor_readonly = |m_idx: usize| -> (String, bool) {
-                    if let Some(s) = cal.motor_sensor(m_idx) {
-                        if s.has_physical_encoder() {
-                            (format!("Rotor: {} (Board Setup)", s.short_chip), true)
-                        } else {
-                            (format!("Rotor: {} (Board Setup)", s.short_chip), false)
-                        }
-                    } else {
-                        ("Rotor: None / Open-Loop (Board Setup)".to_string(), false)
-                    }
-                };
-                let ext_sensor_label = |s_idx: usize| -> String {
-                    if let Some(s) = cal.sensors.get(s_idx) {
-                        format!("S{s_idx} · {} ({})", s.name, s.short_chip)
-                    } else {
-                        format!("S{s_idx}")
-                    }
-                };
-
-                // Axis A / Drive Motor Row
+            // 2. Gear Ratio (visible for geared/coupled transmissions; collapsed for Direct Drive 1:1)
+            let is_direct_drive = j.preset == TransmissionPreset::DirectDrive;
+            let current_ratio = j.gear_ratio;
+            let collapse_salt = ("joint_gear_ratio_collapsed", j.motor_a, j.name.clone());
+            let mut render_gear_ratio = |ui: &mut Ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let lbl = if j.dof == JointDof::TwoDof { "Axis A" } else { "Motor" };
-                    ui.add_sized([50.0, 24.0], egui::Label::new(RichText::new(lbl).size(12.0).color(text_muted)));
-                    egui::ComboBox::from_id_salt(format!("j_ma_{idx}"))
-                        .selected_text(motor_label(j.motor_a))
-                        .width(combo_motor_w.min(pane_w - 80.0))
-                        .show_ui(ui, |ui| {
-                            for &m in &enabled_motors {
-                                let available_for_a = m == j.motor_a
-                                    || (!claimed_by_others.contains(&m) && (j.dof == JointDof::OneDof || m != j.motor_b));
-                                if available_for_a && ui.selectable_value(&mut j.motor_a, m, motor_label(m)).changed() {
-                                    j.sensor_a = cal.motor_sensor_index(m).unwrap_or(0);
-                                    if j.dof == JointDof::OneDof {
-                                        j.motor_b = m;
-                                        j.sensor_b = j.sensor_a;
-                                    }
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_a);
-                    ui.label(
-                        RichText::new(rotor_txt)
-                            .monospace()
-                            .size(11.0)
-                            .color(if has_enc { accent } else { text_muted }),
-                    );
-                });
-
-                // Axis B Row (2-DOF)
-                if j.dof == JointDof::TwoDof {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([50.0, 24.0], egui::Label::new(RichText::new("Axis B").size(12.0).color(text_muted)));
-                        egui::ComboBox::from_id_salt(format!("j_mb_{idx}"))
-                            .selected_text(motor_label(j.motor_b))
-                            .width(combo_motor_w.min(pane_w - 80.0))
-                            .show_ui(ui, |ui| {
-                                for &m in &enabled_motors {
-                                    let available_for_b = m == j.motor_b || (!claimed_by_others.contains(&m) && m != j.motor_a);
-                                    if available_for_b && ui.selectable_value(&mut j.motor_b, m, motor_label(m)).changed() {
-                                        j.sensor_b = cal.motor_sensor_index(m).unwrap_or(0);
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                        let (rotor_txt, has_enc) = motor_rotor_readonly(j.motor_b);
-                        ui.label(
-                            RichText::new(rotor_txt)
+                    ui.label(RichText::new("Gear Ratio").size(12.0).color(text_muted));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut j.gear_ratio)
+                                .range(0.2..=200.0)
+                                .speed(0.1)
+                                .suffix(" : 1"),
+                        )
+                        .changed()
+                    {
+                        if j.preset == TransmissionPreset::DirectDrive && (j.gear_ratio - 1.0).abs() > 0.05 {
+                            j.preset = TransmissionPreset::LinearGear;
+                        }
+                        dirty = true;
+                    }
+                    for ratio_preset in [1.0f32, 3.0, 6.0, 9.0] {
+                        let active = (j.gear_ratio - ratio_preset).abs() < 0.05;
+                        let b = egui::Button::new(
+                            RichText::new(format!("{ratio_preset:.0}:1"))
                                 .monospace()
                                 .size(11.0)
-                                .color(if has_enc { accent } else { text_muted }),
-                        );
+                                .color(if active { theme.primary_content() } else { text_main }),
+                        )
+                        .fill(if active { theme.primary() } else { theme.base_100() })
+                        .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add_sized([38.0, 22.0], b).clicked() {
+                            j.gear_ratio = ratio_preset;
+                            if ratio_preset > 1.05 && j.preset == TransmissionPreset::DirectDrive {
+                                j.preset = TransmissionPreset::LinearGear;
+                            } else if ratio_preset <= 1.05 && j.preset == TransmissionPreset::LinearGear {
+                                j.preset = TransmissionPreset::DirectDrive;
+                            }
+                            dirty = true;
+                        }
+                    }
+                });
+            };
+            if !is_direct_drive {
+                render_gear_ratio(ui);
+            } else {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Gear Ratio ({current_ratio:.1}:1 — not needed for Direct Drive)"))
+                        .size(11.5)
+                        .color(text_muted),
+                )
+                .id_salt(collapse_salt)
+                .default_open(false)
+                .show(ui, |ui| {
+                    render_gear_ratio(ui);
+                });
+            }
+
+            // 3. Collapsed Advanced Matrix & Linkage Lengths
+            ui.add_space(4.0);
+            let adv_resp = egui::CollapsingHeader::new(
+                RichText::new("Advanced (matrix & linkage lengths)")
+                    .size(11.5)
+                    .color(text_muted),
+            )
+            .id_salt(format!("j_adv_kin_{idx}"))
+            .default_open(state.show_advanced_kinematics)
+            .show(ui, |ui| {
+                if j.dof == JointDof::TwoDof {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("2x2 Coupling Matrix").size(11.5).strong().color(text_main));
+                        ui.add_space(6.0);
+                        if ui.small_button("Symmetric").clicked() {
+                            j.diff_matrix = [0.5, 0.5, 0.5, -0.5];
+                            dirty = true;
+                        }
+                        if ui.small_button("Invert Roll").clicked() {
+                            j.diff_matrix = [0.5, 0.5, -0.5, 0.5];
+                            dirty = true;
+                        }
                     });
+                    ui.add_space(4.0);
+                    egui::Grid::new(format!("diff_mat_{idx}"))
+                        .num_columns(4)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("T11").monospace().size(11.0).color(text_muted));
+                            if ui.add(egui::DragValue::new(&mut j.diff_matrix[0]).speed(0.05)).changed() {
+                                dirty = true;
+                            }
+                            ui.label(RichText::new("T12").monospace().size(11.0).color(text_muted));
+                            if ui.add(egui::DragValue::new(&mut j.diff_matrix[1]).speed(0.05)).changed() {
+                                dirty = true;
+                            }
+                            ui.end_row();
+                            ui.label(RichText::new("T21").monospace().size(11.0).color(text_muted));
+                            if ui.add(egui::DragValue::new(&mut j.diff_matrix[2]).speed(0.05)).changed() {
+                                dirty = true;
+                            }
+                            ui.label(RichText::new("T22").monospace().size(11.0).color(text_muted));
+                            if ui.add(egui::DragValue::new(&mut j.diff_matrix[3]).speed(0.05)).changed() {
+                                dirty = true;
+                            }
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
                 }
 
-                // Optional External Joint Output Sensor (STRICTLY External & Joint Sensors from Board Setup)
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_sized(
-                        [50.0, 24.0],
-                        egui::Label::new(RichText::new("Output").size(12.0).color(text_muted)),
-                    );
-                    let out_sel_txt = match j.output_sensor {
-                        Some(s) => format!("Joint Output: {}", ext_sensor_label(s)),
-                        None => {
-                            if ext_sensors.is_empty() {
-                                "None (No external sensors in Board Setup)".to_string()
-                            } else {
-                                "None (Motor rotor sensor only)".to_string()
-                            }
-                        }
-                    };
-                    egui::ComboBox::from_id_salt(format!("j_out_sens_{idx}"))
-                        .selected_text(out_sel_txt)
-                        .width((pane_w - 178.0).clamp(130.0, 250.0))
-                        .show_ui(ui, |ui| {
+                ui.label(
+                    RichText::new("Linkage Lengths [L1 Ground, L2 Crank, L3 Coupler, L4 Rocker]")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new(format!("link_len_{idx}"))
+                    .num_columns(4)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        for (k, lbl) in ["L1", "L2", "L3", "L4"].iter().enumerate() {
+                            ui.label(RichText::new(*lbl).monospace().size(11.0).color(text_muted));
                             if ui
-                                .selectable_value(&mut j.output_sensor, None, "None (Motor rotor sensor only)")
+                                .add(
+                                    egui::DragValue::new(&mut j.linkage_lengths[k])
+                                        .range(1.0..=500.0)
+                                        .speed(0.5)
+                                        .suffix(" mm"),
+                                )
                                 .changed()
                             {
                                 dirty = true;
                             }
-                            for &s in &ext_sensors {
-                                if ui
-                                    .selectable_value(
-                                        &mut j.output_sensor,
-                                        Some(s),
-                                        format!("External · {}", ext_sensor_label(s)),
-                                    )
-                                    .changed()
-                                {
-                                    dirty = true;
-                                }
+                            if k == 1 {
+                                ui.end_row();
                             }
-                        });
+                        }
+                        ui.end_row();
+                    });
+            });
+            state.show_advanced_kinematics = adv_resp.fully_open();
 
-                    let add_ext_btn = egui::Button::new(RichText::new("+ Ext Sensor").size(11.0).color(accent))
-                        .fill(theme.base_100())
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(5));
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // 4. Limits: Soft Min/Max (°), Max Vel, Max Cur
+            ui.label(RichText::new("Limits").size(12.5).strong().color(text_main));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Soft Min/Max").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut j.soft_limit_min_deg)
+                            .range(-360.0..=0.0)
+                            .speed(1.0)
+                            .suffix("°"),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                    homing_write_req = true;
+                }
+                ui.label(RichText::new("/").size(11.5).color(text_muted));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut j.soft_limit_max_deg)
+                            .range(0.0..=360.0)
+                            .speed(1.0)
+                            .suffix("°"),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                    homing_write_req = true;
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Max Vel").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut j.velocity_limit_rad_s)
+                            .range(5.0..=300.0)
+                            .speed(1.0)
+                            .suffix(" rad/s"),
+                    )
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: active_node,
+                        address: registers::REG_VELOCITY_LIMIT,
+                        data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
+                    });
+                    dirty = true;
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Max Cur").size(12.0).color(text_muted));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut j.current_limit_a)
+                            .range(0.2..=15.0)
+                            .speed(0.1)
+                            .suffix(" A"),
+                    )
+                    .changed()
+                {
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id: active_node,
+                        address: registers::REG_CURRENT_LIMIT,
+                        data: j.current_limit_a.to_le_bytes().to_vec(),
+                    });
+                    dirty = true;
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // 5. Contextual Homing / Calibration
+            if !is_2dof {
+                // 1-DOF: Auto-Home / Abort / Set Zero (+ optional Manual Teach)
+                let (cur_joint_rad, _) = j.forward_kinematics(motor_positions);
+                let cur_joint_deg = cur_joint_rad.to_degrees();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Homing").size(12.5).strong().color(text_main));
+                    let (badge, col) = if homing_running_here {
+                        ("Homing Active...", warning)
+                    } else if j.is_homed {
+                        ("Homed", success)
+                    } else {
+                        ("Not homed", text_muted)
+                    };
+                    ui.label(RichText::new(badge).monospace().size(11.0).strong().color(col));
+                    ui.label(
+                        RichText::new(format!("· Live {cur_joint_deg:+.1}° · Offset {:+.1}°", j.homing_offset_rad.to_degrees()))
+                            .monospace()
+                            .size(11.0)
+                            .color(text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let start_btn = egui::Button::new(
+                        RichText::new(if homing_running_here { "Auto-Homing..." } else { "Auto-Home" })
+                            .size(12.0)
+                            .strong()
+                            .color(if !any_homing_running { theme.primary_content() } else { text_muted }),
+                    )
+                    .fill(if !any_homing_running { theme.primary() } else { surface })
+                    .stroke(Stroke::new(1.0, if !any_homing_running { theme.primary() } else { border }))
+                    .corner_radius(CornerRadius::same(6));
                     if ui
-                        .add_sized([90.0, 24.0], add_ext_btn)
-                        .on_hover_text("Adds an external sensor in Board Setup and attaches it as this joint's output sensor")
+                        .add_enabled_ui(!any_homing_running, |ui| ui.add_sized([112.0, 30.0], start_btn))
+                        .inner
                         .clicked()
                     {
-                        add_ext_sensor_now = true;
+                        start_homing_req = Some((
+                            vec![j.motor_a],
+                            j.gear_ratio,
+                            j.homing_strategy,
+                            j.homing_current_a,
+                            j.homing_speed_rad_s,
+                            j.homing_margin_deg,
+                        ));
+                    }
+
+                    if any_homing_running {
+                        let abort_btn = egui::Button::new(
+                            RichText::new("Abort").size(12.0).strong().color(theme.error_content()),
+                        )
+                        .fill(theme.error())
+                        .stroke(Stroke::new(1.0, theme.error()))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([76.0, 30.0], abort_btn).clicked() {
+                            abort_homing_req = true;
+                        }
+                    }
+
+                    let zero_btn = egui::Button::new(
+                        RichText::new("Set Zero").size(12.0).strong().color(text_main),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([88.0, 30.0], zero_btn).clicked() {
+                        j.homing_offset_rad = motor_positions.get(j.motor_a).copied().unwrap_or(0.0);
+                        j.is_homed = true;
+                        dirty = true;
+                        homing_write_req = true;
+                    }
+
+                    let coast_lbl = if state.manual_coast_active { "Hold Torque" } else { "Coast" };
+                    let coast_btn = egui::Button::new(
+                        RichText::new(coast_lbl)
+                            .size(11.5)
+                            .color(if state.manual_coast_active { warning } else { text_muted }),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, if state.manual_coast_active { warning } else { border }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([88.0, 30.0], coast_btn).clicked() {
+                        toggle_coast_req = Some(!state.manual_coast_active);
+                    }
+
+                    let goto_btn = egui::Button::new(
+                        RichText::new("Go 0°").size(11.5).color(accent),
+                    )
+                    .fill(theme.base_100())
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([62.0, 30.0], goto_btn).clicked() {
+                        go_home_req = true;
                     }
                 });
 
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                // Compact at-a-glance configuration summary for the other two tabs
-                let summary_line = if is_sensorless {
-                    format!(
-                        "Sensorless · Ramp {:.0} rad/s² · Vel {:.0} rad/s · {:.1} V / {:.1} A",
-                        j.accel_ramp_rad_s2, j.velocity_limit_rad_s, j.voltage_limit_v, j.current_limit_a
-                    )
-                } else {
-                    let home_tag = if j.is_homed { "Homed" } else { "Not homed" };
-                    format!(
-                        "{} ({:.1}:1) · Limits [{:+.0}°, {:+.0}°] · {home_tag}",
-                        j.preset.label(),
-                        j.gear_ratio,
-                        j.soft_limit_min_deg,
-                        j.soft_limit_max_deg
-                    )
-                };
-                ui.label(RichText::new(summary_line).monospace().size(11.0).color(text_muted));
-            }
-            JointBuilderTab::KinematicsLimits => {
-                if is_sensorless {
-                    // =========================================================
-                    // SENSORLESS / OPEN-LOOP 1-DOF JOINT MODE (Ramps + Limits, NO Virtual Gear Ratio)
-                    // =========================================================
-                    Frame::new()
-                        .fill(theme.base_100())
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width((pane_w - 24.0).max(160.0));
-                            ui.label(
-                                RichText::new("Sensorless / Open-Loop 1-DOF Joint")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(accent),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(
-                                    "No physical rotor or external joint encoder is active. Configure motion ramps and safety limits below for Open-Loop or Sensorless Velocity drive.",
-                                )
-                                .size(11.5)
-                                .color(text_muted),
-                            );
-                        });
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Motion Ramps & Safety Limits").size(14.0).strong().color(text_main));
-                    ui.add_space(8.0);
-
-                    egui::Grid::new(format!("j_sensorless_limits_{idx}"))
-                        .num_columns(2)
-                        .spacing([14.0, 10.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Acceleration Ramp").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(120.0, 230.0);
-                                if ui
-                                    .add(egui::Slider::new(&mut j.accel_ramp_rad_s2, 5.0..=1000.0).suffix(" rad/s²"))
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_PROFILE_ACCELERATION,
-                                        data: j.accel_ramp_rad_s2.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Velocity Limit").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(120.0, 230.0);
-                                if ui
-                                    .add(egui::Slider::new(&mut j.velocity_limit_rad_s, 5.0..=300.0).suffix(" rad/s"))
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_VELOCITY_LIMIT,
-                                        data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Voltage Limit").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(120.0, 230.0);
-                                if ui
-                                    .add(egui::Slider::new(&mut j.voltage_limit_v, 1.0..=24.0).suffix(" V"))
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_VOLTAGE_LIMIT,
-                                        data: j.voltage_limit_v.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Current Limit").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().slider_width = (pane_w - 195.0).clamp(120.0, 230.0);
-                                if ui
-                                    .add(egui::Slider::new(&mut j.current_limit_a, 0.2..=15.0).suffix(" A"))
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_CURRENT_LIMIT,
-                                        data: j.current_limit_a.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                            });
-                            ui.end_row();
-                        });
-                } else {
-                    // =========================================================
-                    // ENCODER-BACKED JOINT: TRANSMISSION & RAMPS
-                    // =========================================================
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Transmission & Kinematics").size(14.5).strong().color(text_main));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(j.preset.schema_name())
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(text_muted),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    let presets: &[TransmissionPreset] = match j.dof {
-                        JointDof::OneDof => &[
-                            TransmissionPreset::DirectDrive,
-                            TransmissionPreset::LinearGear,
-                            TransmissionPreset::FourBarLinkage,
-                            TransmissionPreset::EccentricCam,
-                        ],
-                        JointDof::TwoDof => &[
-                            TransmissionPreset::DifferentialWrist,
-                            TransmissionPreset::DualMotorLinkage,
-                        ],
-                    };
-
-                    let card_gap = 8.0;
-                    let two_col_cards = pane_w >= 310.0;
-                    let card_w = if two_col_cards {
-                        ((pane_w - card_gap - 2.0) / 2.0).floor().max(130.0)
-                    } else {
-                        (pane_w - 2.0).max(160.0)
-                    };
-                    let card_h = 60.0;
-                    let cols = if two_col_cards { 2 } else { 1 };
-
-                    for chunk in presets.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = card_gap;
-                            for &preset in chunk {
-                                let selected = j.preset == preset;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
-                                let fill = if selected {
-                                    theme.base_100()
-                                } else if resp.hovered() {
-                                    theme.base_300()
-                                } else {
-                                    surface
-                                };
-                                let stroke_col = if selected { accent } else { border };
-                                let painter = ui.painter().with_clip_rect(rect);
-                                painter.rect_filled(rect, CornerRadius::same(7), fill);
-                                painter.rect_stroke(
-                                    rect,
-                                    CornerRadius::same(7),
-                                    Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_col),
-                                    egui::StrokeKind::Inside,
-                                );
-
-                                let icon_rect = Rect::from_min_size(
-                                    Pos2::new(rect.left() + 10.0, rect.center().y - 17.0),
-                                    Vec2::splat(34.0),
-                                );
-                                draw_preset_glyph(
-                                    &painter,
-                                    icon_rect,
-                                    preset,
-                                    if selected { accent } else { text_muted },
-                                    border,
-                                );
-
-                                let text_x = icon_rect.right() + 10.0;
-                                painter.text(
-                                    Pos2::new(text_x, rect.top() + 13.0),
-                                    egui::Align2::LEFT_TOP,
-                                    preset.label(),
-                                    egui::FontId::proportional(12.0),
-                                    if selected { accent } else { text_main },
-                                );
-                                painter.text(
-                                    Pos2::new(text_x, rect.top() + 31.0),
-                                    egui::Align2::LEFT_TOP,
-                                    preset.subtitle(),
-                                    egui::FontId::proportional(10.0),
-                                    text_muted,
-                                );
-
-                                if resp.clicked() {
-                                    j.preset = preset;
-                                    if preset == TransmissionPreset::DirectDrive {
-                                        j.gear_ratio = 1.0;
-                                    } else if preset == TransmissionPreset::LinearGear
-                                        && (j.gear_ratio - 1.0).abs() < 0.01
-                                    {
-                                        j.gear_ratio = 6.0;
-                                    }
-                                    dirty = true;
-                                }
-                            }
-                        });
-                        ui.add_space(card_gap - 2.0);
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Gear Ratio & Profile Ramp
-                    egui::Grid::new(format!("j_ratio_ramp_{idx}"))
-                        .num_columns(2)
-                        .spacing([14.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Gear Ratio").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut j.gear_ratio)
-                                            .range(0.2..=200.0)
-                                            .speed(0.1)
-                                            .suffix(" : 1"),
-                                    )
-                                    .changed()
-                                {
-                                    if j.preset == TransmissionPreset::DirectDrive && (j.gear_ratio - 1.0).abs() > 0.05
-                                    {
-                                        j.preset = TransmissionPreset::LinearGear;
-                                    }
-                                    dirty = true;
-                                }
-                                ui.add_space(6.0);
-                                for ratio_preset in [1.0f32, 3.0, 6.0, 9.0] {
-                                    let active = (j.gear_ratio - ratio_preset).abs() < 0.05;
-                                    let b = egui::Button::new(
-                                        RichText::new(format!("{ratio_preset:.0}:1"))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(if active { theme.primary_content() } else { text_main }),
-                                    )
-                                    .fill(if active { theme.primary() } else { theme.base_100() })
-                                    .stroke(Stroke::new(1.0, if active { theme.primary() } else { border }))
-                                    .corner_radius(CornerRadius::same(4));
-                                    if ui.add_sized([38.0, 22.0], b).clicked() {
-                                        j.gear_ratio = ratio_preset;
-                                        if ratio_preset > 1.05 && j.preset == TransmissionPreset::DirectDrive {
-                                            j.preset = TransmissionPreset::LinearGear;
-                                        } else if ratio_preset <= 1.05 && j.preset == TransmissionPreset::LinearGear {
-                                            j.preset = TransmissionPreset::DirectDrive;
-                                        }
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Accel Ramp").size(12.5).color(text_muted));
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut j.accel_ramp_rad_s2)
-                                            .range(5.0..=1000.0)
-                                            .speed(2.0)
-                                            .suffix(" rad/s²"),
-                                    )
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_PROFILE_ACCELERATION,
-                                        data: j.accel_ramp_rad_s2.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                                ui.add_space(10.0);
-                                ui.label(RichText::new("Vel Limit").size(12.0).color(text_muted));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut j.velocity_limit_rad_s)
-                                            .range(5.0..=300.0)
-                                            .speed(1.0)
-                                            .suffix(" rad/s"),
-                                    )
-                                    .changed()
-                                {
-                                    worker.send(WorkerCommand::WriteRegister {
-                                        node_id: active_node,
-                                        address: registers::REG_VELOCITY_LIMIT,
-                                        data: j.velocity_limit_rad_s.to_le_bytes().to_vec(),
-                                    });
-                                    dirty = true;
-                                }
-                            });
-                            ui.end_row();
-                        });
-
-                    ui.add_space(10.0);
-
-                    // Collapsible Fine-Tune Matrix & Linkage Lengths
-                    let adv_lbl = if state.show_advanced_kinematics {
-                        "Hide coupling matrix & linkage lengths"
-                    } else {
-                        "Show coupling matrix & linkage lengths"
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(adv_lbl).size(11.5).color(text_muted))
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        )
-                        .clicked()
-                    {
-                        state.show_advanced_kinematics = !state.show_advanced_kinematics;
-                    }
-
-                    if state.show_advanced_kinematics {
-                        ui.add_space(6.0);
-                        if j.dof == JointDof::TwoDof {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("2x2 Coupling Matrix").size(12.0).strong().color(text_main));
-                                ui.add_space(8.0);
-                                if ui.small_button("Symmetric").clicked() {
-                                    j.diff_matrix = [0.5, 0.5, 0.5, -0.5];
-                                    dirty = true;
-                                }
-                                if ui.small_button("Invert Roll").clicked() {
-                                    j.diff_matrix = [0.5, 0.5, -0.5, 0.5];
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            egui::Grid::new(format!("diff_mat_{idx}"))
-                                .num_columns(4)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("T11").monospace().size(11.5).color(text_muted));
-                                    if ui.add(egui::DragValue::new(&mut j.diff_matrix[0]).speed(0.05)).changed() {
-                                        dirty = true;
-                                    }
-                                    ui.label(RichText::new("T12").monospace().size(11.5).color(text_muted));
-                                    if ui.add(egui::DragValue::new(&mut j.diff_matrix[1]).speed(0.05)).changed() {
-                                        dirty = true;
-                                    }
-                                    ui.end_row();
-                                    ui.label(RichText::new("T21").monospace().size(11.5).color(text_muted));
-                                    if ui.add(egui::DragValue::new(&mut j.diff_matrix[2]).speed(0.05)).changed() {
-                                        dirty = true;
-                                    }
-                                    ui.label(RichText::new("T22").monospace().size(11.5).color(text_muted));
-                                    if ui.add(egui::DragValue::new(&mut j.diff_matrix[3]).speed(0.05)).changed() {
-                                        dirty = true;
-                                    }
-                                    ui.end_row();
-                                });
-                            ui.add_space(8.0);
-                        }
-
-                        ui.label(
-                            RichText::new("Linkage Lengths [L1 Ground, L2 Crank, L3 Coupler, L4 Rocker]")
-                                .size(11.5)
-                                .color(text_muted),
-                        );
-                        ui.add_space(4.0);
-                        egui::Grid::new(format!("link_len_{idx}"))
-                            .num_columns(4)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                for (k, lbl) in ["L1", "L2", "L3", "L4"].iter().enumerate() {
-                                    ui.label(RichText::new(*lbl).monospace().size(11.5).color(text_muted));
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut j.linkage_lengths[k])
-                                                .range(1.0..=500.0)
-                                                .speed(0.5)
-                                                .suffix(" mm"),
-                                        )
-                                        .changed()
-                                    {
-                                        dirty = true;
-                                    }
-                                    if k == 1 {
-                                        ui.end_row();
-                                    }
-                                }
-                                ui.end_row();
-                            });
-                    }
-                }
-            }
-            JointBuilderTab::HomingTravel => {
-                if is_sensorless {
-                    Frame::new()
-                        .fill(theme.base_100())
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width((pane_w - 28.0).max(160.0));
-                            ui.horizontal(|ui| {
-                                icons::render_icon(ui, "compass", 15.0, text_muted);
-                                ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new("Homing Unavailable in Sensorless Mode")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(text_main),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Position homing and soft travel limits require a physical rotor encoder (configured in Board Setup) or an External Joint Output Sensor (attached in Setup & Motors).",
-                                )
-                                .size(12.0)
-                                .color(text_muted),
-                            );
-                        });
-                } else {
-                    // =========================================================
-                    // INTEGRATED HOMING & TRAVEL LIMITS (Auto-Home Hard-Stop + Manual Teach)
-                    // =========================================================
-                    ui.horizontal(|ui| {
-                        icons::render_icon(ui, "compass", 15.0, accent);
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new("Homing & Travel Limits")
-                                .size(14.5)
-                                .strong()
-                                .color(text_main),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (badge, col) = if homing_running_here {
-                                ("Homing Active...", warning)
-                            } else if j.is_homed {
-                                ("Homed", success)
-                            } else {
-                                ("Not homed", text_muted)
-                            };
-                            ui.label(RichText::new(badge).monospace().size(11.5).strong().color(col));
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    // Mode switcher: Auto-Home vs Manual Teach
-                    let sp = ui.spacing().item_spacing.x;
-                    let tab_w = ((pane_w - sp - 2.0) / 2.0).floor().max(105.0);
-                    ui.horizontal(|ui| {
-                        for (tab, label) in [
-                            (HomingUiTab::AutoHome, "Auto-Home (Hard-Stop)"),
-                            (HomingUiTab::ManualTeach, "Manual Teach (Coast / Jog)"),
-                        ] {
-                            let active = state.homing_ui_tab == tab;
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if active { accent } else { text_muted }),
-                            )
-                            .fill(if active { theme.base_100() } else { egui::Color32::TRANSPARENT })
-                            .stroke(Stroke::new(1.0, if active { accent } else { border }))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([tab_w, 28.0], btn).clicked() {
-                                state.homing_ui_tab = tab;
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-
-                    Frame::new()
-                        .fill(theme.base_100())
-                        .stroke(Stroke::new(1.0, if homing_running_here { warning } else { border }))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            let h_inner_w = (pane_w - 26.0).max(160.0);
-                            ui.set_width(h_inner_w);
-                            ui.set_max_width(h_inner_w);
-                            match state.homing_ui_tab {
-                                HomingUiTab::AutoHome => {
-                                    egui::Grid::new(format!("j_auto_home_grid_{idx}"))
-                                        .num_columns(2)
-                                        .spacing([12.0, 8.0])
-                                        .show(ui, |ui| {
-                                            ui.label(RichText::new("Strategy").size(12.0).color(text_muted));
-                                            egui::ComboBox::from_id_salt(format!("j_homing_strat_{idx}"))
-                                                .selected_text(j.homing_strategy.label())
-                                                .width((pane_w - 165.0).clamp(140.0, 260.0))
-                                                .show_ui(ui, |ui| {
-                                                    for strat in [
-                                                        HomingStrategy::BothStopsCenter,
-                                                        HomingStrategy::MinStopZero,
-                                                        HomingStrategy::MaxStop,
-                                                    ] {
-                                                        if ui
-                                                            .selectable_value(&mut j.homing_strategy, strat, strat.label())
-                                                            .changed()
-                                                        {
-                                                            dirty = true;
-                                                        }
-                                                    }
-                                                });
-                                            ui.end_row();
-
-                                            ui.label(RichText::new("Homing Current").size(12.0).color(text_muted));
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().slider_width = (pane_w - 210.0).clamp(100.0, 200.0);
-                                                if ui
-                                                    .add(
-                                                        egui::Slider::new(&mut j.homing_current_a, 0.3..=3.0)
-                                                            .step_by(0.1)
-                                                            .suffix(" A"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            });
-                                            ui.end_row();
-
-                                            ui.label(RichText::new("Homing Speed").size(12.0).color(text_muted));
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().slider_width = (pane_w - 210.0).clamp(100.0, 200.0);
-                                                if ui
-                                                    .add(
-                                                        egui::Slider::new(&mut j.homing_speed_rad_s, 0.5..=6.0)
-                                                            .step_by(0.1)
-                                                            .suffix(" rad/s"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            });
-                                            ui.end_row();
-
-                                            ui.label(RichText::new("Endstop Margin").size(12.0).color(text_muted));
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut j.homing_margin_deg)
-                                                            .range(0.0..=15.0)
-                                                            .speed(0.5)
-                                                            .suffix("° backoff"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            });
-                                            ui.end_row();
-                                        });
-
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        let start_btn = egui::Button::new(
-                                            RichText::new(if homing_running_here {
-                                                "Auto-Homing Running..."
-                                            } else {
-                                                "Start Auto-Homing"
-                                            })
-                                            .size(12.5)
-                                            .strong()
-                                            .color(if !any_homing_running {
-                                                theme.primary_content()
-                                            } else {
-                                                text_muted
-                                            }),
-                                        )
-                                        .fill(if !any_homing_running { theme.primary() } else { surface })
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if !any_homing_running { theme.primary() } else { border },
-                                        ))
-                                        .corner_radius(CornerRadius::same(6));
-
-                                        if ui
-                                            .add_enabled_ui(!any_homing_running, |ui| {
-                                                ui.add_sized([156.0, 32.0], start_btn)
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            let slots = if j.dof == JointDof::TwoDof {
-                                                vec![j.motor_a, j.motor_b]
-                                            } else {
-                                                vec![j.motor_a]
-                                            };
-                                            start_homing_req = Some((
-                                                slots,
-                                                j.gear_ratio,
-                                                j.homing_strategy,
-                                                j.homing_current_a,
-                                                j.homing_speed_rad_s,
-                                                j.homing_margin_deg,
-                                            ));
-                                        }
-
-                                        if any_homing_running {
-                                            let abort_btn = egui::Button::new(
-                                                RichText::new("Abort Homing")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(theme.error_content()),
-                                            )
-                                            .fill(theme.error())
-                                            .stroke(Stroke::new(1.0, theme.error()))
-                                            .corner_radius(CornerRadius::same(6));
-                                            if ui.add_sized([116.0, 32.0], abort_btn).clicked() {
-                                                abort_homing_req = true;
-                                            }
-                                        }
-                                    });
-                                }
-                                HomingUiTab::ManualTeach => {
-                                    let (cur_joint_rad, _) = j.forward_kinematics(motor_positions);
-                                    let cur_joint_deg = cur_joint_rad.to_degrees();
-
-                                    ui.horizontal(|ui| {
-                                        let coast_lbl = if state.manual_coast_active {
-                                            "Hold Torque (Re-Engage)"
-                                        } else {
-                                            "Relax Motor (Coast)"
-                                        };
-                                        let coast_col = if state.manual_coast_active { warning } else { text_main };
-                                        let coast_btn = egui::Button::new(
-                                            RichText::new(coast_lbl).size(12.0).strong().color(coast_col),
-                                        )
-                                        .fill(surface)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if state.manual_coast_active { warning } else { border },
-                                        ))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([168.0, 28.0], coast_btn).clicked() {
-                                            toggle_coast_req = Some(!state.manual_coast_active);
-                                        }
-
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("Live: {cur_joint_deg:+.1}°"))
-                                                    .monospace()
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(accent),
-                                            );
-                                        });
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(
-                                            "Move the joint by hand while coasting (or use Hold Nudge on the right), then capture Home & Limits.",
-                                        )
-                                        .size(11.0)
-                                        .color(text_muted),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    // Capture buttons row (exact spacing math so 3 buttons never clip)
-                                    let cap_sp = ui.spacing().item_spacing.x;
-                                    let cap_w = ((h_inner_w - cap_sp * 2.0 - 2.0) / 3.0).floor().max(76.0);
-                                    ui.horizontal(|ui| {
-                                        let home_btn = egui::Button::new(
-                                            RichText::new("Set Home (0°)")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(theme.primary_content()),
-                                        )
-                                        .fill(theme.primary())
-                                        .stroke(Stroke::new(1.0, theme.primary()))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([cap_w, 30.0], home_btn).clicked() {
-                                            j.homing_offset_rad = motor_positions.get(j.motor_a).copied().unwrap_or(0.0);
-                                            j.is_homed = true;
-                                            dirty = true;
-                                            homing_write_req = true;
-                                        }
-
-                                        let min_btn = egui::Button::new(
-                                            RichText::new("Set Min Here").size(12.0).strong().color(text_main),
-                                        )
-                                        .fill(surface)
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([cap_w, 30.0], min_btn).clicked() {
-                                            let clamped = cur_joint_deg.clamp(-360.0, j.soft_limit_max_deg - 2.0);
-                                            j.soft_limit_min_deg = (clamped * 10.0).round() / 10.0;
-                                            dirty = true;
-                                            homing_write_req = true;
-                                        }
-
-                                        let max_btn = egui::Button::new(
-                                            RichText::new("Set Max Here").size(12.0).strong().color(text_main),
-                                        )
-                                        .fill(surface)
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([cap_w, 30.0], max_btn).clicked() {
-                                            let clamped = cur_joint_deg.clamp(j.soft_limit_min_deg + 2.0, 360.0);
-                                            j.soft_limit_max_deg = (clamped * 10.0).round() / 10.0;
-                                            dirty = true;
-                                            homing_write_req = true;
-                                        }
-                                    });
-
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        let goto_btn = egui::Button::new(
-                                            RichText::new("Go to Home (0°)").size(11.5).strong().color(accent),
-                                        )
-                                        .fill(surface)
-                                        .stroke(Stroke::new(1.0, accent))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([124.0, 26.0], goto_btn).clicked() {
-                                            go_home_req = true;
-                                        }
-
-                                        let reset_btn = egui::Button::new(
-                                            RichText::new("Reset Home & Limits").size(11.5).color(text_muted),
-                                        )
-                                        .fill(surface)
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add_sized([136.0, 26.0], reset_btn).clicked() {
-                                            j.homing_offset_rad = 0.0;
-                                            j.soft_limit_min_deg = if j.dof == JointDof::TwoDof { -60.0 } else { -180.0 };
-                                            j.soft_limit_max_deg = if j.dof == JointDof::TwoDof { 60.0 } else { 180.0 };
-                                            j.is_homed = false;
-                                            dirty = true;
-                                            homing_write_req = true;
-                                        }
-                                    });
-                                }
-                            }
-
-                            if !state.homing_status.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(&state.homing_status)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(if homing_running_here { warning } else { success }),
-                                );
-                            }
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            // Direct numeric Soft Travel Limits + Homing Offset summary
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Travel Limits").size(12.0).color(text_muted));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut j.soft_limit_min_deg)
-                                            .range(-360.0..=0.0)
-                                            .speed(1.0)
-                                            .suffix("°"),
-                                    )
-                                    .changed()
-                                {
-                                    dirty = true;
-                                    homing_write_req = true;
-                                }
-                                ui.label(RichText::new("to").size(11.5).color(text_muted));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut j.soft_limit_max_deg)
-                                            .range(0.0..=360.0)
-                                            .speed(1.0)
-                                            .suffix("°"),
-                                    )
-                                    .changed()
-                                {
-                                    dirty = true;
-                                    homing_write_req = true;
-                                }
-                                ui.label(
-                                    RichText::new(format!("· Offset {:+.1}°", j.homing_offset_rad.to_degrees()))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(text_muted),
-                                );
-                            });
-                        });
+                if !state.homing_status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&state.homing_status)
+                            .monospace()
+                            .size(11.0)
+                            .color(if homing_running_here { warning } else { success }),
+                    );
                 }
             }
         }
+    }
+
+    // Inline 2-DOF Calibration (live 16-ray polar plot + Auto Sweep / Freedrive + Review & Save)
+    if !is_sensorless && is_2dof {
+        super::calibration::render_auto_calibrate_section(
+            cal,
+            ui,
+            worker,
+            surface,
+            border,
+            text_main,
+            text_muted,
+            accent,
+            success,
+            warning,
+            theme.error(),
+        );
     }
 
     // Apply deferred side-effects cleanly outside the mutable borrow of `state.joints[idx]`
@@ -2301,355 +2077,8 @@ fn render_joint_builder_pane(
         });
     }
 
-    if add_ext_sensor_now {
-        let new_s = cal.add_external_sensor(worker);
-        state.joints[idx].output_sensor = Some(new_s);
+    if dirty {
         state.dirty = true;
-    }
-
-    if remove_current && state.joints.len() > 1 {
-        state.joints.remove(idx);
-        if state.selected_joint >= state.joints.len() {
-            state.selected_joint = state.joints.len().saturating_sub(1);
-        }
-        state.dirty = true;
-    } else if dirty {
-        state.dirty = true;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_kinematics_and_nudge_pane(
-    state: &mut JointSetupState,
-    cal: &mut CalibrationState,
-    motor_positions: &[f32],
-    ui: &mut Ui,
-    worker: &WorkerHandles,
-    theme: &ThemeMode,
-    surface: egui::Color32,
-    border: egui::Color32,
-    text_main: egui::Color32,
-    text_muted: egui::Color32,
-    accent: egui::Color32,
-    success: egui::Color32,
-    warning: egui::Color32,
-) {
-    let joint = state.active_joint().clone();
-    let active_node = state.active_node_id;
-    let is_sensorless = JointSetupState::joint_is_sensorless(&joint, cal);
-    let homing_here = state.homing_in_progress_joint == Some(state.selected_joint);
-    let (out_a, out_b) = joint.forward_kinematics(motor_positions);
-    let ext_output_angle = joint
-        .output_sensor
-        .and_then(|s_idx| cal.sensors.get(s_idx))
-        .map(|s| (s.slot, s.angle_rad));
-    let pane_w = (ui.available_width() - 4.0).max(240.0);
-    ui.set_max_width(pane_w);
-
-    // -------------------------------------------------------------------------
-    // 1. LIVE ANIMATED KINEMATICS & HOMING SCHEMATIC
-    // -------------------------------------------------------------------------
-    ui.horizontal(|ui| {
-        icons::render_icon(ui, "compass", 16.0, accent);
-        ui.add_space(4.0);
-        let title = if is_sensorless {
-            format!("Live Actuator · {} (Open-Loop / Sensorless)", joint.name)
-        } else {
-            format!("Live Kinematics · {}", joint.preset.label())
-        };
-        ui.label(RichText::new(title).size(15.0).strong().color(text_main));
-    });
-    ui.add_space(8.0);
-
-    let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(pane_w, 186.0), egui::Sense::hover());
-    draw_live_kinematics_canvas(
-        &ui.painter().with_clip_rect(canvas_rect),
-        canvas_rect,
-        &joint,
-        is_sensorless,
-        homing_here,
-        &state.homing_status,
-        motor_positions,
-        out_a,
-        out_b,
-        ext_output_angle,
-        theme,
-        border,
-        text_main,
-        text_muted,
-        accent,
-        success,
-        warning,
-    );
-
-    ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(12.0);
-
-    // -------------------------------------------------------------------------
-    // 2. INLINE OPEN-LOOP JOG / NUDGE (Helpful for Manual Teach Homing & Direction Check)
-    // -------------------------------------------------------------------------
-    ui.horizontal(|ui| {
-        icons::render_icon(ui, "bolt", 16.0, warning);
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Jog / Open-Loop Nudge")
-                .size(14.5)
-                .strong()
-                .color(text_main),
-        );
-    });
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Hold CCW / CW to jog the motor gently when verifying direction or teaching manual home & travel limits.",
-        )
-        .size(11.5)
-        .color(text_muted),
-    );
-    ui.add_space(10.0);
-
-    // Deadman Nudge Buttons (exact responsive width math — never clips right edge)
-    let mut held_cmd: Option<(usize, i8)> = None;
-    let sp = ui.spacing().item_spacing.x;
-    let stop_w = 66.0;
-    let nudge_w = ((pane_w - stop_w - sp * 2.0 - 2.0) / 2.0).floor().max(84.0);
-    ui.horizontal(|ui| {
-        let ma = joint.motor_a;
-        if joint.dof == JointDof::OneDof {
-            let ccw_active = state.active_nudge_motor == Some(ma) && state.active_nudge_dir < 0;
-            let btn_ccw = egui::Button::new(
-                RichText::new(format!("Hold CCW M{ma}"))
-                    .size(12.0)
-                    .strong()
-                    .color(if ccw_active { theme.primary_content() } else { text_main }),
-            )
-            .fill(if ccw_active { accent } else { theme.base_100() })
-            .stroke(Stroke::new(1.0, if ccw_active { accent } else { border }))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([nudge_w, 34.0], btn_ccw).is_pointer_button_down_on() {
-                held_cmd = Some((ma, -1));
-            }
-
-            let cw_active = state.active_nudge_motor == Some(ma) && state.active_nudge_dir > 0;
-            let btn_cw = egui::Button::new(
-                RichText::new(format!("Hold CW M{ma}"))
-                    .size(12.0)
-                    .strong()
-                    .color(if cw_active { theme.primary_content() } else { text_main }),
-            )
-            .fill(if cw_active { accent } else { theme.base_100() })
-            .stroke(Stroke::new(1.0, if cw_active { accent } else { border }))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([nudge_w, 34.0], btn_cw).is_pointer_button_down_on() {
-                held_cmd = Some((ma, 1));
-            }
-        } else {
-            let a_active = state.active_nudge_motor == Some(ma);
-            let btn_a = egui::Button::new(
-                RichText::new(format!("Hold Nudge M{ma}"))
-                    .size(12.0)
-                    .strong()
-                    .color(if a_active { theme.primary_content() } else { text_main }),
-            )
-            .fill(if a_active { accent } else { theme.base_100() })
-            .stroke(Stroke::new(1.0, if a_active { accent } else { border }))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([nudge_w, 34.0], btn_a).is_pointer_button_down_on() {
-                held_cmd = Some((ma, 1));
-            }
-
-            let mb = joint.motor_b;
-            let b_active = state.active_nudge_motor == Some(mb);
-            let btn_b = egui::Button::new(
-                RichText::new(format!("Hold Nudge M{mb}"))
-                    .size(12.0)
-                    .strong()
-                    .color(if b_active { theme.primary_content() } else { text_main }),
-            )
-            .fill(if b_active { accent } else { theme.base_100() })
-            .stroke(Stroke::new(1.0, if b_active { accent } else { border }))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add_sized([nudge_w, 34.0], btn_b).is_pointer_button_down_on() {
-                held_cmd = Some((mb, 1));
-            }
-        }
-
-        let stop = egui::Button::new(RichText::new("STOP").size(12.0).strong().color(theme.error()))
-            .fill(theme.base_100())
-            .stroke(Stroke::new(1.0, theme.error()))
-            .corner_radius(CornerRadius::same(6));
-        if ui.add_sized([stop_w, 34.0], stop).clicked() {
-            held_cmd = None;
-            state.stop_inline_nudge(worker);
-        }
-    });
-
-    if let Some((slot, dir)) = held_cmd {
-        if state.active_nudge_motor != Some(slot) || state.active_nudge_dir != dir {
-            state.active_nudge_motor = Some(slot);
-            state.active_nudge_dir = dir;
-            state.manual_coast_active = false;
-            worker.send(WorkerCommand::DriveOpenLoop {
-                node_id: active_node,
-                motor_slot: slot,
-                voltage: cal.open_loop_voltage,
-                velocity_rad_s: cal.open_loop_speed * (dir as f32),
-            });
-        }
-    } else if state.active_nudge_motor.is_some() {
-        state.stop_inline_nudge(worker);
-    }
-
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(10.0);
-
-    // -------------------------------------------------------------------------
-    // 3. EXTERNAL & JOINT SENSORS QUICK-ATTACH STRIP (NO Motor Rotor Sensors Here!)
-    // -------------------------------------------------------------------------
-    let ext_indices = cal.external_sensor_indices();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("External Joint Sensors ({})", ext_indices.len()))
-                .size(13.5)
-                .strong()
-                .color(text_main),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new("Configured in Board Setup")
-                    .size(10.5)
-                    .color(text_muted),
-            );
-        });
-    });
-    ui.add_space(6.0);
-
-    if ext_indices.is_empty() {
-        Frame::new()
-            .fill(theme.base_100())
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_min_width((pane_w - 20.0).max(140.0));
-                ui.label(
-                    RichText::new(
-                        "No external joint sensors configured. Add one in Board Setup -> External & Joint Sensors (or click + Ext Sensor on the left) to attach dual-encoder output feedback.",
-                    )
-                    .size(11.0)
-                    .color(text_muted),
-                );
-            });
-        return;
-    }
-
-    let tile_gap = 8.0;
-    let two_col = ext_indices.len() >= 2 && pane_w >= 340.0;
-    let tile_w = if two_col {
-        ((pane_w - tile_gap - 2.0) / 2.0).floor().max(130.0)
-    } else {
-        (pane_w - 2.0).max(160.0)
-    };
-    let sel = state.selected_joint;
-
-    let mut render_ext_card = |ui: &mut Ui, s_idx: usize| {
-        let sensor = cal.sensors[s_idx].clone();
-        let moving = sensor.is_moving();
-        let deg = sensor.angle_rad.to_degrees().rem_euclid(360.0);
-        let is_out = state.joints[sel].output_sensor == Some(s_idx);
-        let stroke_col = if moving {
-            accent
-        } else if is_out {
-            success
-        } else {
-            border
-        };
-
-        let tile_h = 72.0;
-        let (t_rect, _) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), egui::Sense::hover());
-        ui.scope_builder(UiBuilder::new().max_rect(t_rect), |ui| {
-            Frame::new()
-                .fill(theme.base_100())
-                .stroke(Stroke::new(if moving { 1.5 } else { 1.0 }, stroke_col))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    let inner_w = (tile_w - 22.0).max(90.0);
-                    ui.set_min_size(Vec2::new(inner_w, tile_h - 16.0));
-                    ui.set_max_width(inner_w);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("S{s_idx} · {}", sensor.name))
-                                .monospace()
-                                .strong()
-                                .size(12.0)
-                                .color(if moving { accent } else { text_main }),
-                        );
-                        ui.label(
-                            RichText::new(format!("{deg:5.1}°"))
-                                .monospace()
-                                .size(12.0)
-                                .color(text_main),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if moving {
-                                ui.label(
-                                    RichText::new("MOVING")
-                                        .monospace()
-                                        .size(10.0)
-                                        .strong()
-                                        .color(accent),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new(&sensor.short_chip)
-                                        .size(10.5)
-                                        .color(text_muted),
-                                );
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let out_lbl = if is_out {
-                        "Attached as Joint Output ✓"
-                    } else {
-                        "Attach as Joint Output"
-                    };
-                    let out_btn = egui::Button::new(
-                        RichText::new(out_lbl)
-                            .size(11.0)
-                            .strong()
-                            .color(if is_out { success } else { text_main }),
-                    )
-                    .fill(surface)
-                    .stroke(Stroke::new(1.0, if is_out { success } else { border }))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add_sized([inner_w, 24.0], out_btn).clicked() {
-                        state.joints[sel].output_sensor = if is_out { None } else { Some(s_idx) };
-                        state.dirty = true;
-                    }
-                });
-        });
-    };
-
-    if two_col {
-        for chunk in ext_indices.chunks(2) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = tile_gap;
-                render_ext_card(ui, chunk[0]);
-                if chunk.len() == 2 {
-                    render_ext_card(ui, chunk[1]);
-                }
-            });
-            ui.add_space(tile_gap - 2.0);
-        }
-    } else {
-        for &s_idx in &ext_indices {
-            render_ext_card(ui, s_idx);
-            ui.add_space(tile_gap - 2.0);
-        }
     }
 }
 
@@ -2715,323 +2144,6 @@ fn draw_preset_glyph(
             painter.circle_filled(b, 2.6, fg);
             painter.circle_filled(top, 3.0, fg);
         }
-    }
-}
-
-/// Renders the live animated 2D kinematics schematic with `HOME 0°` tick,
-/// shaded `[Min, Max]` travel wedge, dual-encoder overlay, and live homing status strip.
-#[allow(clippy::too_many_arguments)]
-fn draw_live_kinematics_canvas(
-    painter: &egui::Painter,
-    rect: Rect,
-    joint: &JointConfig,
-    is_sensorless: bool,
-    homing_active: bool,
-    homing_status: &str,
-    motor_positions: &[f32],
-    out_a: f32,
-    out_b: f32,
-    ext_output_angle: Option<(usize, f32)>,
-    theme: &ThemeMode,
-    border: egui::Color32,
-    text_main: egui::Color32,
-    text_muted: egui::Color32,
-    accent: egui::Color32,
-    success: egui::Color32,
-    warning: egui::Color32,
-) {
-    painter.rect_filled(rect, CornerRadius::same(7), theme.base_100());
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(7),
-        Stroke::new(if homing_active { 1.6 } else { 1.0 }, if homing_active { warning } else { border }),
-        egui::StrokeKind::Inside,
-    );
-
-    let vis_center = Pos2::new(rect.left() + (rect.width() * 0.28).clamp(64.0, 108.0), rect.center().y);
-    let info_x = (vis_center.x + 68.0).min(rect.right() - 132.0);
-    let ma_pos = motor_positions.get(joint.motor_a).copied().unwrap_or(0.0);
-    let mb_pos = motor_positions.get(joint.motor_b).copied().unwrap_or(0.0);
-
-    if is_sensorless {
-        // Sensorless / Open-Loop 1-DOF schematic (no position dial / gear ratio)
-        let r = 48.0;
-        painter.circle_stroke(vis_center, r, Stroke::new(1.6, border));
-        painter.circle_stroke(vis_center, r * 0.65, Stroke::new(1.0, border));
-        // Animated open-loop phase arrow driven by motor shaft phase
-        let tip = Pos2::new(vis_center.x + (r - 8.0) * ma_pos.cos(), vis_center.y + (r - 8.0) * ma_pos.sin());
-        painter.line_segment([vis_center, tip], Stroke::new(2.8, accent));
-        painter.circle_filled(vis_center, 4.5, text_main);
-
-        painter.text(
-            Pos2::new(info_x, rect.top() + 20.0),
-            egui::Align2::LEFT_TOP,
-            "OPEN-LOOP / SENSORLESS",
-            egui::FontId::proportional(10.5),
-            accent,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 40.0),
-            egui::Align2::LEFT_TOP,
-            format!("Motor M{}", joint.motor_a),
-            egui::FontId::monospace(18.0),
-            text_main,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 72.0),
-            egui::Align2::LEFT_TOP,
-            format!("Ramp: {:.0} rad/s²", joint.accel_ramp_rad_s2),
-            egui::FontId::monospace(12.0),
-            text_muted,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 94.0),
-            egui::Align2::LEFT_TOP,
-            format!("Vel Limit: {:.0} rad/s", joint.velocity_limit_rad_s),
-            egui::FontId::monospace(12.0),
-            text_muted,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 116.0),
-            egui::Align2::LEFT_TOP,
-            format!("Limits: {:.1} V · {:.1} A", joint.voltage_limit_v, joint.current_limit_a),
-            egui::FontId::monospace(11.5),
-            success,
-        );
-        return;
-    }
-
-    if joint.dof == JointDof::TwoDof {
-        let r = 54.0;
-        painter.circle_stroke(vis_center, r, Stroke::new(1.5, border));
-        painter.circle_stroke(vis_center, r * 0.5, Stroke::new(1.0, border));
-        painter.line_segment(
-            [Pos2::new(vis_center.x - r, vis_center.y), Pos2::new(vis_center.x + r, vis_center.y)],
-            Stroke::new(1.0, border),
-        );
-        painter.line_segment(
-            [Pos2::new(vis_center.x, vis_center.y - r), Pos2::new(vis_center.x, vis_center.y + r)],
-            Stroke::new(1.0, border),
-        );
-        // Home 0° center crosshair
-        painter.circle_stroke(vis_center, 5.0, Stroke::new(1.2, success));
-
-        let lim = joint.soft_limit_max_deg.max(30.0).to_radians();
-        let nx = (out_b / lim).clamp(-1.0, 1.0);
-        let ny = -(out_a / lim).clamp(-1.0, 1.0);
-        let dot = Pos2::new(vis_center.x + nx * (r - 6.0), vis_center.y + ny * (r - 6.0));
-        painter.line_segment([vis_center, dot], Stroke::new(2.4, accent));
-        painter.circle_filled(dot, 6.0, theme.primary());
-
-        painter.text(
-            Pos2::new(info_x, rect.top() + 18.0),
-            egui::Align2::LEFT_TOP,
-            format!("PITCH  {:+.1}°", out_a.to_degrees()),
-            egui::FontId::monospace(15.0),
-            text_main,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 42.0),
-            egui::Align2::LEFT_TOP,
-            format!("ROLL   {:+.1}°", out_b.to_degrees()),
-            egui::FontId::monospace(15.0),
-            accent,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 72.0),
-            egui::Align2::LEFT_TOP,
-            format!(
-                "M{} {:+.0}°  ·  M{} {:+.0}°",
-                joint.motor_a,
-                ma_pos.to_degrees(),
-                joint.motor_b,
-                mb_pos.to_degrees()
-            ),
-            egui::FontId::monospace(11.5),
-            text_muted,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 94.0),
-            egui::Align2::LEFT_TOP,
-            format!(
-                "Limits [{:+.0}°, {:+.0}°] · {:.1}:1",
-                joint.soft_limit_min_deg, joint.soft_limit_max_deg, joint.gear_ratio
-            ),
-            egui::FontId::monospace(11.0),
-            success,
-        );
-        if let Some((ext_s, ext_rad)) = ext_output_angle {
-            let defl_deg = (ext_rad - out_a).to_degrees();
-            painter.text(
-                Pos2::new(info_x, rect.top() + 116.0),
-                egui::Align2::LEFT_TOP,
-                format!("Ext S{ext_s}: {:+.1}° (Δ {:+.2}°)", ext_rad.to_degrees(), defl_deg),
-                egui::FontId::monospace(11.0),
-                warning,
-            );
-        }
-    } else {
-        // Draw safe travel wedge & HOME 0° tick on 1-DOF circular dial
-        let draw_travel_wedge = |c: Pos2, r: f32| {
-            let min_a = joint.soft_limit_min_deg.to_radians();
-            let max_a = joint.soft_limit_max_deg.to_radians();
-            let span = (max_a - min_a).clamp(0.05, TAU);
-            let steps = 28usize;
-            let mut pts = Vec::with_capacity(steps + 2);
-            pts.push(c);
-            for i in 0..=steps {
-                let a = min_a + span * (i as f32 / steps as f32);
-                pts.push(Pos2::new(c.x + (r - 2.0) * a.cos(), c.y + (r - 2.0) * a.sin()));
-            }
-            painter.add(egui::Shape::convex_polygon(
-                pts,
-                success.gamma_multiply(0.11),
-                Stroke::NONE,
-            ));
-
-            // Limit ticks
-            for lim in [min_a, max_a] {
-                let p0 = Pos2::new(c.x + (r - 9.0) * lim.cos(), c.y + (r - 9.0) * lim.sin());
-                let p1 = Pos2::new(c.x + (r + 3.0) * lim.cos(), c.y + (r + 3.0) * lim.sin());
-                painter.line_segment([p0, p1], Stroke::new(2.2, warning));
-            }
-            // Prominent HOME 0° tick
-            let h0 = Pos2::new(c.x + (r - 11.0), c.y);
-            let h1 = Pos2::new(c.x + (r + 5.0), c.y);
-            painter.line_segment([h0, h1], Stroke::new(2.5, success));
-            painter.text(
-                Pos2::new(c.x + r + 8.0, c.y),
-                egui::Align2::LEFT_CENTER,
-                "0°",
-                egui::FontId::monospace(9.5),
-                success,
-            );
-        };
-
-        match joint.preset {
-            TransmissionPreset::FourBarLinkage => {
-                let p0 = Pos2::new(vis_center.x - 42.0, vis_center.y + 30.0);
-                let p3 = Pos2::new(vis_center.x + 42.0, vis_center.y + 30.0);
-                let crank_r = 28.0;
-                let p1 = Pos2::new(p0.x + crank_r * ma_pos.cos(), p0.y - crank_r * ma_pos.sin());
-                let rocker_r = 38.0;
-                let rocker_a = 1.65 + 0.35 * out_a.sin();
-                let p2 = Pos2::new(p3.x + rocker_r * rocker_a.cos(), p3.y - rocker_r * rocker_a.sin());
-
-                painter.line_segment([p0, p3], Stroke::new(1.5, border));
-                painter.line_segment([p0, p1], Stroke::new(3.0, theme.primary()));
-                painter.line_segment([p1, p2], Stroke::new(2.4, text_main));
-                painter.line_segment([p2, p3], Stroke::new(3.0, accent));
-                for p in [p0, p1, p2, p3] {
-                    painter.circle_filled(p, 4.0, text_main);
-                }
-            }
-            TransmissionPreset::EccentricCam => {
-                let offset = 10.0;
-                let lobe_c = Pos2::new(vis_center.x + offset * ma_pos.cos(), vis_center.y + offset * ma_pos.sin());
-                painter.circle_stroke(lobe_c, 34.0, Stroke::new(2.2, accent));
-                painter.circle_filled(vis_center, 4.5, theme.primary());
-                let follower_x = lobe_c.x + 34.0;
-                painter.line_segment(
-                    [Pos2::new(follower_x, vis_center.y - 16.0), Pos2::new(follower_x, vis_center.y + 16.0)],
-                    Stroke::new(3.0, warning),
-                );
-            }
-            TransmissionPreset::LinearGear => {
-                let c_in = Pos2::new(vis_center.x - 32.0, vis_center.y + 12.0);
-                let c_out = Pos2::new(vis_center.x + 18.0, vis_center.y - 4.0);
-                let r_in = 20.0;
-                let r_out = 36.0;
-                draw_travel_wedge(c_out, r_out);
-                painter.circle_stroke(c_in, r_in, Stroke::new(1.6, border));
-                painter.circle_stroke(c_out, r_out, Stroke::new(1.8, border));
-                let in_tip = Pos2::new(c_in.x + (r_in - 3.0) * ma_pos.cos(), c_in.y + (r_in - 3.0) * ma_pos.sin());
-                let out_tip = Pos2::new(c_out.x + (r_out - 5.0) * out_a.cos(), c_out.y + (r_out - 5.0) * out_a.sin());
-                painter.line_segment([c_in, in_tip], Stroke::new(2.4, theme.primary()));
-                painter.line_segment([c_out, out_tip], Stroke::new(3.0, accent));
-                if let Some((_, ext_rad)) = ext_output_angle {
-                    let ext_tip = Pos2::new(c_out.x + (r_out - 2.0) * ext_rad.cos(), c_out.y + (r_out - 2.0) * ext_rad.sin());
-                    painter.line_segment([c_out, ext_tip], Stroke::new(1.8, success));
-                }
-                painter.circle_filled(c_in, 3.0, text_main);
-                painter.circle_filled(c_out, 4.0, text_main);
-            }
-            _ => {
-                let r = 50.0;
-                draw_travel_wedge(vis_center, r);
-                painter.circle_stroke(vis_center, r, Stroke::new(1.5, border));
-                if let Some((_, ext_rad)) = ext_output_angle {
-                    let ext_tip = Pos2::new(vis_center.x + (r - 3.0) * ext_rad.cos(), vis_center.y + (r - 3.0) * ext_rad.sin());
-                    painter.line_segment([vis_center, ext_tip], Stroke::new(2.0, success));
-                }
-                let tip = Pos2::new(vis_center.x + (r - 6.0) * out_a.cos(), vis_center.y + (r - 6.0) * out_a.sin());
-                painter.line_segment([vis_center, tip], Stroke::new(3.0, accent));
-                painter.circle_filled(vis_center, 4.5, text_main);
-            }
-        }
-
-        let wrapped_deg = (out_a.rem_euclid(TAU)).to_degrees();
-        painter.text(
-            Pos2::new(info_x, rect.top() + 16.0),
-            egui::Align2::LEFT_TOP,
-            if joint.is_homed { "JOINT OUTPUT · HOMED" } else { "JOINT OUTPUT" },
-            egui::FontId::proportional(10.5),
-            if joint.is_homed { success } else { text_muted },
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 32.0),
-            egui::Align2::LEFT_TOP,
-            format!("{:+.1}°", out_a.to_degrees()),
-            egui::FontId::monospace(20.0),
-            text_main,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 62.0),
-            egui::Align2::LEFT_TOP,
-            format!("Wrapped {:5.1}° · Ratio {:.1}:1", wrapped_deg, joint.gear_ratio),
-            egui::FontId::monospace(11.0),
-            text_muted,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 82.0),
-            egui::Align2::LEFT_TOP,
-            format!("Limits [{:+.1}°, {:+.1}°]", joint.soft_limit_min_deg, joint.soft_limit_max_deg),
-            egui::FontId::monospace(11.0),
-            warning,
-        );
-        painter.text(
-            Pos2::new(info_x, rect.top() + 102.0),
-            egui::Align2::LEFT_TOP,
-            format!("M{} shaft {:+.1}°", joint.motor_a, ma_pos.to_degrees()),
-            egui::FontId::monospace(11.0),
-            accent,
-        );
-        if let Some((ext_s, ext_rad)) = ext_output_angle {
-            let defl_deg = (ext_rad - out_a).to_degrees();
-            painter.text(
-                Pos2::new(info_x, rect.top() + 122.0),
-                egui::Align2::LEFT_TOP,
-                format!("Ext S{ext_s}: {:+.1}° (Δ {:+.2}°)", ext_rad.to_degrees(), defl_deg),
-                egui::FontId::monospace(11.0),
-                success,
-            );
-        }
-    }
-
-    // Live Homing Progress Footer Strip inside Canvas
-    if homing_active && !homing_status.is_empty() {
-        let strip = Rect::from_min_max(
-            Pos2::new(rect.left() + 8.0, rect.bottom() - 26.0),
-            Pos2::new(rect.right() - 8.0, rect.bottom() - 6.0),
-        );
-        painter.rect_filled(strip, CornerRadius::same(4), warning.gamma_multiply(0.16));
-        painter.text(
-            Pos2::new(strip.left() + 8.0, strip.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("HOMING: {homing_status}"),
-            egui::FontId::monospace(10.5),
-            warning,
-        );
     }
 }
 
@@ -3148,5 +2260,72 @@ mod tests {
         let (pitch, roll) = j.forward_kinematics(&pos);
         assert!((pitch - 0.4).abs() < 1e-4);
         assert!((roll - (-0.25)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn apply_live_joint_config_builds_coupled_2dof_and_uncoupled_1dof() {
+        let mut state = JointSetupState::default();
+        // Seed 4 phantom defaults and dirty flag before live sync
+        state.joints = (0..4).map(JointConfig::default_1dof).collect();
+        state.selected_joint = 3;
+        state.dirty = true;
+
+        // Torso (0x26): coupling_mask = 0x04 -> pair (1, 2), live name in slot 0
+        state.apply_live_joint_config(
+            0x26,
+            0x04,
+            [0, 1, 2, 3],
+            [
+                "Torso".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            4,
+        );
+        assert_eq!(state.active_node_id, 0x26);
+        assert_eq!(state.joints.len(), 1);
+        assert_eq!(state.joints[0].dof, JointDof::TwoDof);
+        assert_eq!(state.joints[0].motor_a, 1);
+        assert_eq!(state.joints[0].motor_b, 2);
+        assert_eq!(state.joints[0].sensor_a, 1);
+        assert_eq!(state.joints[0].sensor_b, 2);
+        assert_eq!(state.joints[0].name, "Torso");
+        assert_eq!(state.selected_joint, 0);
+        assert!(!state.dirty);
+
+        // Uncoupled: coupling_mask = 0x00 -> 2 uncoupled 1-DOF joints
+        state.dirty = true;
+        state.apply_live_joint_config(
+            0x20,
+            0x00,
+            [2, 0, 1, 3],
+            [
+                "Pan".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            2,
+        );
+        assert_eq!(state.joints.len(), 2);
+        assert_eq!(state.joints[0].dof, JointDof::OneDof);
+        assert_eq!(state.joints[0].name, "Pan");
+        assert_eq!(state.joints[0].sensor_a, 2);
+        assert_eq!(state.joints[1].dof, JointDof::OneDof);
+        assert_eq!(state.joints[1].name, "Joint 1");
+        assert_eq!(state.joints[1].sensor_a, 0);
+        assert!(!state.dirty);
+
+        // Corrupt high bits outside 0x3F are sanitized to 0
+        state.apply_live_joint_config(
+            0x21,
+            0xC4,
+            [0, 1, 2, 3],
+            [String::new(), String::new(), String::new(), String::new()],
+            2,
+        );
+        assert_eq!(state.joints.len(), 2);
+        assert!(state.joints.iter().all(|j| j.dof == JointDof::OneDof));
     }
 }

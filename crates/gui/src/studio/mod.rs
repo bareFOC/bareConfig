@@ -36,11 +36,10 @@ pub use traffic_sniffer::SnifferState;
 /// Sections inside Stage 3 (`HARDWARE SETUP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HardwareSection {
-    #[default]
-    Drivers,
-    Sensors,
-    Motors,
     Communication,
+    #[default]
+    Motors,
+    Sensors,
 }
 
 /// Workspaces inside Stage 4 (`Joints & Drive`) and `Board Tools`.
@@ -133,7 +132,7 @@ impl Default for StudioState {
     fn default() -> Self {
         Self {
             active_node_id: 1,
-            hardware_section: HardwareSection::Drivers,
+            hardware_section: HardwareSection::Motors,
             active_workspace: MotorWorkspace::JointSetup,
             diagram: CascadedDiagramState::default(),
             oscilloscope: OscilloscopeState::default(),
@@ -321,6 +320,14 @@ impl StudioState {
 
     pub fn trigger_emergency_stop(&mut self, worker: &WorkerHandles) {
         let node_id = self.active_node_id;
+        self.trigger_emergency_stop_all(worker, vec![node_id]);
+    }
+
+    pub fn trigger_emergency_stop_all(&mut self, worker: &WorkerHandles, mut node_ids: Vec<u8>) {
+        let node_id = self.active_node_id;
+        if !node_ids.contains(&node_id) {
+            node_ids.push(node_id);
+        }
         self.is_armed = false;
         self.drive_target_vel = 0.0;
         self.drive_target_current = 0.0;
@@ -347,22 +354,7 @@ impl StudioState {
             });
         }
         self.joints.manual_coast_active = false;
-        worker.send(WorkerCommand::SetGoalVelocity {
-            node_id,
-            velocity: 0.0,
-        });
-        worker.send(WorkerCommand::SetGoalCurrent {
-            node_id,
-            current: 0.0,
-        });
-        worker.send(WorkerCommand::SetGoalVoltage {
-            node_id,
-            voltage: 0.0,
-        });
-        worker.send(WorkerCommand::SetTorqueEnable {
-            node_id,
-            enable: false,
-        });
+        worker.send(WorkerCommand::EmergencyStopAll { node_ids });
     }
 
     fn stop_drive_open_loop(&mut self, worker: &WorkerHandles) {
@@ -396,8 +388,10 @@ impl StudioState {
         theme: &ThemeMode,
     ) -> CalibrationAction {
         let action = match self.hardware_section {
-            HardwareSection::Drivers => calibration::render_drivers_setup(
+            HardwareSection::Communication => CalibrationAction::None,
+            HardwareSection::Motors => calibration::render_motors_setup(
                 &mut self.calibration,
+                &mut self.vector_scope,
                 ui,
                 worker,
                 theme,
@@ -408,14 +402,6 @@ impl StudioState {
                 worker,
                 theme,
             ),
-            HardwareSection::Motors => calibration::render_motors_setup(
-                &mut self.calibration,
-                &mut self.vector_scope,
-                ui,
-                worker,
-                theme,
-            ),
-            HardwareSection::Communication => CalibrationAction::None,
         };
         self.joints.reconcile_with_calibration(&self.calibration);
         action
@@ -502,14 +488,7 @@ impl StudioState {
             } else {
                 Some((status_text.as_str(), theme.success()))
             },
-            |ui| {
-                if ui_kit::primary_button(ui, theme, "Save to Board & Profile", true).clicked() {
-                    do_save = true;
-                }
-                if ui_kit::accent_button(ui, theme, "Drive & Scope ->", true).clicked() {
-                    go_drive = true;
-                }
-            },
+            |_| {},
         );
         if do_save {
             let node_id = self.active_node_id;

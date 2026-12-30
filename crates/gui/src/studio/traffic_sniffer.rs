@@ -63,7 +63,7 @@ pub fn render_traffic_sniffer(
         content_w,
         "document-text",
         "Bus Sniffer",
-        "Live multi-protocol packet decoder for Katapult, MultiBus, Dynamixel DXL2 & Commander.",
+        "Live multi-protocol packet decoder for BareBoot, MultiBus, Dynamixel DXL2 & Commander.",
         status,
         |ui| {
             let toggle_clicked = if state.paused {
@@ -91,7 +91,7 @@ pub fn render_traffic_sniffer(
                     .strong()
                     .color(theme.text_muted()),
             );
-            ui.checkbox(&mut state.filter_katapult, "Katapult");
+            ui.checkbox(&mut state.filter_katapult, "BareBoot");
             ui.checkbox(&mut state.filter_multibus, "MultiBus");
             ui.checkbox(&mut state.filter_dxl2, "Dynamixel DXL2");
             ui.checkbox(&mut state.filter_commander, "Commander");
@@ -178,7 +178,7 @@ pub fn render_traffic_sniffer(
                         );
 
                         let (proto_str, proto_col) = match pkt.protocol {
-                            SnifferProtocol::Katapult => ("Katapult", theme.warning()),
+                            SnifferProtocol::Katapult => ("BareBoot", theme.warning()),
                             SnifferProtocol::MultiBus => ("MultiBus", theme.info()),
                             SnifferProtocol::Dxl2 => ("DXL2", theme.accent()),
                             SnifferProtocol::Commander => ("Commander", theme.secondary()),

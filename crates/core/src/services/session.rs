@@ -36,7 +36,8 @@ use crate::services::cfg::{
 };
 use crate::services::flash::{execute_flash, FlashReport, FlashRequest};
 use crate::services::health::{
-    decode_board_health, encode_safety_limits_patch, BoardHealthSnapshot, SafetyLimitsPatch,
+    decode_board_health, decode_board_health_multibus, encode_safety_limits_patch,
+    BoardHealthSnapshot, SafetyLimitsPatch,
 };
 use crate::services::joints::{JointConfigInput, JointDefinition, JointService};
 use crate::services::motors::{
@@ -74,6 +75,146 @@ pub enum SessionEvent {
     MotorsChanged,
     JointsChanged,
     SafetyChanged(SafetyStatus),
+    AgentAction {
+        actor: String,
+        action: String,
+        node_id: Option<u8>,
+    },
+}
+
+/// Returns `true` when the connected transport description string represents a
+/// MultiBus register profile (`I2C`, `I3C`, `Passthrough`, or `UART Multibus`).
+pub fn is_multibus_transport_info(info: Option<&str>) -> bool {
+    info.map(|info| {
+        info.starts_with("I2C:")
+            || info.starts_with("I3C:")
+            || info.starts_with("Passthrough:")
+            || info.starts_with("UART Multibus:")
+    })
+    .unwrap_or(false)
+}
+
+/// Returns `(name, description)` for `address` using either the MultiBus map or
+/// the generic BareFOC control-table map.
+pub fn describe_register_for_transport(
+    address: u16,
+    is_multibus: bool,
+) -> (&'static str, &'static str) {
+    if is_multibus {
+        registers::describe_multibus_register(address)
+    } else {
+        registers::describe_register(address)
+    }
+}
+
+/// Formats raw register bytes with metadata from the appropriate register map.
+pub fn format_register_view(
+    address: u16,
+    data: &[u8],
+    is_multibus: bool,
+) -> RegisterViewEntry {
+    let (name, desc) = describe_register_for_transport(address, is_multibus);
+    let raw_hex = data
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    RegisterViewEntry {
+        address,
+        address_hex: format!("0x{address:03X}"),
+        name: name.to_string(),
+        description: desc.to_string(),
+        raw_hex,
+        decoded_u8: data.first().copied(),
+        decoded_u16: if data.len() >= 2 {
+            Some(u16::from_le_bytes([data[0], data[1]]))
+        } else {
+            None
+        },
+        decoded_u32: if data.len() >= 4 {
+            Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        } else {
+            None
+        },
+        decoded_f32: if data.len() >= 4 {
+            Some(f32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        } else {
+            None
+        },
+    }
+}
+
+/// Builds the ordered `WorkerCommand` sequence for `drive_motion`.
+///
+/// On MultiBus transports, selects `MB_MOTOR_SELECT` (`0x0158`) and skips the
+/// legacy `REG_OPERATING_MODE` (`0x012D`) write (which collides with
+/// `MB_ZERO_OFFSET`), then configures mode/target via `SetGoal*` before arming
+/// via `SetTorqueEnable(true)` (`MB_ENABLE` = `0x000C`).
+fn build_drive_motion_commands(
+    node_id: u8,
+    motor_slot: Option<usize>,
+    guard_kind: MotionGuardKind,
+    op_mode: OperatingMode,
+    target: f32,
+    is_multibus: bool,
+) -> Vec<WorkerCommand> {
+    let mut cmds = Vec::with_capacity(3);
+    if is_multibus {
+        cmds.push(WorkerCommand::WriteRegister {
+            node_id,
+            address: registers::MB_MOTOR_SELECT,
+            data: vec![motor_slot.unwrap_or(0) as u8],
+        });
+    } else {
+        cmds.push(WorkerCommand::WriteRegister {
+            node_id,
+            address: registers::REG_OPERATING_MODE as u16,
+            data: vec![op_mode as u8],
+        });
+    }
+    match guard_kind {
+        MotionGuardKind::Position => {
+            cmds.push(WorkerCommand::SetGoalPosition {
+                node_id,
+                position: target,
+            });
+        }
+        MotionGuardKind::Velocity => {
+            cmds.push(WorkerCommand::SetGoalVelocity {
+                node_id,
+                velocity: target,
+            });
+        }
+        MotionGuardKind::Current => {
+            cmds.push(WorkerCommand::SetGoalCurrent {
+                node_id,
+                current: target,
+            });
+        }
+        MotionGuardKind::Voltage => {
+            cmds.push(WorkerCommand::SetGoalVoltage {
+                node_id,
+                voltage: target,
+            });
+        }
+        _ => {}
+    }
+    cmds.push(WorkerCommand::SetTorqueEnable {
+        node_id,
+        enable: true,
+    });
+    cmds
+}
+
+fn is_enable_register_write(address: u16, data: &[u8], is_multibus: bool) -> bool {
+    if data.first().copied().unwrap_or(0) == 0 {
+        return false;
+    }
+    if is_multibus {
+        address == registers::MB_ENABLE || address == registers::MB_ENABLE_ALL
+    } else {
+        address == registers::REG_TORQUE_ENABLE as u16
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +223,7 @@ pub struct DiscoveredNodeView {
     pub model_number: u16,
     pub fw_version: u8,
     pub uid_hex: String,
+    pub board_name: String,
 }
 
 impl From<&DiscoveredNode> for DiscoveredNodeView {
@@ -95,6 +237,7 @@ impl From<&DiscoveredNode> for DiscoveredNodeView {
             model_number: n.model_number,
             fw_version: n.fw_version,
             uid_hex,
+            board_name: n.board_name.clone(),
         }
     }
 }
@@ -132,43 +275,107 @@ pub struct TelemetrySnapshot {
     pub sensor_angles_rad: Vec<f32>,
 }
 
+#[inline]
+fn sanitize_telemetry_f32(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-6 {
+        0.0
+    } else {
+        v
+    }
+}
+
 impl From<&TelemetryData> for TelemetrySnapshot {
     fn from(t: &TelemetryData) -> Self {
         Self {
             timestamp_s: t.timestamp_s,
             node_id: t.node_id,
-            present_position_rad: t.present_position,
-            goal_position_rad: t.goal_position,
-            present_velocity_rad_s: t.present_velocity,
-            goal_velocity_rad_s: t.goal_velocity,
-            present_current_a: t.present_current,
-            goal_current_a: t.goal_current,
-            foc_iq_a: t.foc_iq,
-            foc_id_a: t.foc_id,
-            bus_voltage_v: t.bus_voltage,
-            bus_current_a: t.bus_current,
-            temp_mosfet_c: t.temp_mosfet,
-            temp_mcu_c: t.temp_mcu,
-            mag_field_mt: t.mag_field_magnitude,
+            present_position_rad: sanitize_telemetry_f32(t.present_position),
+            goal_position_rad: sanitize_telemetry_f32(t.goal_position),
+            present_velocity_rad_s: sanitize_telemetry_f32(t.present_velocity),
+            goal_velocity_rad_s: sanitize_telemetry_f32(t.goal_velocity),
+            present_current_a: sanitize_telemetry_f32(t.present_current),
+            goal_current_a: sanitize_telemetry_f32(t.goal_current),
+            foc_iq_a: sanitize_telemetry_f32(t.foc_iq),
+            foc_id_a: sanitize_telemetry_f32(t.foc_id),
+            bus_voltage_v: sanitize_telemetry_f32(t.bus_voltage),
+            bus_current_a: sanitize_telemetry_f32(t.bus_current),
+            temp_mosfet_c: sanitize_telemetry_f32(t.temp_mosfet),
+            temp_mcu_c: sanitize_telemetry_f32(t.temp_mcu),
+            mag_field_mt: sanitize_telemetry_f32(t.mag_field_magnitude),
             mag_status_flags: t.mag_status_flags,
             sensor_crc_errors: t.sensor_crc_errors,
             motor_positions_rad: if !t.dyn_motor_positions.is_empty() {
-                t.dyn_motor_positions.clone()
+                t.dyn_motor_positions
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             } else {
-                t.motor_positions[..t.active_motor_count.clamp(1, 4)].to_vec()
+                t.motor_positions[..t.active_motor_count.clamp(1, 4)]
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             },
             motor_velocities_rad_s: if !t.dyn_motor_velocities.is_empty() {
-                t.dyn_motor_velocities.clone()
+                t.dyn_motor_velocities
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             } else {
-                t.motor_velocities[..t.active_motor_count.clamp(1, 4)].to_vec()
+                t.motor_velocities[..t.active_motor_count.clamp(1, 4)]
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             },
             sensor_angles_rad: if !t.dyn_sensor_angles.is_empty() {
-                t.dyn_sensor_angles.clone()
+                t.dyn_sensor_angles
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             } else {
-                t.sensor_angles[..t.active_sensor_count.clamp(1, 4)].to_vec()
+                t.sensor_angles[..t.active_sensor_count.clamp(1, 4)]
+                    .iter()
+                    .copied()
+                    .map(sanitize_telemetry_f32)
+                    .collect()
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundaryLut2DRay {
+    pub index: usize,
+    pub angle_rad: f32,
+    pub angle_deg: f32,
+    pub radius_rad: f32,
+    pub radius_deg: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundaryLut2DSnapshot {
+    pub node_id: u8,
+    pub enabled: bool,
+    pub center_alpha_rad: f32,
+    pub center_alpha_deg: f32,
+    pub center_beta_rad: f32,
+    pub center_beta_deg: f32,
+    pub margin_rad: f32,
+    pub margin_deg: f32,
+    pub ray_progress: u8,
+    pub rays: Vec<BoundaryLut2DRay>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Calib2DCommandResult {
+    pub node_id: u8,
+    pub mode: String,
+    pub calib_cmd: u8,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +457,77 @@ pub struct RegisterViewEntry {
     pub decoded_u16: Option<u16>,
     pub decoded_u32: Option<u32>,
     pub decoded_f32: Option<f32>,
+}
+
+/// Structured result of a MultiBus downstream I2C sensor bus passthrough transaction (`0x03D4..=0x03E3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct I2cProxyResult {
+    pub ok: bool,
+    pub status: u8,
+    pub status_label: String,
+    pub node_id: u8,
+    pub i2c_addr: u8,
+    pub reg: u8,
+    pub cmd: String,
+    pub data: Vec<u8>,
+    pub data_hex: String,
+}
+
+/// Maps a raw `MB_I2C_PROXY_STATUS` (`0x03D5`) code to a canonical label.
+pub fn i2c_proxy_status_label(status: u8) -> &'static str {
+    match status {
+        0 => "ok",
+        1 => "busy",
+        2 => "bus_err",
+        3 => "unsupported_bus",
+        4 => "motors_armed",
+        _ => "unknown",
+    }
+}
+
+fn validate_i2c_proxy_request(
+    cmd: &str,
+    i2c_addr: u8,
+    len: u8,
+    tx_data: Option<&[u8]>,
+) -> Result<(u8, &'static str), String> {
+    if !(0x08..=0x7F).contains(&i2c_addr) {
+        return Err(format!(
+            "Invalid 7-bit I2C address 0x{i2c_addr:02X}: must be in 0x08..=0x7F"
+        ));
+    }
+    if len > 8 {
+        return Err(format!(
+            "Invalid I2C proxy length {len}: must be in 0..=8"
+        ));
+    }
+    let (cmd_code, cmd_label) = match cmd.trim().to_ascii_lowercase().as_str() {
+        "transfer" | "write_read" => (1u8, "transfer"),
+        "write" => (2u8, "write"),
+        "read" => (3u8, "read"),
+        other => {
+            return Err(format!(
+                "Invalid I2C proxy cmd '{other}': expected 'transfer', 'write_read', 'write', or 'read'"
+            ));
+        }
+    };
+    if cmd_code == 2 {
+        if let Some(bytes) = tx_data {
+            if bytes.len() > 8 {
+                return Err(format!(
+                    "Invalid I2C proxy tx_data length {}: must be in 0..=8",
+                    bytes.len()
+                ));
+            }
+            if (len as usize) > bytes.len() {
+                return Err(format!(
+                    "I2C proxy write len ({len}) exceeds tx_data length ({})",
+                    bytes.len()
+                ));
+            }
+        }
+    }
+    Ok((cmd_code, cmd_label))
 }
 
 /// Computes step-response dynamics directly from sampled `(timestamp_s, position_rad)` telemetry.
@@ -346,12 +624,15 @@ struct SessionState {
     telemetry_ring: VecDeque<TelemetrySnapshot>,
     last_alignment: Option<AlignmentReport>,
     last_step_benchmark: Option<(f32, f32, f32)>,
+    last_calib_2d_rays_done: u8,
+    last_boundary_lut: Option<BoundaryLut2DSnapshot>,
     bus_scan_gen: u64,
     sensor_scan_gen: u64,
     table_gen: u64,
     reg_read_gen: u64,
     alignment_gen: u64,
     step_gen: u64,
+    boundary_lut_gen: u64,
     motors: MotorService,
     joints: JointService,
     recent_logs: VecDeque<String>,
@@ -376,12 +657,15 @@ impl SessionState {
             telemetry_ring: VecDeque::with_capacity(MAX_TELEMETRY_RING),
             last_alignment: None,
             last_step_benchmark: None,
+            last_calib_2d_rays_done: 0,
+            last_boundary_lut: None,
             bus_scan_gen: 0,
             sensor_scan_gen: 0,
             table_gen: 0,
             reg_read_gen: 0,
             alignment_gen: 0,
             step_gen: 0,
+            boundary_lut_gen: 0,
             motors: MotorService::default(),
             joints: JointService::default(),
             recent_logs: VecDeque::with_capacity(MAX_RECENT_LOGS),
@@ -484,8 +768,27 @@ impl SessionState {
                     self.discovered_nodes.push(view);
                 }
             }
+            UiEvent::BoardNameUpdated {
+                node_id,
+                board_name,
+            } => {
+                if let Some(existing) = self
+                    .discovered_nodes
+                    .iter_mut()
+                    .find(|n| n.node_id == *node_id)
+                {
+                    existing.board_name = board_name.clone();
+                }
+            }
             UiEvent::BusScanComplete { .. } => {
                 self.bus_scan_gen = self.bus_scan_gen.saturating_add(1);
+            }
+            UiEvent::BridgeNodesRefreshed { nodes } => {
+                for node in nodes {
+                    if !self.discovered_nodes.iter().any(|n| n.node_id == node.node_id) {
+                        self.discovered_nodes.push(DiscoveredNodeView::from(node));
+                    }
+                }
             }
             UiEvent::Telemetry(t) => {
                 let snap = TelemetrySnapshot::from(t);
@@ -496,6 +799,25 @@ impl SessionState {
                 self.telemetry_ring.push_back(snap);
             }
             UiEvent::ControlTableData { node_id, table } => {
+                let is_mb = is_multibus_transport_info(self.transport_info.as_deref());
+                let (base, len) = if is_mb {
+                    (registers::MB_BOARD_NAME as usize, 16usize)
+                } else {
+                    (registers::REG_BOARD_NAME as usize, 15usize)
+                };
+                if let Some(slice) = table.get(base..base + len) {
+                    if let Some(name) = registers::decode_ascii_board_name(slice) {
+                        if let Some(existing) = self
+                            .discovered_nodes
+                            .iter_mut()
+                            .find(|n| n.node_id == *node_id)
+                        {
+                            if !name.is_empty() {
+                                existing.board_name = name;
+                            }
+                        }
+                    }
+                }
                 self.control_tables.insert(*node_id, table.clone());
                 self.motors.sync_from_control_table(table);
                 self.table_gen = self.table_gen.saturating_add(1);
@@ -505,6 +827,25 @@ impl SessionState {
                 address,
                 data,
             } => {
+                let is_mb = is_multibus_transport_info(self.transport_info.as_deref());
+                let name_base = if is_mb {
+                    registers::MB_BOARD_NAME
+                } else {
+                    registers::REG_BOARD_NAME
+                };
+                if *address == name_base {
+                    if let Some(name) = registers::decode_ascii_board_name(data) {
+                        if let Some(existing) = self
+                            .discovered_nodes
+                            .iter_mut()
+                            .find(|n| n.node_id == *node_id)
+                        {
+                            if !name.is_empty() {
+                                existing.board_name = name;
+                            }
+                        }
+                    }
+                }
                 self.last_register_read = Some((*node_id, *address, data.clone()));
                 self.reg_read_gen = self.reg_read_gen.saturating_add(1);
             }
@@ -590,6 +931,49 @@ impl SessionState {
                     message.clone(),
                 );
                 self.broadcast(SessionEvent::JointsChanged);
+            }
+            UiEvent::Calib2DStatus { rays_done, .. } => {
+                self.last_calib_2d_rays_done = *rays_done;
+            }
+            UiEvent::BoundaryLut2DData {
+                node_id,
+                enabled,
+                center_alpha_rad,
+                center_beta_rad,
+                margin_rad,
+                radii_rad,
+            } => {
+                let ca = sanitize_telemetry_f32(*center_alpha_rad);
+                let cb = sanitize_telemetry_f32(*center_beta_rad);
+                let m = sanitize_telemetry_f32(*margin_rad);
+                let rays: Vec<BoundaryLut2DRay> = radii_rad
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| {
+                        let rr = sanitize_telemetry_f32(r).max(0.0);
+                        let angle_rad = (i as f32) * (std::f32::consts::TAU / 16.0);
+                        BoundaryLut2DRay {
+                            index: i,
+                            angle_rad,
+                            angle_deg: angle_rad.to_degrees(),
+                            radius_rad: rr,
+                            radius_deg: rr.to_degrees(),
+                        }
+                    })
+                    .collect();
+                self.last_boundary_lut = Some(BoundaryLut2DSnapshot {
+                    node_id: *node_id,
+                    enabled: *enabled,
+                    center_alpha_rad: ca,
+                    center_alpha_deg: ca.to_degrees(),
+                    center_beta_rad: cb,
+                    center_beta_deg: cb.to_degrees(),
+                    margin_rad: m,
+                    margin_deg: m.to_degrees(),
+                    ray_progress: self.last_calib_2d_rays_done,
+                    rays,
+                });
+                self.boundary_lut_gen = self.boundary_lut_gen.saturating_add(1);
             }
             _ => {}
         }
@@ -728,6 +1112,26 @@ impl WorkbenchSession {
         let _ = dt_s;
     }
 
+    fn record_action(
+        &self,
+        actor: &str,
+        action: &str,
+        node_id: Option<u8>,
+        summary: impl Into<String>,
+        allowed: bool,
+    ) {
+        self.safety.record_audit(actor, action, summary, allowed);
+        if actor != "gui" && actor != "watchdog" {
+            if let Ok(mut st) = self.state.lock() {
+                st.broadcast(SessionEvent::AgentAction {
+                    actor: actor.to_string(),
+                    action: action.to_string(),
+                    node_id,
+                });
+            }
+        }
+    }
+
     pub fn safety(&self) -> &SafetySupervisor {
         &self.safety
     }
@@ -842,8 +1246,7 @@ impl WorkbenchSession {
         let node_id = self.active_node_id();
         let _ = self.command_tx.send(WorkerCommand::ReadControlTable { node_id });
 
-        self.safety
-            .record_audit(actor, "connect", info_hint, true);
+        self.record_action(actor, "connect", Some(node_id), info_hint, true);
         Ok(self.connection_snapshot())
     }
 
@@ -865,8 +1268,13 @@ impl WorkbenchSession {
                 thread::sleep(Duration::from_millis(15));
             }
         }
-        self.safety
-            .record_audit(actor, "disconnect", "Disconnected and disarmed", true);
+        self.record_action(
+            actor,
+            "disconnect",
+            Some(node_id),
+            "Disconnected and disarmed",
+            true,
+        );
         Ok(self.connection_snapshot())
     }
 
@@ -888,9 +1296,10 @@ impl WorkbenchSession {
         let _ = start_gen;
 
         let nodes = self.state.lock().unwrap().discovered_nodes.clone();
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "scan_nodes",
+            None,
             format!("Found {} node(s)", nodes.len()),
             true,
         );
@@ -980,8 +1389,7 @@ impl WorkbenchSession {
             sum.board_name = canonical;
             sum
         };
-        self.safety
-            .record_audit(actor, "select_board", board_name, true);
+        self.record_action(actor, "select_board", None, board_name, true);
         Ok(summary)
     }
 
@@ -1028,9 +1436,10 @@ impl WorkbenchSession {
                 .unwrap_or_else(|| "custom".to_string());
             st.apply_parsed_board(name, parsed, patched.clone());
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "patch_cfg",
+            None,
             format!("[{section}] {key} = {value}"),
             true,
         );
@@ -1040,23 +1449,40 @@ impl WorkbenchSession {
     // ── Flash Service ────────────────────────────────────────────────────────
 
     pub fn flash_firmware(&self, actor: &str, req: &FlashRequest) -> Result<FlashReport, String> {
+        let mut auto_disconnected = false;
         if !req.dry_run {
             self.safety.check_write_allowed(actor)?;
-            let node_id = self.active_node_id();
-            let _ = self.command_tx.send(WorkerCommand::SetTorqueEnable {
-                node_id,
-                enable: false,
-            });
-            self.safety.clear_lease();
+            let was_connected = self.state.lock().map(|s| s.connected).unwrap_or(false);
+            if was_connected {
+                let _ = self.disconnect(actor);
+                #[cfg(not(target_arch = "wasm32"))]
+                thread::sleep(Duration::from_millis(200));
+                auto_disconnected = true;
+            } else {
+                let node_id = self.active_node_id();
+                let _ = self.command_tx.send(WorkerCommand::SetTorqueEnable {
+                    node_id,
+                    enable: false,
+                });
+                self.safety.clear_lease();
+            }
         }
-        let report = execute_flash(req)?;
-        self.safety.record_audit(
+        let mut report = execute_flash(req)?;
+        if auto_disconnected {
+            report.logs.insert(
+                0,
+                "Auto-disconnected active session transport before flashing to release port."
+                    .to_string(),
+            );
+        }
+        self.record_action(
             actor,
             if req.is_bootloader {
                 "flash_bootloader"
             } else {
                 "flash_firmware"
             },
+            None,
             format!(
                 "{:?} {} ({} bytes, dry_run={})",
                 req.backend, req.chip_name, report.bytes_written, req.dry_run
@@ -1094,9 +1520,10 @@ impl WorkbenchSession {
         for c in cmds {
             let _ = self.command_tx.send(c);
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "add_motor",
+            Some(nid),
             format!("M{} {} ({})", motor.slot, motor.motor_type, motor.wiring_port),
             true,
         );
@@ -1121,9 +1548,10 @@ impl WorkbenchSession {
         for c in cmds {
             let _ = self.command_tx.send(c);
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "update_motor",
+            Some(nid),
             format!("Updated M{slot} ({})", motor.name),
             true,
         );
@@ -1145,8 +1573,13 @@ impl WorkbenchSession {
         for c in cmds {
             let _ = self.command_tx.send(c);
         }
-        self.safety
-            .record_audit(actor, "remove_motor", format!("Removed M{slot}"), true);
+        self.record_action(
+            actor,
+            "remove_motor",
+            Some(nid),
+            format!("Removed M{slot}"),
+            true,
+        );
         Ok(())
     }
 
@@ -1171,9 +1604,10 @@ impl WorkbenchSession {
         #[cfg(target_arch = "wasm32")]
         let _ = start_gen;
         let found = self.state.lock().unwrap().motors.discovered_sensors.clone();
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "scan_sensors",
+            Some(nid),
             format!("Discovered {} sensor(s) on node {nid}", found.len()),
             true,
         );
@@ -1204,9 +1638,10 @@ impl WorkbenchSession {
             }
             st.broadcast(SessionEvent::MotorsChanged);
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "configure_sensor",
+            Some(nid),
             format!("Slot {sensor_slot} type={sensor_type} addr=0x{bus_addr_or_cs:02X}"),
             true,
         );
@@ -1249,8 +1684,13 @@ impl WorkbenchSession {
                 data,
             });
         }
-        self.safety
-            .record_audit(actor, "configure_sensor_bus", format!("Node {nid}"), true);
+        self.record_action(
+            actor,
+            "configure_sensor_bus",
+            Some(nid),
+            format!("Node {nid}"),
+            true,
+        );
         Ok(())
     }
 
@@ -1278,9 +1718,10 @@ impl WorkbenchSession {
         for c in cmds {
             let _ = self.command_tx.send(c);
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "configure_joint",
+            Some(nid),
             format!("J{} {} ({:?})", def.index, def.name, def.kind),
             true,
         );
@@ -1295,13 +1736,144 @@ impl WorkbenchSession {
             st.broadcast(SessionEvent::JointsChanged);
             r
         };
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "remove_joint",
+            None,
             format!("Removed J{joint_index} ({})", removed.name),
             true,
         );
         Ok(removed)
+    }
+
+    pub fn run_2dof_calibration(
+        &self,
+        actor: &str,
+        node_id: Option<u8>,
+        mode: &str,
+        probe_limit_a: f32,
+        sweep_vel_rad_s: f32,
+        stall_thresh: f32,
+        margin_deg: f32,
+    ) -> Result<Calib2DCommandResult, String> {
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        let mode_norm = mode.trim().to_ascii_lowercase();
+        let (calib_cmd, cmd, message) = match mode_norm.as_str() {
+            "auto_sweep" => {
+                self.safety.check_and_lease_motion(
+                    actor,
+                    MotionGuardKind::Homing,
+                    Some(probe_limit_a),
+                )?;
+                self.safety.check_and_lease_motion(
+                    actor,
+                    MotionGuardKind::Velocity,
+                    Some(sweep_vel_rad_s),
+                )?;
+                // Note: the worker atomically selects the first coupled motor slot,
+                // waits for latch, checks MB_VOLTAGE_LIMIT, and writes MB_CALIB_COMMAND=9
+                // without racing against interleaved MB_MOTOR_SELECT writes.
+                let msg = format!(
+                    "Dispatched 2-DOF auto perimeter sweep (MB_CALIB_CMD=9) on node 0x{nid:02X}"
+                );
+                (
+                    9u8,
+                    WorkerCommand::Start2DWorkspaceCalib {
+                        node_id: nid,
+                        freedrive: false,
+                        probe_limit: probe_limit_a,
+                        sweep_vel: sweep_vel_rad_s,
+                        stall_thresh,
+                        margin_deg,
+                    },
+                    msg,
+                )
+            }
+            "freedrive" => {
+                self.safety.check_write_allowed(actor)?;
+                (
+                    10u8,
+                    WorkerCommand::Start2DWorkspaceCalib {
+                        node_id: nid,
+                        freedrive: true,
+                        probe_limit: probe_limit_a,
+                        sweep_vel: sweep_vel_rad_s,
+                        stall_thresh,
+                        margin_deg,
+                    },
+                    format!("Dispatched 2-DOF freedrive trace (MB_CALIB_CMD=10) on node 0x{nid:02X}"),
+                )
+            }
+            "finish_freedrive" => {
+                self.safety.check_write_allowed(actor)?;
+                (
+                    7u8,
+                    WorkerCommand::Finish2DFreedrive { node_id: nid },
+                    format!("Dispatched finish 2-DOF freedrive (MB_CALIB_CMD=7) on node 0x{nid:02X}"),
+                )
+            }
+            "abort" => (
+                2u8,
+                WorkerCommand::Abort2DWorkspaceCalib { node_id: nid },
+                format!("Dispatched abort 2-DOF calibration (MB_CALIB_CMD=2) on node 0x{nid:02X}"),
+            ),
+            other => {
+                return Err(format!(
+                    "Unknown 2-DOF calibration mode '{other}'. Expected 'auto_sweep', 'freedrive', 'finish_freedrive', or 'abort'"
+                ));
+            }
+        };
+
+        let _ = self.command_tx.send(cmd);
+        self.record_action(
+            actor,
+            "run_2dof_calibration",
+            Some(nid),
+            message.clone(),
+            true,
+        );
+        Ok(Calib2DCommandResult {
+            node_id: nid,
+            mode: mode_norm,
+            calib_cmd,
+            message,
+        })
+    }
+
+    pub fn read_boundary_lut(&self, node_id: Option<u8>) -> Result<BoundaryLut2DSnapshot, String> {
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        let ray_progress = self
+            .read_register(Some(nid), registers::MB_CALIB_2D_RAY_PROGRESS, 1)
+            .ok()
+            .and_then(|e| e.decoded_u8)
+            .unwrap_or(0);
+
+        let start_gen = self.state.lock().unwrap().boundary_lut_gen;
+        let _ = self
+            .command_tx
+            .send(WorkerCommand::ReadBoundaryLut2D { node_id: nid });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < deadline {
+                if self.state.lock().unwrap().boundary_lut_gen > start_gen {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = start_gen;
+
+        let mut st = self.state.lock().unwrap();
+        st.last_calib_2d_rays_done = ray_progress;
+        let mut snap = st
+            .last_boundary_lut
+            .clone()
+            .filter(|s| s.node_id == nid)
+            .ok_or_else(|| format!("Timed out reading BoundaryLut2D from node 0x{nid:02X}"))?;
+        snap.ray_progress = ray_progress;
+        Ok(snap)
     }
 
     pub fn home_joint(
@@ -1337,9 +1909,10 @@ impl WorkbenchSession {
             c
         };
         let _ = self.command_tx.send(cmd);
-        self.safety.record_audit(
+        self.record_action(
             actor,
             if abort { "abort_homing" } else { "home_joint" },
+            Some(nid),
             format!("J{joint_index} strategy={strategy:?}"),
             true,
         );
@@ -1375,9 +1948,10 @@ impl WorkbenchSession {
         for c in cmds {
             let _ = self.command_tx.send(c);
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "drive_joint",
+            Some(nid),
             format!("J{joint_index} targets={targets_deg:?} vel_mode={velocity_mode}"),
             true,
         );
@@ -1442,9 +2016,10 @@ impl WorkbenchSession {
                 measured_pole_pairs: expected_pole_pairs.unwrap_or(7) as u8,
                 message: "Alignment command queued (no completion packet yet)".to_string(),
             });
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "run_calibration",
+            Some(nid),
             format!(
                 "Node {nid} slot={motor_slot:?} success={} zero={:.4}rad",
                 report.success, report.zero_angle_rad
@@ -1471,9 +2046,10 @@ impl WorkbenchSession {
             node_id: nid,
             enable,
         });
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "set_torque_enable",
+            Some(nid),
             format!("Node {nid} enable={enable}"),
             true,
         );
@@ -1509,9 +2085,10 @@ impl WorkbenchSession {
                     voltage: v,
                     velocity_rad_s: input.target,
                 });
-                self.safety.record_audit(
+                self.record_action(
                     actor,
                     "drive_open_loop",
+                    Some(nid),
                     format!("Node {nid} v={v:.2}V vel={:.2}rad/s", input.target),
                     true,
                 );
@@ -1528,46 +2105,22 @@ impl WorkbenchSession {
             .safety
             .check_and_lease_motion(actor, guard_kind, Some(input.target))?;
 
-        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
-            node_id: nid,
-            address: registers::REG_OPERATING_MODE as u16,
-            data: vec![op_mode as u8],
-        });
-        let _ = self.command_tx.send(WorkerCommand::SetTorqueEnable {
-            node_id: nid,
-            enable: true,
-        });
-        match guard_kind {
-            MotionGuardKind::Position => {
-                let _ = self.command_tx.send(WorkerCommand::SetGoalPosition {
-                    node_id: nid,
-                    position: input.target,
-                });
-            }
-            MotionGuardKind::Velocity => {
-                let _ = self.command_tx.send(WorkerCommand::SetGoalVelocity {
-                    node_id: nid,
-                    velocity: input.target,
-                });
-            }
-            MotionGuardKind::Current => {
-                let _ = self.command_tx.send(WorkerCommand::SetGoalCurrent {
-                    node_id: nid,
-                    current: input.target,
-                });
-            }
-            MotionGuardKind::Voltage => {
-                let _ = self.command_tx.send(WorkerCommand::SetGoalVoltage {
-                    node_id: nid,
-                    voltage: input.target,
-                });
-            }
-            _ => {}
+        let is_mb = self.is_multibus_transport();
+        for cmd in build_drive_motion_commands(
+            nid,
+            input.motor_slot,
+            guard_kind,
+            op_mode,
+            input.target,
+            is_mb,
+        ) {
+            let _ = self.command_tx.send(cmd);
         }
 
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "drive_motion",
+            Some(nid),
             format!("Node {nid} mode={mode_low} target={:.3}", input.target),
             true,
         );
@@ -1649,9 +2202,10 @@ impl WorkbenchSession {
                 data,
             });
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "tune_loop",
+            Some(nid),
             format!("Node {nid} wrote {} tuning register(s)", summary.len()),
             true,
         );
@@ -1707,9 +2261,10 @@ impl WorkbenchSession {
         let _ = duration_ms;
 
         let report = analyze_step_samples(nid, step_rad, initial_pos, &samples);
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "run_step_benchmark",
+            Some(nid),
             format!(
                 "Node {nid} step={step_rad:.2}rad rise={:.1}ms settle={:.1}ms os={:.1}%",
                 report.rise_time_ms, report.settling_time_ms, report.overshoot_pct
@@ -1771,7 +2326,28 @@ impl WorkbenchSession {
             .as_ref()
             .map(|t| (t.bus_voltage_v, t.bus_current_a, t.temp_mosfet_c, t.temp_mcu_c))
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
-        decode_board_health(nid, &table, v, a, tm, tmc)
+        if self.is_multibus_transport() {
+            let mb_hw_error = self
+                .read_register(Some(nid), registers::MB_HARDWARE_ERROR_STATUS, 4)
+                .ok()
+                .and_then(|e| e.decoded_u32)
+                .unwrap_or(0);
+            let mb_v = self
+                .read_register(Some(nid), registers::MB_PRESENT_BUS_VOLTAGE, 4)
+                .ok()
+                .and_then(|e| e.decoded_f32)
+                .filter(|val| val.is_finite() && *val > 0.0)
+                .unwrap_or(v);
+            let mb_t = self
+                .read_register(Some(nid), registers::MB_PRESENT_TEMPERATURE, 4)
+                .ok()
+                .and_then(|e| e.decoded_f32)
+                .filter(|val| val.is_finite() && *val > 0.0)
+                .unwrap_or(tmc);
+            decode_board_health_multibus(nid, &table, mb_hw_error, mb_v, a, tm, mb_t)
+        } else {
+            decode_board_health(nid, &table, v, a, tm, tmc)
+        }
     }
 
     pub fn configure_hardware_limits(
@@ -1790,13 +2366,82 @@ impl WorkbenchSession {
                 data,
             });
         }
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "configure_hardware_limits",
+            Some(nid),
             format!("Updated hardware limit registers on node {nid}"),
             true,
         );
         Ok(self.board_health(Some(nid)))
+    }
+
+    pub fn is_multibus_transport(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .map(|st| is_multibus_transport_info(st.transport_info.as_deref()))
+            .unwrap_or(false)
+    }
+
+    fn read_register_bytes(
+        &self,
+        nid: u8,
+        address: u16,
+        length: usize,
+    ) -> Result<Vec<u8>, String> {
+        let len = length.clamp(1, 64);
+        if !self.state.lock().unwrap().connected {
+            return Err(format!(
+                "Cannot read register 0x{address:04X} on node 0x{nid:02X}: not connected"
+            ));
+        }
+        let mut start_gen = self.state.lock().unwrap().reg_read_gen;
+        let _ = self.command_tx.send(WorkerCommand::ReadRegister {
+            node_id: nid,
+            address,
+            len,
+        });
+        let matched_data: Option<Vec<u8>> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut found = None;
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    let st = self.state.lock().unwrap();
+                    if st.reg_read_gen > start_gen {
+                        if let Some((rn, ra, ref bytes)) = st.last_register_read {
+                            if rn == nid && ra == address {
+                                found = Some(bytes.clone());
+                                break;
+                            }
+                        }
+                        start_gen = st.reg_read_gen;
+                    }
+                    drop(st);
+                    thread::sleep(Duration::from_millis(15));
+                }
+                found
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = start_gen;
+                let st = self.state.lock().unwrap();
+                st.last_register_read
+                    .as_ref()
+                    .and_then(|(rn, ra, bytes)| {
+                        if *rn == nid && *ra == address {
+                            Some(bytes.clone())
+                        } else {
+                            None
+                        }
+                    })
+            }
+        };
+
+        matched_data.ok_or_else(|| {
+            format!("Timed out reading register 0x{address:04X} on node 0x{nid:02X}")
+        })
     }
 
     pub fn read_register(
@@ -1805,72 +2450,138 @@ impl WorkbenchSession {
         address: u16,
         length: usize,
     ) -> Result<RegisterViewEntry, String> {
-        let len = length.clamp(1, 64);
         let nid = node_id.unwrap_or_else(|| self.active_node_id());
-        let start_gen = self.state.lock().unwrap().reg_read_gen;
-        let _ = self.command_tx.send(WorkerCommand::ReadRegister {
-            node_id: nid,
+        let data = self.read_register_bytes(nid, address, length)?;
+
+        Ok(format_register_view(
             address,
-            len,
+            &data,
+            self.is_multibus_transport(),
+        ))
+    }
+
+    /// Executes a safety-gated downstream I2C sensor bus passthrough transaction
+    /// over the MultiBus `MB_I2C_PROXY_*` (`0x03D4..=0x03E3`) register window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i2c_proxy(
+        &self,
+        actor: &str,
+        node_id: Option<u8>,
+        cmd: &str,
+        i2c_addr: u8,
+        reg: u8,
+        len: u8,
+        tx_data: Option<&[u8]>,
+    ) -> Result<I2cProxyResult, String> {
+        self.safety.check_write_allowed(actor)?;
+        let (cmd_code, cmd_label) = validate_i2c_proxy_request(cmd, i2c_addr, len, tx_data)?;
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        if !self.state.lock().unwrap().connected {
+            return Err(format!(
+                "Cannot run I2C proxy on node 0x{nid:02X}: not connected"
+            ));
+        }
+
+        // Stage parameters before triggering MB_I2C_PROXY_CMD.
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_I2C_PROXY_ADDR,
+            data: vec![i2c_addr],
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < deadline {
-                if self.state.lock().unwrap().reg_read_gen > start_gen {
-                    break;
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_I2C_PROXY_LEN,
+            data: vec![len],
+        });
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_I2C_PROXY_REG,
+            data: vec![reg],
+        });
+
+        if cmd_code == 2 {
+            if let Some(bytes) = tx_data {
+                let n = (len as usize).min(bytes.len());
+                for (i, chunk) in bytes[..n].chunks(4).enumerate() {
+                    let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+                        node_id: nid,
+                        address: registers::MB_I2C_PROXY_DATA + (i * 4) as u16,
+                        data: chunk.to_vec(),
+                    });
                 }
-                thread::sleep(Duration::from_millis(15));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = start_gen;
 
-        let data = {
-            let st = self.state.lock().unwrap();
-            if let Some((rn, ra, ref bytes)) = st.last_register_read {
-                if rn == nid && ra == address {
-                    bytes.clone()
-                } else {
-                    st.control_tables
-                        .get(&nid)
-                        .and_then(|t| t.get(address as usize..(address as usize + len)))
-                        .map(|s| s.to_vec())
-                        .unwrap_or_else(|| vec![0u8; len])
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_I2C_PROXY_CMD,
+            data: vec![cmd_code],
+        });
+
+        let status: u8 = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let deadline = Instant::now() + Duration::from_millis(400);
+                loop {
+                    thread::sleep(Duration::from_millis(20));
+                    let bytes =
+                        self.read_register_bytes(nid, registers::MB_I2C_PROXY_STATUS, 1)?;
+                    let st = bytes.first().copied().unwrap_or(0xFF);
+                    if st != 1 || Instant::now() >= deadline {
+                        break st;
+                    }
                 }
-            } else {
-                vec![0u8; len]
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let bytes = self.read_register_bytes(nid, registers::MB_I2C_PROXY_STATUS, 1)?;
+                bytes.first().copied().unwrap_or(0xFF)
             }
         };
 
-        let (name, desc) = registers::describe_register(address);
-        let raw_hex = data
+        let mut data = Vec::new();
+        if status == 0 && (cmd_code == 1 || cmd_code == 3) && len > 0 {
+            let total = len as usize;
+            let mut offset = 0usize;
+            while offset < total {
+                let chunk_len = (total - offset).min(4);
+                let chunk = self.read_register_bytes(
+                    nid,
+                    registers::MB_I2C_PROXY_DATA + offset as u16,
+                    chunk_len,
+                )?;
+                data.extend(chunk.into_iter().take(chunk_len));
+                offset += chunk_len;
+            }
+        }
+
+        let status_label = i2c_proxy_status_label(status).to_string();
+        let data_hex = data
             .iter()
             .map(|b| format!("{b:02X}"))
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(RegisterViewEntry {
-            address,
-            address_hex: format!("0x{address:03X}"),
-            name: name.to_string(),
-            description: desc.to_string(),
-            raw_hex,
-            decoded_u8: data.first().copied(),
-            decoded_u16: if data.len() >= 2 {
-                Some(u16::from_le_bytes([data[0], data[1]]))
-            } else {
-                None
-            },
-            decoded_u32: if data.len() >= 4 {
-                Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-            } else {
-                None
-            },
-            decoded_f32: if data.len() >= 4 {
-                Some(f32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-            } else {
-                None
-            },
+
+        self.record_action(
+            actor,
+            "i2c_proxy",
+            Some(nid),
+            format!(
+                "Node {nid} {cmd_label} addr=0x{i2c_addr:02X} reg=0x{reg:02X} len={len} -> {status_label}"
+            ),
+            status == 0,
+        );
+
+        Ok(I2cProxyResult {
+            ok: status == 0,
+            status,
+            status_label,
+            node_id: nid,
+            i2c_addr,
+            reg,
+            cmd: cmd_label.to_string(),
+            data,
+            data_hex,
         })
     }
 
@@ -1885,9 +2596,8 @@ impl WorkbenchSession {
         if data.is_empty() || data.len() > 64 {
             return Err("Register write payload must be 1..=64 bytes".to_string());
         }
-        // Guard REG_TORQUE_ENABLE direct enable writes through SafetySupervisor
-        if address == registers::REG_TORQUE_ENABLE as u16 && data.first().copied().unwrap_or(0) != 0
-        {
+        // Guard direct torque/bridge enable writes through SafetySupervisor
+        if is_enable_register_write(address, &data, self.is_multibus_transport()) {
             self.safety
                 .check_and_lease_motion(actor, MotionGuardKind::Position, None)?;
         }
@@ -1898,13 +2608,63 @@ impl WorkbenchSession {
             address,
             data,
         });
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "write_register",
+            Some(nid),
             format!("Node {nid} 0x{address:03X} ({len} B)"),
             true,
         );
         Ok(())
+    }
+
+    pub fn set_zero_position(
+        &self,
+        actor: &str,
+        node_id: Option<u8>,
+        motor_slot: usize,
+        mode: u8,
+        save_nvm: bool,
+    ) -> Result<String, String> {
+        self.safety.check_write_allowed(actor)?;
+        if motor_slot >= 4 {
+            return Err(format!(
+                "Invalid motor_slot {motor_slot}: must be in 0..=3"
+            ));
+        }
+        let mode_label = match mode {
+            registers::CMD_SET_ZERO_MANUAL => "manual",
+            registers::CMD_SET_ZERO_MIDPOINT => "midpoint",
+            _ => {
+                return Err(format!(
+                    "Invalid set-zero mode {mode}: expected 1 (manual) or 2 (midpoint)"
+                ));
+            }
+        };
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_MOTOR_SELECT,
+            data: vec![motor_slot as u8],
+        });
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_SET_ZERO_CMD,
+            data: vec![mode],
+        });
+        if save_nvm {
+            let _ = self
+                .command_tx
+                .send(WorkerCommand::CommitSector15Nvm { node_id: nid });
+        }
+        self.record_action(
+            actor,
+            "set_zero_position",
+            Some(nid),
+            format!("Node {nid} M{motor_slot} set_zero={mode_label} save_nvm={save_nvm}"),
+            true,
+        );
+        Ok(mode_label.to_string())
     }
 
     pub fn save_nvm(&self, actor: &str, node_id: Option<u8>) -> Result<(), String> {
@@ -1913,8 +2673,13 @@ impl WorkbenchSession {
         let _ = self
             .command_tx
             .send(WorkerCommand::CommitSector15Nvm { node_id: nid });
-        self.safety
-            .record_audit(actor, "save_nvm", format!("Committed NVM on node {nid}"), true);
+        self.record_action(
+            actor,
+            "save_nvm",
+            Some(nid),
+            format!("Committed NVM on node {nid}"),
+            true,
+        );
         Ok(())
     }
 
@@ -1931,9 +2696,10 @@ impl WorkbenchSession {
             address: registers::REG_LED as u16,
             data: vec![u8::from(on)],
         });
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "identify_led",
+            Some(nid),
             format!("Node {nid} LED={}", if on { "ON" } else { "OFF" }),
             true,
         );
@@ -1969,9 +2735,10 @@ impl WorkbenchSession {
             address: addr,
             data: vec![cmd_byte],
         });
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "reboot_node",
+            Some(nid),
             format!("Node {nid} -> {label}"),
             true,
         );
@@ -1984,9 +2751,10 @@ impl WorkbenchSession {
         patch: SafetyPolicyPatch,
     ) -> Result<SafetyStatus, String> {
         let status = self.safety.configure_policy(patch)?;
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "configure_safety_guardrails",
+            None,
             format!(
                 "V<={:.1}V I<={:.1}A W<={:.1}rad/s lease={}s ro={}",
                 status.policy.max_voltage_v,
@@ -2016,16 +2784,30 @@ impl WorkbenchSession {
     }
 
     pub fn emergency_stop(&self, actor: &str, node_id: Option<u8>, reason: &str) -> SafetyStatus {
-        let nid = node_id.unwrap_or_else(|| self.active_node_id());
-        let _ = self.command_tx.send(WorkerCommand::SetTorqueEnable {
-            node_id: nid,
-            enable: false,
-        });
+        let active = self.active_node_id();
+        let node_ids: Vec<u8> = if let Some(nid) = node_id {
+            vec![nid]
+        } else {
+            let mut ids: Vec<u8> = self
+                .state
+                .lock()
+                .map(|st| st.discovered_nodes.iter().map(|n| n.node_id).collect())
+                .unwrap_or_default();
+            if !ids.contains(&active) {
+                ids.push(active);
+            }
+            ids
+        };
+        let log_nid = node_id.unwrap_or(active);
+        let _ = self
+            .command_tx
+            .send(WorkerCommand::EmergencyStopAll { node_ids });
         self.safety.trigger_estop(reason);
-        self.safety.record_audit(
+        self.record_action(
             actor,
             "emergency_stop",
-            format!("E-STOP latched on node {nid}: {reason}"),
+            Some(log_nid),
+            format!("E-STOP latched on node {log_nid}: {reason}"),
             true,
         );
         let status = self.safety.status();
@@ -2043,8 +2825,7 @@ impl WorkbenchSession {
             );
         }
         self.safety.clear_estop();
-        self.safety
-            .record_audit(actor, "clear_estop", "E-STOP latch cleared", true);
+        self.record_action(actor, "clear_estop", None, "E-STOP latch cleared", true);
         let status = self.safety.status();
         if let Ok(mut st) = self.state.lock() {
             st.broadcast(SessionEvent::SafetyChanged(status.clone()));
@@ -2123,5 +2904,153 @@ mod tests {
         assert!(session.set_torque_enable("agent", Some(1), true).is_err());
         assert!(session.clear_estop("agent", false).is_err());
         assert!(!session.clear_estop("agent", true).unwrap().estop_latched);
+    }
+
+    #[test]
+    fn multibus_transport_routing_uses_mb_registers() {
+        assert!(is_multibus_transport_info(Some(
+            "Passthrough: /dev/ttyACM1 (bus 0, addr 0x20)"
+        )));
+        assert!(is_multibus_transport_info(Some("I2C: /dev/i2c-1 addr 0x20")));
+        assert!(is_multibus_transport_info(Some("I3C: /dev/i3c-0 addr 0x20")));
+        assert!(is_multibus_transport_info(Some(
+            "UART Multibus: /dev/ttyUSB0 @ 115200 bps"
+        )));
+        assert!(!is_multibus_transport_info(Some(
+            "Simulation: Virtual Actuator #1"
+        )));
+        assert!(!is_multibus_transport_info(None));
+
+        let vbus = 5.07f32.to_le_bytes();
+        assert_eq!(format_register_view(0x0004, &[0; 4], true).name, "MB_TARGET");
+        assert_eq!(format_register_view(0x000C, &[1], true).name, "MB_ENABLE");
+        assert_eq!(format_register_view(0x0010, &[0], true).name, "MB_CONTROL_MODE");
+        assert_eq!(format_register_view(0x00F0, &[0; 4], true).name, "MB_CURRENT_LIMIT");
+        let vbus_entry = format_register_view(0x0118, &vbus, true);
+        assert_eq!(vbus_entry.name, "MB_BUS_VOLTAGE");
+        assert!((vbus_entry.decoded_f32.unwrap() - 5.07).abs() < 1e-3);
+        assert_eq!(format_register_view(0x0158, &[0], true).name, "MB_MOTOR_SELECT");
+        assert_eq!(format_register_view(0x0208, &[0], true).name, "MB_CALIB_CMD");
+        assert_eq!(format_register_view(0x0258, &[0x22], true).name, "MB_SENSOR0_ADDR");
+        assert_eq!(format_register_view(0x0374, &[0], true).name, "MB_COUPLING_MASK");
+        assert_eq!(format_register_view(0x0378, &[0; 4], true).name, "MB_SENSOR_MAP");
+
+        // Generic control-table mapping stays intact when not MultiBus
+        assert_eq!(format_register_view(0x0004, &[0; 4], false).name, "REG_HARDWARE_UID");
+        assert_eq!(format_register_view(0x0118, &vbus, false).name, "REG_VEL_P_GAIN");
+
+        // SafetySupervisor enable-register guard covers MB_ENABLE & MB_ENABLE_ALL on MultiBus
+        assert!(is_enable_register_write(registers::MB_ENABLE, &[1], true));
+        assert!(is_enable_register_write(registers::MB_ENABLE_ALL, &[1], true));
+        assert!(!is_enable_register_write(registers::MB_ENABLE, &[0], true));
+        assert!(!is_enable_register_write(registers::REG_TORQUE_ENABLE, &[1], true));
+        assert!(is_enable_register_write(registers::REG_TORQUE_ENABLE, &[1], false));
+    }
+
+    #[test]
+    fn drive_motion_commands_route_correctly_for_multibus_vs_control_table() {
+        let mb_cmds = build_drive_motion_commands(
+            0x23,
+            Some(2),
+            MotionGuardKind::Voltage,
+            OperatingMode::OpenLoopVoltage,
+            4.0,
+            true,
+        );
+        assert_eq!(mb_cmds.len(), 3);
+        assert!(matches!(
+            &mb_cmds[0],
+            WorkerCommand::WriteRegister { node_id: 0x23, address, data }
+                if *address == registers::MB_MOTOR_SELECT && data == &[2]
+        ));
+        assert!(matches!(
+            &mb_cmds[1],
+            WorkerCommand::SetGoalVoltage { node_id: 0x23, voltage }
+                if (*voltage - 4.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            &mb_cmds[2],
+            WorkerCommand::SetTorqueEnable { node_id: 0x23, enable: true }
+        ));
+
+        let ct_cmds = build_drive_motion_commands(
+            1,
+            None,
+            MotionGuardKind::Position,
+            OperatingMode::Position,
+            1.5,
+            false,
+        );
+        assert_eq!(ct_cmds.len(), 3);
+        assert!(matches!(
+            &ct_cmds[0],
+            WorkerCommand::WriteRegister { node_id: 1, address, data }
+                if *address == registers::REG_OPERATING_MODE && data == &[OperatingMode::Position as u8]
+        ));
+        assert!(matches!(
+            &ct_cmds[1],
+            WorkerCommand::SetGoalPosition { node_id: 1, position }
+                if (*position - 1.5).abs() < 1e-6
+        ));
+        assert!(matches!(
+            &ct_cmds[2],
+            WorkerCommand::SetTorqueEnable { node_id: 1, enable: true }
+        ));
+    }
+
+    #[test]
+    fn i2c_proxy_validates_inputs_and_maps_status_labels() {
+        assert_eq!(i2c_proxy_status_label(0), "ok");
+        assert_eq!(i2c_proxy_status_label(1), "busy");
+        assert_eq!(i2c_proxy_status_label(2), "bus_err");
+        assert_eq!(i2c_proxy_status_label(3), "unsupported_bus");
+        assert_eq!(i2c_proxy_status_label(4), "motors_armed");
+        assert_eq!(i2c_proxy_status_label(99), "unknown");
+
+        assert_eq!(
+            validate_i2c_proxy_request("transfer", 0x22, 1, None).unwrap(),
+            (1, "transfer")
+        );
+        assert_eq!(
+            validate_i2c_proxy_request("write_read", 0x08, 8, None).unwrap(),
+            (1, "transfer")
+        );
+        assert_eq!(
+            validate_i2c_proxy_request("write", 0x7F, 2, Some(&[0xAA, 0x55])).unwrap(),
+            (2, "write")
+        );
+        assert_eq!(
+            validate_i2c_proxy_request("read", 0x36, 4, None).unwrap(),
+            (3, "read")
+        );
+
+        assert!(validate_i2c_proxy_request("transfer", 0x07, 1, None).is_err());
+        assert!(validate_i2c_proxy_request("transfer", 0x80, 1, None).is_err());
+        assert!(validate_i2c_proxy_request("read", 0x22, 9, None).is_err());
+        assert!(validate_i2c_proxy_request("bogus", 0x22, 1, None).is_err());
+        assert!(validate_i2c_proxy_request("write", 0x22, 4, Some(&[0x01, 0x02])).is_err());
+    }
+
+    #[test]
+    fn set_zero_position_validates_slot_and_mode() {
+        let session = WorkbenchSession::new(SessionConfig::default());
+        assert!(session
+            .set_zero_position("test", Some(1), 0, registers::CMD_SET_ZERO_MANUAL, false)
+            .is_ok());
+        assert_eq!(
+            session
+                .set_zero_position("test", Some(1), 1, registers::CMD_SET_ZERO_MIDPOINT, true)
+                .unwrap(),
+            "midpoint"
+        );
+        assert!(session
+            .set_zero_position("test", Some(1), 4, registers::CMD_SET_ZERO_MANUAL, false)
+            .is_err());
+        assert!(session
+            .set_zero_position("test", Some(1), 0, registers::CMD_SET_ZERO_NONE, false)
+            .is_err());
+        assert!(session
+            .set_zero_position("test", Some(1), 0, 99, false)
+            .is_err());
     }
 }

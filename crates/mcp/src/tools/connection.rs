@@ -24,7 +24,7 @@ pub fn tools() -> Vec<McpTool> {
                 "properties": {
                     "transport": {
                         "type": "string",
-                        "enum": ["simulated", "serial", "serial-multibus", "i2c", "i3c", "can", "probe-rs"]
+                        "enum": ["simulated", "serial", "serial-multibus", "passthrough", "rocky", "i2c", "i3c", "can", "probe-rs"]
                     },
                     "device": { "type": "string", "description": "Serial port, I2C/I3C bus path, CAN interface, or chip name" },
                     "baud": { "type": "integer", "description": "Baud rate for serial/multibus (default 115200) or bitrate for CAN (default 1000000)" },
@@ -114,6 +114,15 @@ pub fn dispatch(
                         baud: args.get("baud").and_then(|v| v.as_u64()).unwrap_or(115_200) as u32,
                     }
                 }
+                "passthrough" | "rocky" => TransportConfig::Passthrough {
+                    endpoint: if device.is_empty() {
+                        "/dev/ttyACM1".to_string()
+                    } else {
+                        device.to_string()
+                    },
+                    bus_id: args.get("bus_id").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                    address: args.get("address").and_then(|v| v.as_u64()).unwrap_or(0x20) as u8,
+                },
                 "i2c" => TransportConfig::I2c {
                     bus: if device.is_empty() {
                         "/dev/i2c-1".to_string()

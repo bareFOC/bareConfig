@@ -1,68 +1,71 @@
-//! Solar Icons (Bold) Vector Catalog & Loader.
+//! Phosphor Icons (`Fill` variant) loader and lookup helpers.
 //!
-//! Embeds resolution-independent Solar Icons in solid `Bold` style matching
-//! DaisyUI `lofi` (Light) and `black` (Dark) monochromatic palettes with zero emojis.
+//! Uses `egui-phosphor` font glyphs directly so zero custom SVG files need to be
+//! maintained, icons inherit text color/DPI scaling automatically, and buttons
+//! render with zero image-loader overhead.
 
-use std::sync::OnceLock;
-use craft_ui::icons::{SvgIconSet, SvgStyle};
-use egui::{Color32, Image, ImageSource, Response, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Rect, Response, RichText, Ui, Vec2};
+use egui_phosphor::variants::fill as ph;
 
-pub const ICONS: &[(&str, &[u8])] = &[
-    ("cpu", include_bytes!("assets/icons/cpu.svg")),
-    ("bolt", include_bytes!("assets/icons/bolt.svg")),
-    ("danger-circle", include_bytes!("assets/icons/danger-circle.svg")),
-    ("check-circle", include_bytes!("assets/icons/check-circle.svg")),
-    ("chart-square", include_bytes!("assets/icons/chart-square.svg")),
-    ("tuning-square", include_bytes!("assets/icons/tuning-square.svg")),
-    ("compass", include_bytes!("assets/icons/compass.svg")),
-    ("clipboard-list", include_bytes!("assets/icons/clipboard-list.svg")),
-    ("code", include_bytes!("assets/icons/code.svg")),
-    ("link", include_bytes!("assets/icons/link.svg")),
-    ("document-text", include_bytes!("assets/icons/document-text.svg")),
-    ("folder", include_bytes!("assets/icons/folder.svg")),
-    ("add-circle", include_bytes!("assets/icons/add-circle.svg")),
-    ("copy", include_bytes!("assets/icons/copy.svg")),
-    ("server", include_bytes!("assets/icons/server.svg")),
-    ("shield-check", include_bytes!("assets/icons/shield-check.svg")),
-    ("play", include_bytes!("assets/icons/play.svg")),
-    ("stop", include_bytes!("assets/icons/stop.svg")),
-    ("refresh", include_bytes!("assets/icons/refresh.svg")),
-    ("settings", include_bytes!("assets/icons/settings.svg")),
-    ("sun", include_bytes!("assets/icons/sun.svg")),
-    ("moon", include_bytes!("assets/icons/moon.svg")),
-    ("github", include_bytes!("assets/icons/github.svg")),
-    ("monitor", include_bytes!("assets/icons/monitor.svg")),
-];
-
-static ICON_SET: OnceLock<SvgIconSet> = OnceLock::new();
-
-/// Returns the global static SvgIconSet.
-pub fn icon_set() -> &'static SvgIconSet {
-    ICON_SET.get_or_init(|| {
-        let style = SvgStyle {
-            current_color: "white",
-            stroke_width: None,
-        };
-        SvgIconSet::new(ICONS, style, "bytes://bareconfig/icons/", "cpu")
-    })
-}
-
-/// Retrieve the ImageSource for the named icon.
-pub fn icon(name: &str) -> ImageSource<'static> {
-    icon_set().source(name)
-}
-
-/// Register the egui_extras SVG loader on the given egui context.
+/// Register Phosphor Fill icon font with the given `egui::Context`.
 pub fn install_loaders(ctx: &egui::Context) {
-    egui_extras::install_image_loaders(ctx);
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    ctx.set_fonts(fonts);
 }
 
-/// Render a standalone Solar Icon with custom size and tint.
+/// Map a logical bareConfig icon name to its Phosphor Fill glyph.
+pub fn glyph(name: &str) -> &'static str {
+    match name {
+        "cpu" => ph::CPU,
+        "bolt" => ph::LIGHTNING,
+        "danger-circle" => ph::WARNING_CIRCLE,
+        "check-circle" => ph::CHECK_CIRCLE,
+        "chart-square" => ph::CHART_BAR,
+        "tuning-square" | "sliders" => ph::SLIDERS_HORIZONTAL,
+        "compass" => ph::COMPASS,
+        "clipboard-list" => ph::CLIPBOARD_TEXT,
+        "code" => ph::CODE,
+        "link" => ph::LINK,
+        "document-text" => ph::FILE_TEXT,
+        "folder" => ph::FOLDER,
+        "add-circle" => ph::PLUS_CIRCLE,
+        "copy" => ph::COPY,
+        "server" => ph::HARD_DRIVES,
+        "shield-check" => ph::SHIELD_CHECK,
+        "play" => ph::PLAY,
+        "stop" => ph::STOP,
+        "refresh" => ph::ARROWS_CLOCKWISE,
+        "settings" => ph::GEAR,
+        "sun" => ph::SUN,
+        "moon" => ph::MOON,
+        "github" => ph::GITHUB_LOGO,
+        "monitor" => ph::MONITOR,
+        "skull" => ph::SKULL,
+        "robot" => ph::ROBOT,
+        _ => ph::CPU,
+    }
+}
+
+/// Build a `RichText` containing the named Phosphor Fill glyph.
+pub fn icon_text(name: &str, size: f32, color: Color32) -> RichText {
+    RichText::new(glyph(name)).size(size).color(color)
+}
+
+/// Render a standalone Phosphor Fill icon with custom size and tint.
 pub fn render_icon(ui: &mut Ui, name: &str, size: f32, tint: Color32) -> Response {
-    let img = Image::new(icon(name))
-        .fit_to_exact_size(Vec2::splat(size))
-        .tint(tint);
-    ui.add(img)
+    ui.label(icon_text(name, size, tint))
+}
+
+/// Paint a Phosphor Fill icon centered inside `rect`.
+pub fn paint_icon(ui: &Ui, name: &str, rect: Rect, size: f32, tint: Color32) {
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph(name),
+        FontId::proportional(size),
+        tint,
+    );
 }
 
 /// Render an inline icon alongside text in a button or label.
@@ -82,47 +85,47 @@ pub fn icon_text_ui(
     .inner
 }
 
+/// Helper to create a compact square icon-only button.
+pub fn icon_button(name: &str, size: f32, tint: Color32) -> egui::Button<'static> {
+    egui::Button::new(icon_text(name, size, tint)).min_size(Vec2::splat(28.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_solar_icons_catalog() {
-        let set = icon_set();
-        assert!(set.contains("cpu"));
-        assert!(set.contains("bolt"));
-        assert!(set.contains("danger-circle"));
-        assert!(set.contains("check-circle"));
-        assert!(set.contains("chart-square"));
-        assert!(set.contains("tuning-square"));
-        assert!(set.contains("compass"));
-        assert!(set.contains("clipboard-list"));
-        assert!(set.contains("code"));
-        assert!(set.contains("link"));
-        assert!(set.contains("document-text"));
-        assert!(set.contains("folder"));
-        assert!(set.contains("add-circle"));
-        assert!(set.contains("copy"));
-        assert!(set.contains("server"));
-        assert!(set.contains("shield-check"));
-        assert!(set.contains("play"));
-        assert!(set.contains("stop"));
-        assert!(set.contains("refresh"));
-        assert!(set.contains("settings"));
-        assert!(set.contains("sun"));
-        assert!(set.contains("moon"));
-    }
-
-    #[test]
-    fn test_canonical_and_source() {
-        let set = icon_set();
-        assert_eq!(set.canonical_name("cpu"), Some("cpu"));
-        let src = icon("cpu");
-        match src {
-            ImageSource::Bytes { uri, .. } => {
-                assert_eq!(uri.as_ref(), "bytes://bareconfig/icons/cpu.svg");
-            }
-            _ => panic!("Expected ImageSource::Bytes"),
+    fn test_phosphor_icons_mapping() {
+        for name in [
+            "cpu",
+            "bolt",
+            "danger-circle",
+            "check-circle",
+            "chart-square",
+            "tuning-square",
+            "sliders",
+            "compass",
+            "clipboard-list",
+            "code",
+            "link",
+            "document-text",
+            "folder",
+            "add-circle",
+            "copy",
+            "server",
+            "shield-check",
+            "play",
+            "stop",
+            "refresh",
+            "settings",
+            "sun",
+            "moon",
+            "github",
+            "monitor",
+            "skull",
+            "robot",
+        ] {
+            assert!(!glyph(name).is_empty(), "empty glyph for {name}");
         }
     }
 }
