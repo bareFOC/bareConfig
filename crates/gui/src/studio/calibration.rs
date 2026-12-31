@@ -2508,12 +2508,12 @@ pub fn render_sensors_setup(
                         worker.send(WorkerCommand::WriteRegister {
                             node_id,
                             address: registers::MB_SENSOR0_TYPE + (slot as u16) * 4,
-                            data: 2u32.to_le_bytes().to_vec(),
+                            data: vec![2],
                         });
                         worker.send(WorkerCommand::WriteRegister {
                             node_id,
                             address: registers::MB_SENSOR0_BUS_ADDR + (slot as u16) * 4,
-                            data: (addr as u32).to_le_bytes().to_vec(),
+                            data: vec![addr],
                         });
                         if let Some(s) = state.sensors.get_mut(slot) {
                             s.sensor_type_id = 2;
@@ -2937,12 +2937,12 @@ pub fn render_hardware_setup(
                         worker.send(WorkerCommand::WriteRegister {
                             node_id,
                             address: registers::MB_SENSOR0_TYPE + (slot as u16) * 4,
-                            data: 2u32.to_le_bytes().to_vec(),
+                            data: vec![2],
                         });
                         worker.send(WorkerCommand::WriteRegister {
                             node_id,
                             address: registers::MB_SENSOR0_BUS_ADDR + (slot as u16) * 4,
-                            data: (addr as u32).to_le_bytes().to_vec(),
+                            data: vec![addr],
                         });
                         if let Some(s) = state.sensors.get_mut(slot) {
                             s.sensor_type_id = 2;

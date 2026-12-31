@@ -2936,7 +2936,7 @@ mod tests {
         assert_eq!(format_register_view(0x0378, &[0; 4], true).name, "MB_SENSOR_MAP");
 
         // Generic control-table mapping stays intact when not MultiBus
-        assert_eq!(format_register_view(0x0004, &[0; 4], false).name, "REG_HARDWARE_UID");
+        assert_eq!(format_register_view(registers::REG_HARDWARE_UID, &[0; 4], false).name, "REG_HARDWARE_UID");
         assert_eq!(format_register_view(0x0118, &vbus, false).name, "REG_VEL_P_GAIN");
 
         // SafetySupervisor enable-register guard covers MB_ENABLE & MB_ENABLE_ALL on MultiBus

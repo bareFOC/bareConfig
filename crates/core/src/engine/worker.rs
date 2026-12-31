@@ -6092,7 +6092,6 @@ pub fn apply_runtime_profile_from_ini(
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VELOCITY_LIMIT, &profile.defaults.velocity_limit.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_P_GAIN, &profile.defaults.pid_velocity_p.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_I_GAIN, &profile.defaults.pid_velocity_i.to_le_bytes())?;
-    patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_VEL_D_GAIN, &profile.defaults.pid_velocity_d.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_P_GAIN, &profile.defaults.pid_angle_p.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_I_GAIN, &profile.defaults.pid_angle_i.to_le_bytes())?;
     patch_block_bytes(&mut limits_block, registers::BURST_BLOCK_LIMITS_GAINS, registers::REG_POS_D_GAIN, &profile.defaults.pid_angle_d.to_le_bytes())?;
@@ -6124,6 +6123,16 @@ pub fn apply_runtime_profile_from_ini(
             }
         }
     }
+
+    // `REG_VEL_D_GAIN` lives in extended non-overlapping space (0x320..0x324)
+    // outside `BURST_BLOCK_LIMITS_GAINS`, so write it per-register before apply.
+    write_bytes_to_target(
+        client,
+        sim_table,
+        node_id,
+        registers::REG_VEL_D_GAIN,
+        &profile.defaults.pid_velocity_d.to_le_bytes(),
+    )?;
 
     // Three burst writes, then the atomic apply trigger.
     write_bytes_to_target(
