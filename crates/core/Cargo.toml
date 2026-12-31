@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Shared transport, worker and board-discovery layer for bareConfig"
 
 [dependencies]
+barefoc-core.workspace = true
 barefoc-master.workspace = true
 bareboot-client.workspace = true
 bareboot-engine.workspace = true

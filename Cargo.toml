@@ -63,6 +63,7 @@ bareboot-protocol = { path = "../bareBoot/crates/bareboot-protocol" }
 bareboot-engine = { path = "../bareBoot/crates/bareboot-engine" }
 bare-bsp = { path = "../bare-bsp", features = ["foc"] }
 bare-commons = { path = "../bare-commons" }
+barefoc-core = { path = "../barefoc-core", default-features = false }
 barefoc-master = { path = "../barefoc-master" }
 barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false }
 barefoc-registers = { path = "../barefoc-registers" }

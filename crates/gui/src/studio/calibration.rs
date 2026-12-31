@@ -623,8 +623,12 @@ pub struct CalibrationState {
     pub host_calib_probe_v: f32,
     pub host_calib_motor_b: u8,
     pub host_calib_sensor_slot: u8,
+    pub host_calib_lut_min_deg: f32,
+    pub host_calib_lut_max_deg: f32,
+    pub host_calib_lut_knots: u8,
     pub host_calib_busy: bool,
     pub host_calib_pending_1dof: bool,
+    pub host_calib_pending_1dof_lut: bool,
     pub host_calib_pending_2dof: bool,
     pub host_calib_status: String,
     pub host_calib_result_rx: Option<std::sync::mpsc::Receiver<String>>,
@@ -730,8 +734,12 @@ impl Default for CalibrationState {
             host_calib_probe_v: 7.0,
             host_calib_motor_b: 2,
             host_calib_sensor_slot: 0,
+            host_calib_lut_min_deg: -60.0,
+            host_calib_lut_max_deg: 60.0,
+            host_calib_lut_knots: 9,
             host_calib_busy: false,
             host_calib_pending_1dof: false,
+            host_calib_pending_1dof_lut: false,
             host_calib_pending_2dof: false,
             host_calib_status: "Ready — pure voltage + angle sensor sweep (no current limit)."
                 .to_string(),
@@ -5382,6 +5390,54 @@ fn render_sensor_lut_section(
                         "Starting 2-DOF sweep on (M{motor_slot}, M{}) / S{} at {:.1} V…",
                         state.host_calib_motor_b,
                         state.host_calib_sensor_slot,
+                        state.host_calib_probe_v
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("1-DOF LUT Sweep:")
+                        .size(11.0)
+                        .color(text_muted),
+                );
+                ui.label(RichText::new("Min (°)").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_lut_min_deg)
+                        .range(-360.0..=360.0)
+                        .speed(1.0)
+                        .fixed_decimals(1),
+                );
+                ui.label(RichText::new("Max (°)").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_lut_max_deg)
+                        .range(-360.0..=360.0)
+                        .speed(1.0)
+                        .fixed_decimals(1),
+                );
+                ui.label(RichText::new("Knots").size(10.5).color(text_muted));
+                ui.add_enabled(
+                    !state.host_calib_busy,
+                    egui::DragValue::new(&mut state.host_calib_lut_knots)
+                        .range(5..=16)
+                        .speed(0.2),
+                );
+                if ui
+                    .add_enabled(
+                        !state.host_calib_busy,
+                        egui::Button::new(RichText::new("Auto 1-DOF LUT Sweep").size(11.0)),
+                    )
+                    .on_hover_text("Time-based constant-voltage forward/reverse sweep to fit, upload, and enable a 5..=16 knot SensorLut1D")
+                    .clicked()
+                {
+                    state.host_calib_pending_1dof_lut = true;
+                    state.host_calib_status = format!(
+                        "Starting 1-DOF LUT sweep on M{motor_slot} [{:.1}°, {:.1}°], {} knots at {:.1} V…",
+                        state.host_calib_lut_min_deg,
+                        state.host_calib_lut_max_deg,
+                        state.host_calib_lut_knots,
                         state.host_calib_probe_v
                     );
                 }

@@ -1219,6 +1219,46 @@ impl App for BareconfigApp {
                         };
                         let _ = tx.send(msg);
                     });
+                } else if self.studio.calibration.host_calib_pending_1dof_lut {
+                    self.studio.calibration.host_calib_pending_1dof_lut = false;
+                    self.studio.calibration.host_calib_busy = true;
+                    let session = self.session.clone();
+                    let cfg = bareconfig_core::services::HostCalib1DLutConfig {
+                        node_id: Some(self.studio.calibration.active_node_id),
+                        motor_slot: self.studio.calibration.selected_motor_slot as u8,
+                        probe_voltage_v: self.studio.calibration.host_calib_probe_v,
+                        mech_min_deg: self.studio.calibration.host_calib_lut_min_deg,
+                        mech_max_deg: self.studio.calibration.host_calib_lut_max_deg,
+                        knot_count: self.studio.calibration.host_calib_lut_knots as usize,
+                        ..Default::default()
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.studio.calibration.host_calib_result_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let rep = bareconfig_core::services::run_host_calib_1dof_lut(&session, "gui", &cfg);
+                        let msg = if rep.valid {
+                            format!(
+                                "1-DOF LUT OK (M{}): {} knots [{:.1}°, {:.1}°], hyst={:.3} rad, rev={}, wraps={}, uploaded={}, enabled={}, nvm={}",
+                                rep.motor_slot,
+                                rep.knot_count,
+                                rep.mech_min_deg,
+                                rep.mech_max_deg,
+                                rep.max_hysteresis_rad.unwrap_or(0.0),
+                                rep.reversed_polarity,
+                                rep.wrap_jumps_unwrapped,
+                                rep.lut_uploaded,
+                                rep.lut_enabled,
+                                rep.nvm_saved
+                            )
+                        } else {
+                            format!(
+                                "1-DOF LUT FAILED (M{}): {}",
+                                rep.motor_slot,
+                                rep.error.unwrap_or_else(|| "unknown error".to_string())
+                            )
+                        };
+                        let _ = tx.send(msg);
+                    });
                 } else if self.studio.calibration.host_calib_pending_2dof {
                     self.studio.calibration.host_calib_pending_2dof = false;
                     self.studio.calibration.host_calib_busy = true;

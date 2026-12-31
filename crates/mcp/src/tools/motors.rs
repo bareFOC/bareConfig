@@ -1,8 +1,8 @@
 //! Logical Motor Bank (`DriverResourcePool`) and Sensor Port MCP tools.
 
 use bareconfig_core::services::{
-    run_host_calib_1dof, run_host_calib_2dof, HostCalib1DConfig, HostCalib2DConfig,
-    MotorUpdatePatch, SensorBusPatch, WorkbenchSession,
+    run_host_calib_1dof, run_host_calib_1dof_lut, run_host_calib_2dof, HostCalib1DConfig,
+    HostCalib1DLutConfig, HostCalib2DConfig, MotorUpdatePatch, SensorBusPatch, WorkbenchSession,
 };
 use serde_json::{json, Value};
 
@@ -151,6 +151,38 @@ pub fn tools() -> Vec<McpTool> {
                     "save_nvm": { "type": "boolean", "default": true }
                 },
                 "required": ["motor_slot"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_host_calibrate_1dof_lut".to_string(),
+            description: "Run host-driven time-based constant-voltage 1-DOF sweep to fit, upload, and enable a 5..=16 knot SensorLut1D. Clears existing LUT, widens soft limits during sweep, disarms immediately before fitting, verifies LEN/FLAGS, and optionally applies soft limits and saves NVM.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "motor_slot": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                    "probe_voltage_v": { "type": "number", "minimum": 0.5, "maximum": 24.0, "default": 7.0 },
+                    "mech_min_deg": { "type": "number", "default": -60.0 },
+                    "mech_max_deg": { "type": "number", "default": 60.0 },
+                    "knot_count": { "type": "integer", "minimum": 5, "maximum": 16, "default": 9 },
+                    "stall_delta_rad": { "type": "number", "default": 0.03 },
+                    "stall_hold_ms": { "type": "integer", "default": 450 },
+                    "min_travel_ms": { "type": "integer", "default": 500 },
+                    "min_active_travel_ms": { "type": "integer", "default": 150 },
+                    "max_seek_ms": { "type": "integer", "default": 6000 },
+                    "poll_interval_ms": { "type": "integer", "default": 35 },
+                    "settle_ms": { "type": "integer", "default": 150 },
+                    "breakaway_delta_rad": { "type": "number", "default": 0.03 },
+                    "min_span_deg": { "type": "number", "default": 15.0 },
+                    "max_span_deg": { "type": "number", "default": 360.0 },
+                    "max_leg_asymmetry_rad": { "type": "number", "default": 0.25 },
+                    "max_hysteresis_rad": { "type": "number", "default": 0.35 },
+                    "reversal_tol_rad": { "type": "number", "default": 0.08 },
+                    "min_bus_voltage_v": { "type": "number", "default": 5.0 },
+                    "apply_limits": { "type": "boolean", "default": true },
+                    "save_nvm": { "type": "boolean", "default": true }
+                },
+                "required": ["motor_slot", "mech_min_deg", "mech_max_deg"]
             }),
         },
         McpTool {
@@ -502,6 +534,123 @@ pub fn dispatch(
                 Some(ToolCallResult::err_json(
                     "HOST_CALIB_1DOF_FAILED",
                     report.error.clone().unwrap_or_else(|| "1-DOF sweep failed".to_string()),
+                    Some(json!({ "report": report })),
+                ))
+            }
+        }
+        "bareconfig_host_calibrate_1dof_lut" => {
+            let defaults = HostCalib1DLutConfig::default();
+            let cfg = HostCalib1DLutConfig {
+                node_id,
+                motor_slot: args
+                    .get("motor_slot")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.motor_slot as u64) as u8,
+                probe_voltage_v: args
+                    .get("probe_voltage_v")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.probe_voltage_v),
+                mech_min_deg: args
+                    .get("mech_min_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.mech_min_deg),
+                mech_max_deg: args
+                    .get("mech_max_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.mech_max_deg),
+                knot_count: args
+                    .get("knot_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.knot_count as u64) as usize,
+                stall_delta_rad: args
+                    .get("stall_delta_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.stall_delta_rad),
+                stall_hold_ms: args
+                    .get("stall_hold_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.stall_hold_ms),
+                min_travel_ms: args
+                    .get("min_travel_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.min_travel_ms),
+                min_active_travel_ms: args
+                    .get("min_active_travel_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.min_active_travel_ms),
+                max_seek_ms: args
+                    .get("max_seek_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.max_seek_ms),
+                poll_interval_ms: args
+                    .get("poll_interval_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.poll_interval_ms),
+                settle_ms: args
+                    .get("settle_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(defaults.settle_ms),
+                breakaway_delta_rad: args
+                    .get("breakaway_delta_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.breakaway_delta_rad),
+                min_span_deg: args
+                    .get("min_span_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.min_span_deg),
+                max_span_deg: args
+                    .get("max_span_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.max_span_deg),
+                max_leg_asymmetry_rad: args
+                    .get("max_leg_asymmetry_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.max_leg_asymmetry_rad),
+                max_hysteresis_rad: args
+                    .get("max_hysteresis_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.max_hysteresis_rad),
+                reversal_tol_rad: args
+                    .get("reversal_tol_rad")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.reversal_tol_rad),
+                min_bus_voltage_v: args
+                    .get("min_bus_voltage_v")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(defaults.min_bus_voltage_v),
+                apply_limits: args
+                    .get("apply_limits")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(defaults.apply_limits),
+                save_nvm: args
+                    .get("save_nvm")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(defaults.save_nvm),
+            };
+            let report = run_host_calib_1dof_lut(session, actor, &cfg);
+            if report.valid {
+                Some(ToolCallResult::ok_json(&json!({
+                    "ok": true,
+                    "report": report,
+                })))
+            } else {
+                Some(ToolCallResult::err_json(
+                    "HOST_CALIB_1DOF_LUT_FAILED",
+                    report
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "1-DOF LUT sweep failed".to_string()),
                     Some(json!({ "report": report })),
                 ))
             }

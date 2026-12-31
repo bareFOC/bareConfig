@@ -20,8 +20,9 @@ pub use health::{
 };
 pub use host_calib::{
     compass_2dof_vectors, evaluate_1dof_span, evaluate_2dof_envelope, run_host_calib_1dof,
-    run_host_calib_2dof, HostCalib1DConfig, HostCalib1DReport, HostCalib2DConfig,
-    HostCalib2DPoint, HostCalib2DReport,
+    run_host_calib_1dof_lut, run_host_calib_2dof, trim_sweep_leg, validate_1dof_lut_config,
+    HostCalib1DConfig, HostCalib1DLutConfig, HostCalib1DLutReport, HostCalib1DReport,
+    HostCalib2DConfig, HostCalib2DPoint, HostCalib2DReport,
 };
 pub use joints::{
     coupling_mask_for_pair, first_coupled_motor_slot, JointConfigInput, JointDefinition, JointKind,
