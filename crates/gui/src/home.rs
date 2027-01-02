@@ -112,6 +112,9 @@ pub struct HomeState {
     pub can_bitrate: u32,
     pub probe_chip: String,
     pub probe_selector: String,
+    pub wifi_endpoint: String,
+    pub passthrough_bus_id: u8,
+    pub passthrough_baud: u32,
 
     /// Expansion state for `[Serial, I2C, I3C, CAN, ProbeRs]` inside the Other Transports drawer.
     pub expanded_transports: [bool; 6],
@@ -163,6 +166,9 @@ impl Default for HomeState {
             can_bitrate: 1_000_000,
             probe_chip: "STM32H503KBUx".to_string(),
             probe_selector: String::new(),
+            wifi_endpoint: bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
+            passthrough_bus_id: 0x00,
+            passthrough_baud: 1_000_000,
             expanded_transports: [true, false, false, false, false, false],
             show_other_transports: false,
             show_manual_serial: false,
@@ -1072,20 +1078,50 @@ max_velocity_rad: 200.0
                 });
             }
             AdapterKind::WifiUdp => {
+                let is_uart_bus = (0x10..=0x1F).contains(&self.passthrough_bus_id);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Endpoint: {}",
-                            bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT
-                        ))
-                        .size(12.0)
-                        .color(text_muted),
+                    ui.label(RichText::new("Endpoint").size(12.0).color(text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wifi_endpoint)
+                            .hint_text(bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT)
+                            .desired_width(185.0),
                     );
+                    ui.label(RichText::new("Bus").size(12.0).color(text_muted));
+                    let bus_label = match self.passthrough_bus_id {
+                        0x00 => "I2C0 (0x00)",
+                        0x10 => "UART0 (0x10)",
+                        0x11 => "RS-485 (0x11)",
+                        0x12 => "Single-Wire (0x12)",
+                        _ => "Custom",
+                    };
+                    egui::ComboBox::from_id_salt("home_wifi_passthrough_bus")
+                        .selected_text(bus_label)
+                        .width(132.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.passthrough_bus_id, 0x00, "I2C0 (0x00)");
+                            ui.selectable_value(&mut self.passthrough_bus_id, 0x10, "UART0 (0x10)");
+                            ui.selectable_value(&mut self.passthrough_bus_id, 0x11, "RS-485 (0x11)");
+                            ui.selectable_value(&mut self.passthrough_bus_id, 0x12, "Single-Wire (0x12)");
+                        });
+                    if is_uart_bus {
+                        egui::ComboBox::from_id_salt("home_wifi_passthrough_baud")
+                            .selected_text(format!("{} baud", self.passthrough_baud))
+                            .width(114.0)
+                            .show_ui(ui, |ui| {
+                                for b in [115_200u32, 250_000, 500_000, 1_000_000, 2_000_000] {
+                                    ui.selectable_value(&mut self.passthrough_baud, b, format!("{b} baud"));
+                                }
+                            });
+                    }
                     if ui_kit::compact_button(ui, theme, "Connect", false).clicked() {
                         action = Some(HomeAction::Connect {
                             transport: 6,
-                            port: bareconfig_core::engine::transports::DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
-                            baud: self.selected_baud,
+                            port: self.wifi_endpoint.clone(),
+                            baud: if is_uart_bus {
+                                self.passthrough_baud
+                            } else {
+                                self.selected_baud
+                            },
                             i2c_addr: self.i2c_addr,
                             can_bitrate: self.can_bitrate,
                             probe_chip: self.probe_chip.clone(),

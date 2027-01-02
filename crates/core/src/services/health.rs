@@ -271,23 +271,22 @@ pub fn decode_board_health(
     )
 }
 
-/// Decode board health over MultiBus using the live `MB_HARDWARE_ERROR_STATUS` (`0x0114`) u32
+/// Decode board health over MultiBus using the live `MB_HARDWARE_ERROR_STATUS` (`0x0114`) u16
 /// instead of legacy `REG_HARDWARE_ERROR_STATUS*` offsets.
 pub fn decode_board_health_multibus(
     node_id: u8,
     table: &[u8],
-    mb_hw_error: u32,
+    mb_hw_error: u16,
     live_bus_v: f32,
     live_bus_a: f32,
     live_temp_mosfet_c: f32,
     live_temp_mcu_c: f32,
 ) -> BoardHealthSnapshot {
-    let error_mask = (mb_hw_error & 0xFFFF) as u16;
     decode_board_health_with_errors(
         node_id,
         table,
-        error_mask,
         mb_hw_error,
+        0,
         live_bus_v,
         live_bus_a,
         live_temp_mosfet_c,
@@ -415,14 +414,16 @@ mod tests {
         let mb_fault = decode_board_health_multibus(
             0x26,
             &table,
-            registers::ERR_EXT_STALL_DETECTED,
+            registers::error_flags::OVERCURRENT,
             24.0,
             0.0,
             30.0,
             32.0,
         );
         assert!(!mb_fault.nominal);
+        assert_eq!(mb_fault.error_mask, registers::error_flags::OVERCURRENT);
+        assert_eq!(mb_fault.ext_error_mask, 0);
         assert_eq!(mb_fault.active_faults.len(), 1);
-        assert_eq!(mb_fault.active_faults[0].code, "EXT_STALL_DETECTED");
+        assert_eq!(mb_fault.active_faults[0].code, "OVERCURRENT");
     }
 }

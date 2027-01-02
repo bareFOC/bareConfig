@@ -17,6 +17,7 @@ pub enum FlashBackend {
     I2c,
     Can,
     Passthrough,
+    HostOta,
     Memory,
 }
 
@@ -29,9 +30,10 @@ impl FlashBackend {
             "i2c" => Ok(Self::I2c),
             "can" | "socketcan" => Ok(Self::Can),
             "passthrough" | "udp" => Ok(Self::Passthrough),
+            "host-ota" | "host_ota" | "ota" => Ok(Self::HostOta),
             "memory" | "in-memory" | "sim" | "simulated" => Ok(Self::Memory),
             other => Err(format!(
-                "Unsupported flash backend '{other}'. Expected probe-rs, serial-multibus, serial, i2c, can, passthrough, or memory"
+                "Unsupported flash backend '{other}'. Expected probe-rs, serial-multibus, serial, i2c, can, passthrough, host-ota, or memory"
             )),
         }
     }
@@ -47,6 +49,7 @@ pub struct FlashRequest {
     pub dry_run: bool,
     pub is_bootloader: bool,
     pub device: Option<String>,
+    pub bus_id: Option<u8>,
     pub baud: u32,
     pub address: Option<u8>,
     pub can_node_id: Option<u32>,
@@ -159,20 +162,37 @@ pub fn execute_flash(req: &FlashRequest) -> Result<FlashReport, String> {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("passthrough flash requires device/endpoint (e.g. serial:///dev/ttyACM0 or udp://host:7779)")?;
                 let timeout = Duration::from_secs(2);
+                let bus_id = req.bus_id.unwrap_or(0x00);
                 let target_node = req.address;
                 if req.request_bootloader {
-                    if let Some(node) = target_node {
-                        let _ = bareboot_client::request_bootloader_node(endpoint, node, timeout);
-                    } else {
-                        let _ = bareboot_client::request_bootloader(endpoint, timeout);
+                    if let Ok(mut b) = bareboot_client::open_passthrough(endpoint, timeout) {
+                        b = b.with_bus(bus_id);
+                        if let Some(node) = target_node {
+                            b = b.with_node(node);
+                        }
+                        if req.baud > 0 && bus_id >= bareboot_passthrough::BUS_UART_BASE {
+                            let _ = b.session_mut().configure_bus(bus_id, req.baud, 0);
+                        }
+                        let _ = b.enter_bootloader();
                     }
                 }
-                let bus = if let Some(node) = target_node {
+                let mut bus = if let Some(node) = target_node {
                     bareboot_client::open_passthrough_node(endpoint, node, timeout)
                 } else {
                     bareboot_client::open_passthrough(endpoint, timeout)
                 }
-                .map_err(|e| format!("Failed to open passthrough endpoint '{endpoint}': {e}"))?;
+                .map_err(|e| format!("Failed to open passthrough endpoint '{endpoint}': {e}"))?
+                .with_bus(bus_id);
+                if req.baud > 0 && bus_id >= bareboot_passthrough::BUS_UART_BASE {
+                    bus.session_mut()
+                        .configure_bus(bus_id, req.baud, 0)
+                        .map_err(|e| {
+                            format!(
+                                "Failed to configure passthrough bus 0x{bus_id:02X} baud {}: {e}",
+                                req.baud
+                            )
+                        })?;
+                }
                 bareboot_client::run_flash(
                     bus,
                     &bytes,
@@ -182,6 +202,28 @@ pub fn execute_flash(req: &FlashRequest) -> Result<FlashReport, String> {
                     |line| logs.push(line),
                 )
                 .map_err(|e| format!("Passthrough flash failed: {e}"))?;
+            }
+            FlashBackend::HostOta => {
+                let endpoint = req
+                    .device
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("host-ota flash requires device/endpoint (e.g. udp://192.168.4.1:7779 or serial:///dev/ttyACM0)")?;
+                let timeout = Duration::from_secs(2);
+                let target_slot = req.address.unwrap_or(1);
+                let mut session = bareboot_client::open_passthrough_session(endpoint, timeout)
+                    .map_err(|e| format!("Failed to open host OTA endpoint '{endpoint}': {e}"))?;
+                logs.push(format!(
+                    "Starting host OTA to slot {target_slot} over {endpoint} ({} bytes)",
+                    bytes.len()
+                ));
+                bareboot_client::run_host_ota(&mut session, &bytes, target_slot, |done, total| {
+                    if done == total || done % (total / 4).max(1) == 0 {
+                        logs.push(format!("Host OTA progress: {done}/{total} bytes"));
+                    }
+                })
+                .map_err(|e| format!("Host OTA failed: {e}"))?;
+                logs.push("Host OTA committed and reboot requested".to_string());
             }
             FlashBackend::Serial => {
                 let dev = req
@@ -327,6 +369,7 @@ mod tests {
             dry_run: false,
             is_bootloader: false,
             device: None,
+            bus_id: None,
             baud: 115_200,
             address: None,
             can_node_id: None,
@@ -345,6 +388,7 @@ mod tests {
             dry_run: true,
             is_bootloader: false,
             device: None,
+            bus_id: None,
             baud: 115_200,
             address: None,
             can_node_id: None,
@@ -367,6 +411,7 @@ mod tests {
             dry_run: false,
             is_bootloader: false,
             device: None,
+            bus_id: None,
             baud: 115_200,
             address: None,
             can_node_id: None,

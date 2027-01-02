@@ -481,10 +481,11 @@ fn scan_all_transports_impl(
             },
         ];
 
+        let transport_count = AdapterKind::all().len();
         let status_message = if webserial_ok {
-            "Checked 5 transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD require desktop)".to_string()
+            format!("Checked {transport_count} transports · WebSerial ready for USB Serial (I2C/I3C/CAN/SWD/Wi-Fi require desktop)")
         } else {
-            "Checked 5 transports · Browser sandbox has no direct hardware bus access".to_string()
+            format!("Checked {transport_count} transports · Browser sandbox has no direct hardware bus access")
         };
 
         return TransportScanReport {
@@ -598,32 +599,83 @@ fn scan_all_transports_impl(
             }
         };
 
+        let mut wifi_adapters: Vec<DetectedAdapter> = bareboot_passthrough::udp::discover_udp_bridges(
+            DEFAULT_WIFI_PASSTHROUGH_PORT,
+            std::time::Duration::from_millis(150),
+        )
+        .into_iter()
+        .map(|bridge| {
+            let endpoint = format!("udp://{}:{}", bridge.addr.ip(), bridge.addr.port());
+            let bus_summary = if bridge.buses.is_empty() {
+                "no buses".to_string()
+            } else {
+                format!(
+                    "{} bus{}",
+                    bridge.buses.len(),
+                    if bridge.buses.len() == 1 { "" } else { "es" }
+                )
+            };
+            DetectedAdapter {
+                kind: AdapterKind::WifiUdp,
+                label: format!(
+                    "Wi-Fi Bridge ({}:{}) · {bus_summary}",
+                    bridge.addr.ip(),
+                    bridge.addr.port()
+                ),
+                path_or_id: endpoint,
+            }
+        })
+        .collect();
+        let wifi_discovered_count = wifi_adapters.len();
+        if !wifi_adapters
+            .iter()
+            .any(|a| a.path_or_id == DEFAULT_WIFI_PASSTHROUGH_ENDPOINT)
+        {
+            wifi_adapters.push(DetectedAdapter {
+                kind: AdapterKind::WifiUdp,
+                label: "Wi-Fi AP Default (:7779)".to_string(),
+                path_or_id: DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
+            });
+        }
+        let wifi_entry = if wifi_discovered_count > 0 {
+            TransportProbeEntry {
+                kind: AdapterKind::WifiUdp,
+                availability: TransportAvailability::Ready,
+                status_detail: format!(
+                    "{wifi_discovered_count} Wi-Fi bridge{} discovered on UDP :{DEFAULT_WIFI_PASSTHROUGH_PORT}",
+                    if wifi_discovered_count == 1 { "" } else { "s" }
+                ),
+                adapters: wifi_adapters,
+            }
+        } else {
+            TransportProbeEntry {
+                kind: AdapterKind::WifiUdp,
+                availability: TransportAvailability::NoDevices,
+                status_detail: format!(
+                    "No bridges answered UDP discovery (default {DEFAULT_WIFI_PASSTHROUGH_ENDPOINT})"
+                ),
+                adapters: wifi_adapters,
+            }
+        };
+
         let entries = vec![
             make_entry(AdapterKind::Serial, serial_adapters, "No /dev/ttyACM* or /dev/ttyUSB* ports found"),
             make_entry(AdapterKind::I2c, i2c_adapters, "No USB-to-I2C adapter or passthrough bridge connected"),
             make_entry(AdapterKind::I3c, i3c_adapters, "No /dev/i3c-* controllers detected"),
             make_entry(AdapterKind::Can, can_adapters, "No can* / vcan* SocketCAN interfaces up"),
             make_entry(AdapterKind::ProbeRs, probe_adapters, "No SWD debug probes reported by probe-rs"),
-            TransportProbeEntry {
-                kind: AdapterKind::WifiUdp,
-                availability: TransportAvailability::NoDevices,
-                status_detail: format!("Enter robot IP (default {DEFAULT_WIFI_PASSTHROUGH_ENDPOINT})"),
-                adapters: vec![DetectedAdapter {
-                    kind: AdapterKind::WifiUdp,
-                    label: "Rocky Wi-Fi AP (:7779)".to_string(),
-                    path_or_id: DEFAULT_WIFI_PASSTHROUGH_ENDPOINT.to_string(),
-                }],
-            },
+            wifi_entry,
         ];
 
         let total_devices: usize = entries.iter().map(|e| e.adapters.len()).sum();
+        let transport_count = AdapterKind::all().len();
         let status_message = if total_devices > 0 {
             format!(
-                "Checked 5 transports · {total_devices} connectable device{} found",
+                "Checked {transport_count} transports · {total_devices} connectable device{} found",
                 if total_devices == 1 { "" } else { "s" }
             )
         } else {
-            "Checked 5 transports · No physical adapters detected yet (plug in hardware and Refresh)".to_string()
+            format!("Checked {transport_count} transports · No physical adapters detected yet (plug in hardware and Refresh)")
         };
 
         TransportScanReport {
@@ -1679,6 +1731,8 @@ pub struct PassthroughTransport {
     default_addr: u8,
     last_addr: Option<u8>,
     endpoint: String,
+    supported_buses: u32,
+    bus_modes: Vec<(u8, bareboot_passthrough::BusMode)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1699,12 +1753,36 @@ impl PassthroughTransport {
             bus.enter()
                 .map_err(|e| format!("passthrough enter failed on {endpoint}: {e}"))?;
         }
+        bus.set_bus_id(bus_id);
+
+        // Best-effort bump watchdog for higher-jitter UDP links (ignored on legacy bridges).
+        if endpoint.starts_with("udp://") {
+            let _ = bus.session_mut().write_regs(
+                bareboot_passthrough::BUS_LOCAL,
+                0,
+                bareboot_passthrough::LOCAL_REG_WATCHDOG_TIMEOUT_MS,
+                &1000u16.to_le_bytes(),
+            );
+        }
+
+        // Discover bridge capabilities & explicit BusDescriptor manifest in one OP_GET_INFO packet.
+        let (supported_buses, bus_modes) = bus
+            .session_mut()
+            .get_manifest()
+            .map(|(info, descs)| {
+                let modes = descs.into_iter().map(|d| (d.bus_id, d.mode)).collect();
+                (info.supported_buses, modes)
+            })
+            .unwrap_or((0, Vec::new()));
+
         Ok(Self {
             bus,
             bus_id,
             default_addr,
             last_addr: None,
             endpoint: endpoint.to_string(),
+            supported_buses,
+            bus_modes,
         })
     }
 
@@ -1713,9 +1791,34 @@ impl PassthroughTransport {
         &self.endpoint
     }
 
-    /// Returns the downstream I2C bus index (0..=15).
+    /// Returns the active downstream bus ID (`0x00..=0x0F` I2C, `0x10..=0x1F` UART).
     pub fn bus_id(&self) -> u8 {
         self.bus_id
+    }
+
+    /// Updates the active downstream bus ID for subsequent reads/writes.
+    pub fn set_bus_id(&mut self, bus_id: u8) {
+        self.bus_id = bus_id;
+        self.bus.set_bus_id(bus_id);
+        self.last_addr = None;
+    }
+
+    /// Returns the bitmask of buses reported by `OP_GET_INFO` (0 if unsupported).
+    pub fn supported_buses(&self) -> u32 {
+        self.supported_buses
+    }
+
+    /// Returns discovered `(bus_id, BusMode)` pairs from the v2 `OP_GET_INFO` manifest.
+    pub fn bus_modes(&self) -> &[(u8, bareboot_passthrough::BusMode)] {
+        &self.bus_modes
+    }
+
+    /// Configures the downstream baud rate for `bus_id` via `OP_SET_BUS_CONFIG`.
+    pub fn set_bus_baud(&mut self, bus_id: u8, baud: u32) -> Result<(), String> {
+        self.bus
+            .session_mut()
+            .configure_bus(bus_id, baud, 0)
+            .map_err(|e| format!("configure bus 0x{bus_id:02X} baud {baud} failed: {e}"))
     }
 
     /// Returns the default 7-bit I2C node address.
@@ -1733,6 +1836,11 @@ impl PassthroughTransport {
     /// Scans the selected downstream bus using a single `OP_SCAN_BUS` frame and
     /// returns all responding 7-bit I2C addresses.
     pub fn scan_bus(&mut self, bus_id: u8) -> Result<Vec<u8>, String> {
+        if bareboot_passthrough::bus_kind(bus_id) != bareboot_passthrough::BusKind::I2c {
+            return Err(format!(
+                "bus 0x{bus_id:02X} is not an I2C bus; OP_SCAN_BUS only supports I2C (0x00..=0x0F)"
+            ));
+        }
         let mask = match self.bus.session_mut().scan_bus(bus_id) {
             Ok(m) => m,
             Err(bareboot_passthrough::SessionError::Status(
@@ -2146,6 +2254,28 @@ mod handoff_tests {
         assert_eq!(resolve_passthrough_addr(0x26, 0x26), 0x26);
         assert_eq!(resolve_passthrough_addr(0x26, 0), 0x26);
         assert_eq!(resolve_passthrough_addr(0x23, 0x26), 0x26);
+    }
+
+    #[test]
+    fn normalize_udp_endpoint_handles_defaults_and_ports() {
+        assert_eq!(
+            normalize_udp_passthrough_endpoint(""),
+            DEFAULT_WIFI_PASSTHROUGH_ENDPOINT
+        );
+        assert_eq!(
+            normalize_udp_passthrough_endpoint("  10.0.0.42 "),
+            "udp://10.0.0.42:7779"
+        );
+        assert_eq!(
+            normalize_udp_passthrough_endpoint("10.0.0.42:9001"),
+            "udp://10.0.0.42:9001"
+        );
+        assert_eq!(
+            normalize_udp_passthrough_endpoint("UDP://192.168.1.5:7780"),
+            "udp://192.168.1.5:7780"
+        );
+        assert_eq!(AdapterKind::all().len(), 6);
+        assert_eq!(AdapterKind::WifiUdp.transport_id(), 6);
     }
 
     #[test]

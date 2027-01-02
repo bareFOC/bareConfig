@@ -110,6 +110,15 @@ pub const MB_SENSOR0_ANGLE_PLANE: u16 = 0x0368;
 pub const MB_SENSOR1_ANGLE_PLANE: u16 = 0x0369;
 pub const MB_SENSOR2_ANGLE_PLANE: u16 = 0x036A;
 pub const MB_SENSOR3_ANGLE_PLANE: u16 = 0x036B;
+/// Pinned 4-byte per-slot TMAG5273 magnetic measurement range (`[S0, S1, S2, S3]`:
+/// bit 0 = `Z_RANGE`, bit 1 = `X_Y_RANGE`; `0`=Low high-sensitivity, `1`=High wide-range; default `0x03`).
+pub const MB_SENSOR_MAG_RANGES: u16 = 0x036C;
+pub const MB_SENSOR0_MAG_RANGE: u16 = 0x036C;
+pub const MB_SENSOR1_MAG_RANGE: u16 = 0x036D;
+pub const MB_SENSOR2_MAG_RANGE: u16 = 0x036E;
+pub const MB_SENSOR3_MAG_RANGE: u16 = 0x036F;
+/// Pinned 4-byte per-motor disable mode (`[M0, M1, M2, M3]`: `0` = Coast / Hi-Z, `1` = Brake / slow-decay short-brake).
+pub const MB_DISABLE_MODES: u16 = 0x03F0;
 pub const MB_SAVE_CONFIG: u16 = 0x0370;
 pub const MB_COUPLING_MASK: u16 = 0x0374;
 pub const MB_SENSOR_MAP: u16 = 0x0378;
@@ -296,7 +305,7 @@ pub fn describe_multibus_register(addr: u16) -> (&'static str, &'static str) {
         0x0104..=0x0107 => ("MB_VOLTAGE_SENSOR_ALIGN", "f32 alignment voltage (V)"),
         0x0108..=0x010B => ("MB_MIN_POS_LIMIT", "f32 min angle limit (rad)"),
         0x010C..=0x010F => ("MB_MAX_POS_LIMIT", "f32 max angle limit (rad)"),
-        0x0114..=0x0117 => ("MB_HW_ERROR", "u32 RO hardware error flags"),
+        0x0114..=0x0117 => ("MB_HW_ERROR", "u16 RO hardware error flags"),
         0x0118..=0x011B => ("MB_BUS_VOLTAGE", "f32 RO supply bus voltage (V)"),
         0x011C..=0x011F => ("MB_TEMPERATURE", "f32 RO MCU temperature (deg C)"),
         0x0124..=0x0127 => ("MB_ZERO_ELEC_ANG", "f32 zero electric angle (rad)"),
@@ -340,6 +349,7 @@ pub fn describe_multibus_register(addr: u16) -> (&'static str, &'static str) {
         0x0350..=0x035B => ("MB_JOINT2_NAME", "ASCII joint 2 name (12B)"),
         0x035C..=0x0367 => ("MB_JOINT3_NAME", "ASCII joint 3 name (12B)"),
         0x0368..=0x036B => ("MB_SENSOR_ANGLE_PLANES", "4B per-slot TMAG plane (0=XY, 1=YZ, 2=XZ)"),
+        0x036C..=0x036F => ("MB_SENSOR_MAG_RANGES", "4B per-slot TMAG range (b0=Z, b1=XY; 0=Low, 1=High)"),
         0x0370 => ("MB_SAVE_CONFIG", "u8 write 0x55 to save Flash"),
         0x0374 => ("MB_COUPLING_MASK", "u8 2-DOF coupling bitmask"),
         0x0378..=0x037B => ("MB_SENSOR_MAP", "4B motor->sensor slot map"),
@@ -363,6 +373,7 @@ pub fn describe_multibus_register(addr: u16) -> (&'static str, &'static str) {
         0x03D8 => ("MB_I2C_PROXY_REG", "u8 RW sensor register byte (for write_read / register write)"),
         0x03DC..=0x03E3 => ("MB_I2C_PROXY_DATA", "u8[8] RW TX bytes on write; RX bytes after read"),
         0x03E4 => ("MB_SET_ZERO_CMD", "u8 RW 0=none, 1=manual zero here, 2=center between limits (self-clears)"),
+        0x03F0..=0x03F3 => ("MB_DISABLE_MODES", "4B RW per-motor disable mode (0=Coast/Hi-Z, 1=Brake/slow-decay)"),
         _ => ("MB_RESERVED", "Unmapped / reserved MultiBus offset"),
     }
 }

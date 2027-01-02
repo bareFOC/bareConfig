@@ -136,10 +136,10 @@ pub fn render_oscilloscope_ex(
             if ui_kit::compact_button(ui, theme, "Clear", false).clicked() {
                 state.clear_buffers();
             }
-            if ui_kit::compact_button(ui, theme, "Step +1.0 rad", false).clicked() {
+            if ui_kit::compact_button(ui, theme, "Step +90°", false).clicked() {
                 worker.send(WorkerCommand::RunStepBenchmark {
                     node_id,
-                    step_rad: 1.0,
+                    step_rad: core::f32::consts::FRAC_PI_2,
                 });
             }
 
@@ -201,10 +201,10 @@ pub fn render_oscilloscope_ex(
         "Real-time 60 FPS position, velocity & Iq traces with automated step-response benchmark.",
         status_ref,
         |ui| {
-            if ui_kit::primary_button(ui, theme, "Inject Step (+1.0 rad)", true).clicked() {
+            if ui_kit::primary_button(ui, theme, "Inject Step (+90°)", true).clicked() {
                 worker.send(WorkerCommand::RunStepBenchmark {
                     node_id,
-                    step_rad: 1.0,
+                    step_rad: core::f32::consts::FRAC_PI_2,
                 });
             }
             let pause_label = if state.paused { "Resume" } else { "Pause" };
@@ -230,11 +230,11 @@ pub fn render_oscilloscope_ex(
             );
             ui.checkbox(
                 &mut state.show_position,
-                RichText::new("Position (rad)").size(12.0),
+                RichText::new("Position (°)").size(12.0),
             );
             ui.checkbox(
                 &mut state.show_velocity,
-                RichText::new("Velocity (rad/s)").size(12.0),
+                RichText::new("Velocity (°/s)").size(12.0),
             );
             ui.checkbox(
                 &mut state.show_current,
@@ -285,10 +285,10 @@ fn render_plot(
                     .time_points
                     .iter()
                     .zip(state.pos_actual.iter())
-                    .map(|(&t, &y)| [t - t_base, y])
+                    .map(|(&t, &y)| [t - t_base, y.to_degrees()])
                     .collect();
                 plot_ui.line(
-                    Line::new("Present Position", PlotPoints::new(actual_pts))
+                    Line::new("Present Position (°)", PlotPoints::new(actual_pts))
                         .stroke(Stroke::new(2.0, theme.info())),
                 );
 
@@ -296,10 +296,10 @@ fn render_plot(
                     .time_points
                     .iter()
                     .zip(state.pos_target.iter())
-                    .map(|(&t, &y)| [t - t_base, y])
+                    .map(|(&t, &y)| [t - t_base, y.to_degrees()])
                     .collect();
                 plot_ui.line(
-                    Line::new("Goal Position", PlotPoints::new(target_pts))
+                    Line::new("Goal Position (°)", PlotPoints::new(target_pts))
                         .stroke(Stroke::new(1.5, theme.secondary()))
                         .style(egui_plot::LineStyle::Dashed { length: 6.0 }),
                 );
@@ -310,10 +310,10 @@ fn render_plot(
                     .time_points
                     .iter()
                     .zip(state.vel_actual.iter())
-                    .map(|(&t, &y)| [t - t_base, y])
+                    .map(|(&t, &y)| [t - t_base, y.to_degrees()])
                     .collect();
                 plot_ui.line(
-                    Line::new("Present Velocity", PlotPoints::new(vel_pts))
+                    Line::new("Present Velocity (°/s)", PlotPoints::new(vel_pts))
                         .stroke(Stroke::new(1.5, theme.success())),
                 );
             }

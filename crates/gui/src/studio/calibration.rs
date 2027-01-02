@@ -182,6 +182,8 @@ pub struct MotorSlotConfig {
     pub pwm_frequency_hz: u32,
     // DC / Stepper type-specific parameters
     pub polarity_inverted: bool,
+    /// Per-motor disable mode (`0` = Coast / Hi-Z, `1` = Brake / slow-decay short-brake).
+    pub disable_mode: u8,
     pub dc_test_voltage: f32,
     pub full_steps_per_rev: u16,
     pub stepper_run_current_a: f32,
@@ -228,6 +230,7 @@ impl MotorSlotConfig {
             voltage_align: 1.5,
             pwm_frequency_hz: 24_000,
             polarity_inverted: false,
+            disable_mode: 0,
             dc_test_voltage: 2.5,
             full_steps_per_rev: 200,
             stepper_run_current_a: 1.2,
@@ -300,6 +303,8 @@ pub struct LiveSensorChannel {
     pub mag_miss_count: u8,
     /// TMAG5273 CORDIC angle plane (`0=XY`, `1=YZ`, `2=XZ`).
     pub angle_plane: u8,
+    /// TMAG5273 packed magnetic range (`bit 0` = `Z_RANGE`, `bit 1` = `X_Y_RANGE`; `0`=Low, `1`=High; default `0x03`).
+    pub mag_range: u8,
     pub bus_detected: bool,
     /// 2-bit scan health flag (`SCAN_FLAG_LIVE`, `SCAN_FLAG_ZERO_FIELD`, `SCAN_FLAG_UNRESPONSIVE`).
     pub scan_health_flags: u8,
@@ -410,6 +415,7 @@ impl LiveSensorChannel {
             mag_xyz_mt: None,
             mag_miss_count: 0,
             angle_plane: 0,
+            mag_range: 0x03,
             bus_detected: true,
             scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
@@ -441,6 +447,7 @@ impl LiveSensorChannel {
             mag_xyz_mt: None,
             mag_miss_count: 0,
             angle_plane: 0,
+            mag_range: 0x03,
             bus_detected: true,
             scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
@@ -470,6 +477,7 @@ impl LiveSensorChannel {
             mag_xyz_mt: None,
             mag_miss_count: 0,
             angle_plane: 0,
+            mag_range: 0x03,
             bus_detected: true,
             scan_health_flags: registers::SCAN_FLAG_LIVE,
             crc_errors: 0,
@@ -890,6 +898,7 @@ impl CalibrationState {
                     mag_xyz_mt: None,
                     mag_miss_count: 0,
                     angle_plane: 0,
+                    mag_range: 0x03,
                     bus_detected: true,
                     scan_health_flags: registers::SCAN_FLAG_LIVE,
                     crc_errors: 0,
@@ -2248,6 +2257,7 @@ pub fn render_sensors_setup(
                 }
 
                 let mut plane_req: Option<(usize, usize, u8)> = None;
+                let mut range_req: Option<(usize, usize, u8)> = None;
                 for chunk in connected_indices.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
@@ -2381,6 +2391,27 @@ pub fn render_sensors_setup(
                                                         plane_req = Some((idx, s.slot.min(3), p_idx));
                                                     }
                                                 }
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Range:")
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                for (r_val, r_lbl) in
+                                                    [(0x03u8, "High"), (0x00u8, "Low")]
+                                                {
+                                                    let active = (s.mag_range & 0x03) == r_val;
+                                                    if ui_kit::compact_button(
+                                                        ui, theme, r_lbl, active,
+                                                    )
+                                                    .on_hover_text(
+                                                        "TMAG5273 magnetic range: High (±80 mT V1 / ±266 mT V2) vs Low (±40 mT V1 / ±133 mT V2)",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        range_req = Some((idx, s.slot.min(3), r_val));
+                                                    }
+                                                }
                                             } else {
                                                 let deg = s.angle_rad.to_degrees();
                                                 ui.label(
@@ -2428,6 +2459,21 @@ pub fn render_sensors_setup(
                         node_id,
                         address: registers::MB_SENSOR_ANGLE_PLANES,
                         data: planes.to_vec(),
+                    });
+                    state.dirty = true;
+                }
+                if let Some((idx, slot, r_val)) = range_req {
+                    let node_id = state.active_node_id;
+                    state.sensors[idx].mag_range = r_val & 0x03;
+                    let mut ranges = [0x03u8; 4];
+                    for ch in state.sensors.iter().take(4) {
+                        ranges[ch.slot.min(3)] = ch.mag_range & 0x03;
+                    }
+                    ranges[slot] = r_val & 0x03;
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_MAG_RANGES,
+                        data: ranges.to_vec(),
                     });
                     state.dirty = true;
                 }
@@ -2677,6 +2723,7 @@ pub fn render_hardware_setup(
                 }
 
                 let mut plane_req: Option<(usize, usize, u8)> = None;
+                let mut range_req: Option<(usize, usize, u8)> = None;
                 for chunk in connected_indices.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::COL_GAP;
@@ -2810,6 +2857,27 @@ pub fn render_hardware_setup(
                                                         plane_req = Some((idx, s.slot.min(3), p_idx));
                                                     }
                                                 }
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Range:")
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                                for (r_val, r_lbl) in
+                                                    [(0x03u8, "High"), (0x00u8, "Low")]
+                                                {
+                                                    let active = (s.mag_range & 0x03) == r_val;
+                                                    if ui_kit::compact_button(
+                                                        ui, theme, r_lbl, active,
+                                                    )
+                                                    .on_hover_text(
+                                                        "TMAG5273 magnetic range: High (±80 mT V1 / ±266 mT V2) vs Low (±40 mT V1 / ±133 mT V2)",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        range_req = Some((idx, s.slot.min(3), r_val));
+                                                    }
+                                                }
                                             } else {
                                                 let deg = s.angle_rad.to_degrees();
                                                 ui.label(
@@ -2857,6 +2925,21 @@ pub fn render_hardware_setup(
                         node_id,
                         address: registers::MB_SENSOR_ANGLE_PLANES,
                         data: planes.to_vec(),
+                    });
+                    state.dirty = true;
+                }
+                if let Some((idx, slot, r_val)) = range_req {
+                    let node_id = state.active_node_id;
+                    state.sensors[idx].mag_range = r_val & 0x03;
+                    let mut ranges = [0x03u8; 4];
+                    for ch in state.sensors.iter().take(4) {
+                        ranges[ch.slot.min(3)] = ch.mag_range & 0x03;
+                    }
+                    ranges[slot] = r_val & 0x03;
+                    worker.send(WorkerCommand::WriteRegister {
+                        node_id,
+                        address: registers::MB_SENSOR_MAG_RANGES,
+                        data: ranges.to_vec(),
                     });
                     state.dirty = true;
                 }
@@ -4131,6 +4214,37 @@ fn render_motor_bringup_pane(
                                     node_id: active_node,
                                     address: registers::MB_SENSOR_DIRECTION,
                                     data: vec![(-1i8) as u8],
+                                });
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("Disable Mode").size(12.5).color(text_muted));
+                        ui.horizontal(|ui| {
+                            let is_brake = state.motors[slot].disable_mode == 1;
+                            if ui_kit::compact_button(ui, theme, "Coast (Hi-Z)", !is_brake)
+                                .on_hover_text("High-impedance freewheeling when disabled (default). Safety fault disarms always Coast.")
+                                .clicked()
+                                && is_brake
+                            {
+                                state.motors[slot].disable_mode = 0;
+                                changed = true;
+                                worker.send(WorkerCommand::WriteRegister {
+                                    node_id: active_node,
+                                    address: registers::MB_DISABLE_MODES + slot as u16,
+                                    data: vec![0u8],
+                                });
+                            }
+                            if ui_kit::compact_button(ui, theme, "Brake (Short)", is_brake)
+                                .on_hover_text("Slow-decay low-side short-brake when disabled (IN1=1, IN2=1 on DRV8411A). Safety fault disarms always Coast.")
+                                .clicked()
+                                && !is_brake
+                            {
+                                state.motors[slot].disable_mode = 1;
+                                changed = true;
+                                worker.send(WorkerCommand::WriteRegister {
+                                    node_id: active_node,
+                                    address: registers::MB_DISABLE_MODES + slot as u16,
+                                    data: vec![1u8],
                                 });
                             }
                         });

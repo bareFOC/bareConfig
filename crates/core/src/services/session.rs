@@ -1217,8 +1217,33 @@ impl WorkbenchSession {
 
     pub fn connect(&self, actor: &str, cfg: TransportConfig) -> Result<ConnectionSnapshot, String> {
         let info_hint = format!("{cfg:?}");
-        if let TransportConfig::Simulated { node_id } = &cfg {
-            self.set_active_node_id(*node_id);
+        // Tear down any existing transport first so we never race the old
+        // client or return early because `state.connected` was still true.
+        let was_connected = self.state.lock().map(|s| s.connected).unwrap_or(false);
+        if was_connected {
+            let _ = self.command_tx.send(WorkerCommand::Disconnect);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let disc_deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < disc_deadline {
+                    if !self.state.lock().map(|s| s.connected).unwrap_or(false) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.motors.discovered_sensors.clear();
+            st.transport_info = None;
+        }
+        match &cfg {
+            TransportConfig::Simulated { node_id } => self.set_active_node_id(*node_id),
+            TransportConfig::Passthrough { address, .. }
+            | TransportConfig::I2c { address, .. }
+            | TransportConfig::I3c { address, .. } => self.set_active_node_id(*address),
+            _ => {}
         }
         let _ = self.command_tx.send(WorkerCommand::Connect(cfg));
 
@@ -1589,16 +1614,27 @@ impl WorkbenchSession {
         node_id: Option<u8>,
     ) -> Result<Vec<DiscoveredSensorInfo>, String> {
         let nid = node_id.unwrap_or_else(|| self.active_node_id());
-        let start_gen = self.state.lock().unwrap().sensor_scan_gen;
+        let start_gen = {
+            let mut st = self.state.lock().unwrap();
+            st.motors.discovered_sensors.clear();
+            st.sensor_scan_gen
+        };
         let _ = self.command_tx.send(WorkerCommand::ScanSensors { node_id: nid });
         #[cfg(not(target_arch = "wasm32"))]
         {
             let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut completed = false;
             while Instant::now() < deadline {
                 if self.state.lock().unwrap().sensor_scan_gen > start_gen {
+                    completed = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
+            }
+            if !completed {
+                let msg = format!("Sensor scan timed out on node {nid}");
+                self.record_action(actor, "scan_sensors", Some(nid), msg.clone(), false);
+                return Err(msg);
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1643,6 +1679,62 @@ impl WorkbenchSession {
             "configure_sensor",
             Some(nid),
             format!("Slot {sensor_slot} type={sensor_type} addr=0x{bus_addr_or_cs:02X}"),
+            true,
+        );
+        Ok(())
+    }
+
+    pub fn set_sensor_mag_range(
+        &self,
+        actor: &str,
+        node_id: Option<u8>,
+        sensor_slot: usize,
+        mag_range: u8,
+    ) -> Result<(), String> {
+        self.safety.check_write_allowed(actor)?;
+        if sensor_slot >= 4 {
+            return Err(format!("sensor_slot {sensor_slot} out of range (0..4)"));
+        }
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        let masked = mag_range & 0x03;
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_SENSOR_MAG_RANGES + sensor_slot as u16,
+            data: vec![masked],
+        });
+        self.record_action(
+            actor,
+            "set_sensor_mag_range",
+            Some(nid),
+            format!("Slot {sensor_slot} mag_range=0x{masked:02X}"),
+            true,
+        );
+        Ok(())
+    }
+
+    pub fn set_disable_mode(
+        &self,
+        actor: &str,
+        node_id: Option<u8>,
+        motor_slot: usize,
+        brake: bool,
+    ) -> Result<(), String> {
+        self.safety.check_write_allowed(actor)?;
+        if motor_slot >= 4 {
+            return Err(format!("motor_slot {motor_slot} out of range (0..4)"));
+        }
+        let nid = node_id.unwrap_or_else(|| self.active_node_id());
+        let val = if brake { 1u8 } else { 0u8 };
+        let _ = self.command_tx.send(WorkerCommand::WriteRegister {
+            node_id: nid,
+            address: registers::MB_DISABLE_MODES + motor_slot as u16,
+            data: vec![val],
+        });
+        self.record_action(
+            actor,
+            "set_disable_mode",
+            Some(nid),
+            format!("Motor {motor_slot} disable_mode={}", if brake { "Brake" } else { "Coast" }),
             true,
         );
         Ok(())
@@ -2328,9 +2420,9 @@ impl WorkbenchSession {
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
         if self.is_multibus_transport() {
             let mb_hw_error = self
-                .read_register(Some(nid), registers::MB_HARDWARE_ERROR_STATUS, 4)
+                .read_register(Some(nid), registers::MB_HARDWARE_ERROR_STATUS, 2)
                 .ok()
-                .and_then(|e| e.decoded_u32)
+                .and_then(|e| e.decoded_u16)
                 .unwrap_or(0);
             let mb_v = self
                 .read_register(Some(nid), registers::MB_PRESENT_BUS_VOLTAGE, 4)

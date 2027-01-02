@@ -106,7 +106,7 @@ const MULTIBUS_REGS: &[HumanRegEntry] = &[
     HumanRegEntry { addr: 0x00F4, name: "MB_VELOCITY_LIMIT", ty: "f32", byte_len: 4, command: "Velocity limit (rad/s)" },
     HumanRegEntry { addr: 0x0108, name: "MB_MIN_POS_LIMIT", ty: "f32", byte_len: 4, command: "Min angle limit (rad)" },
     HumanRegEntry { addr: 0x010C, name: "MB_MAX_POS_LIMIT", ty: "f32", byte_len: 4, command: "Max angle limit (rad)" },
-    HumanRegEntry { addr: 0x0114, name: "MB_HW_ERROR", ty: "u32", byte_len: 4, command: "RO hardware error flags" },
+    HumanRegEntry { addr: 0x0114, name: "MB_HW_ERROR", ty: "u16", byte_len: 2, command: "RO hardware error flags" },
     HumanRegEntry { addr: 0x0118, name: "MB_BUS_VOLTAGE", ty: "f32", byte_len: 4, command: "RO supply voltage (V)" },
     HumanRegEntry { addr: 0x011C, name: "MB_TEMPERATURE", ty: "f32", byte_len: 4, command: "RO MCU temp (°C)" },
     HumanRegEntry { addr: 0x0124, name: "MB_ZERO_ELEC_ANG", ty: "f32", byte_len: 4, command: "Zero electric angle (rad)" },
@@ -136,6 +136,7 @@ const MULTIBUS_REGS: &[HumanRegEntry] = &[
     HumanRegEntry { addr: 0x0278, name: "MB_SCAN_S2", ty: "hex", byte_len: 4, command: "RO [type, addr, kHz_lo, hi]" },
     HumanRegEntry { addr: 0x027C, name: "MB_SCAN_S3", ty: "hex", byte_len: 4, command: "RO [type, addr, kHz_lo, hi]" },
     HumanRegEntry { addr: 0x0328, name: "MB_BOARD_NAME", ty: "ascii", byte_len: 16, command: "Persistent board name (16B)" },
+    HumanRegEntry { addr: 0x036C, name: "MB_SENSOR_MAG_RANGES", ty: "hex", byte_len: 4, command: "Per-slot TMAG range [b0=Z, b1=XY; 0=Low, 1=High]" },
     HumanRegEntry { addr: 0x0370, name: "MB_SAVE_CONFIG", ty: "u8", byte_len: 1, command: "Write 0x55 to save Flash" },
     HumanRegEntry { addr: 0x0374, name: "MB_COUPLING_MASK", ty: "u8", byte_len: 1, command: "2-DOF coupling bitmask" },
     HumanRegEntry { addr: 0x0378, name: "MB_SENSOR_MAP", ty: "hex", byte_len: 4, command: "Motor→sensor slot map [4B]" },
@@ -143,6 +144,7 @@ const MULTIBUS_REGS: &[HumanRegEntry] = &[
     HumanRegEntry { addr: 0x0390, name: "MB_MAG_SLOT1", ty: "f32[4]", byte_len: 16, command: "RO S1 [Bx, By, Bz, |B|] mT" },
     HumanRegEntry { addr: 0x03A0, name: "MB_MAG_SLOT2", ty: "f32[4]", byte_len: 16, command: "RO S2 [Bx, By, Bz, |B|] mT" },
     HumanRegEntry { addr: 0x03B0, name: "MB_MAG_SLOT3", ty: "f32[4]", byte_len: 16, command: "RO S3 [Bx, By, Bz, |B|] mT" },
+    HumanRegEntry { addr: 0x03F0, name: "MB_DISABLE_MODES", ty: "hex", byte_len: 4, command: "Per-motor disable mode [0=Coast, 1=Brake]" },
 ];
 
 fn decode_human_value(table: &[u8], entry: &HumanRegEntry) -> String {

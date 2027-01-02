@@ -74,16 +74,30 @@ pub fn tools() -> Vec<McpTool> {
         },
         McpTool {
             name: "bareconfig_configure_sensor".to_string(),
-            description: "Assign a sensor IC type enum and I2C address / SPI CS index to a sensor slot.".to_string(),
+            description: "Assign a sensor IC type enum and I2C address / SPI CS index to a sensor slot (and optional per-slot TMAG5273 magnetic range bitmask).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sensor_slot": { "type": "integer" },
                     "sensor_type": { "type": "integer", "description": "SensorType register enum ID" },
                     "bus_addr_or_cs": { "type": "integer", "description": "I2C 7-bit address or SPI CS pin index" },
+                    "mag_range": { "type": "integer", "description": "Optional TMAG5273 magnetic range bitmask (bit0=Z, bit1=XY; 0=Low, 1=High; default 3)" },
                     "node_id": { "type": "integer" }
                 },
                 "required": ["sensor_slot", "sensor_type", "bus_addr_or_cs"]
+            }),
+        },
+        McpTool {
+            name: "bareconfig_set_disable_mode".to_string(),
+            description: "Set per-motor disable output mode (Coast / Hi-Z vs Brake / slow-decay short-brake; safety fault disarms always Coast).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "motor_slot": { "type": "integer", "description": "Motor slot index (0..=3)" },
+                    "mode": { "type": "string", "enum": ["coast", "brake"], "description": "Disable mode: 'coast' (0) or 'brake' (1)" },
+                    "node_id": { "type": "integer" }
+                },
+                "required": ["motor_slot", "mode"]
             }),
         },
         McpTool {
@@ -353,12 +367,58 @@ pub fn dispatch(
                     None,
                 ));
             };
+            let mag_range = args
+                .get("mag_range")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u8);
             match session.configure_sensor_port(actor, node_id, sensor_slot, sensor_type, addr) {
+                Ok(()) => {
+                    if let Some(r) = mag_range {
+                        if let Err(e) = session.set_sensor_mag_range(actor, node_id, sensor_slot, r) {
+                            return Some(ToolCallResult::err_json("SENSOR_CONFIG_FAILED", e, None));
+                        }
+                    }
+                    Some(ToolCallResult::ok_json(&json!({
+                        "ok": true,
+                        "bank": session.motor_bank_snapshot(),
+                    })))
+                }
+                Err(e) => Some(ToolCallResult::err_json("SENSOR_CONFIG_FAILED", e, None)),
+            }
+        }
+        "bareconfig_set_disable_mode" => {
+            let Some(motor_slot) = args.get("motor_slot").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+                return Some(ToolCallResult::err_json(
+                    "INVALID_ARGUMENT",
+                    "Missing 'motor_slot'",
+                    None,
+                ));
+            };
+            let Some(mode_str) = args.get("mode").and_then(|v| v.as_str()) else {
+                return Some(ToolCallResult::err_json(
+                    "INVALID_ARGUMENT",
+                    "Missing 'mode' ('coast' or 'brake')",
+                    None,
+                ));
+            };
+            let brake = match mode_str {
+                "coast" | "Coast" | "COAST" => false,
+                "brake" | "Brake" | "BRAKE" => true,
+                _ => {
+                    return Some(ToolCallResult::err_json(
+                        "INVALID_ARGUMENT",
+                        "Invalid 'mode': expected 'coast' or 'brake'",
+                        None,
+                    ));
+                }
+            };
+            match session.set_disable_mode(actor, node_id, motor_slot, brake) {
                 Ok(()) => Some(ToolCallResult::ok_json(&json!({
                     "ok": true,
-                    "bank": session.motor_bank_snapshot(),
+                    "motor_slot": motor_slot,
+                    "disable_mode": if brake { "brake" } else { "coast" },
                 }))),
-                Err(e) => Some(ToolCallResult::err_json("SENSOR_CONFIG_FAILED", e, None)),
+                Err(e) => Some(ToolCallResult::err_json("DISABLE_MODE_FAILED", e, None)),
             }
         }
         "bareconfig_configure_sensor_bus" => {

@@ -787,15 +787,17 @@ impl StudioState {
                 ui.label(RichText::new("Precision & Deadband").size(12.5).strong().color(text_main));
                 ui.add_space(4.0);
 
-                ui.label(RichText::new("In-Position Tolerance Band (rad)").size(12.0).color(text_muted));
+                ui.label(RichText::new("In-Position Tolerance Band (°)").size(12.0).color(text_muted));
+                let mut band_deg = self.in_position_band_rad.to_degrees();
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.in_position_band_rad, 0.001..=0.5)
-                            .fixed_decimals(3)
-                            .suffix(" rad"),
+                        egui::Slider::new(&mut band_deg, 0.05..=30.0)
+                            .fixed_decimals(2)
+                            .suffix("°"),
                     )
                     .changed()
                 {
+                    self.in_position_band_rad = band_deg.to_radians();
                     worker.send(WorkerCommand::WriteRegister {
                         node_id,
                         address: registers::REG_IN_POSITION_BAND,
@@ -804,15 +806,17 @@ impl StudioState {
                 }
 
                 ui.add_space(6.0);
-                ui.label(RichText::new("Position Deadband (rad)").size(12.0).color(text_muted));
+                ui.label(RichText::new("Position Deadband (°)").size(12.0).color(text_muted));
+                let mut deadband_deg = self.position_deadband_rad.to_degrees();
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.position_deadband_rad, 0.0..=0.1)
-                            .fixed_decimals(4)
-                            .suffix(" rad"),
+                        egui::Slider::new(&mut deadband_deg, 0.0..=6.0)
+                            .fixed_decimals(2)
+                            .suffix("°"),
                     )
                     .changed()
                 {
+                    self.position_deadband_rad = deadband_deg.to_radians();
                     worker.send(WorkerCommand::WriteRegister {
                         node_id,
                         address: registers::REG_POSITION_DEADBAND,
@@ -1543,13 +1547,21 @@ impl StudioState {
             DriveMode::Position => {
                 let min_rad = joint.soft_limit_min_deg.to_radians().min(-0.5);
                 let max_rad = joint.soft_limit_max_deg.to_radians().max(0.5);
+                let min_deg = min_rad.to_degrees();
+                let max_deg = max_rad.to_degrees();
+                let mut target_deg = self.drive_target_pos.to_degrees();
                 ui.label(RichText::new("Target Joint Position").size(13.5).strong().color(text_main));
                 ui.add_space(6.0);
                 ui.spacing_mut().slider_width = (pane_w - 110.0).clamp(100.0, 360.0);
                 if ui
-                    .add(egui::Slider::new(&mut self.drive_target_pos, min_rad..=max_rad).suffix(" rad"))
+                    .add(
+                        egui::Slider::new(&mut target_deg, min_deg..=max_deg)
+                            .fixed_decimals(1)
+                            .suffix("°"),
+                    )
                     .changed()
                 {
+                    self.drive_target_pos = target_deg.to_radians();
                     if !self.is_armed {
                         self.is_armed = true;
                         worker.send(WorkerCommand::SetTorqueEnable { node_id, enable: true });
